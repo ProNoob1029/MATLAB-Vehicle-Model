@@ -15,15 +15,19 @@ classdef Progress < handle
         TotalSizeMB    (1,1) double = 0
         StartTic       uint64
         UseColor       (1,1) logical = false
+        LogSink        = []
     end
 
     methods
-        function obj = Progress(totalRuns, totalGroups, numWorkers)
+        function obj = Progress(totalRuns, totalGroups, numWorkers, batchLog)
             obj.TotalRuns   = max(1, double(totalRuns));
             obj.TotalGroups = max(1, double(totalGroups));
             obj.NumWorkers  = max(1, double(numWorkers));
             obj.StartTic    = tic;
             obj.UseColor    = batch_sim.Progress.detectColorSupport();
+            if nargin >= 4 && ~isempty(batchLog)
+                obj.LogSink = batchLog;
+            end
         end
 
         function resetTimer(obj)
@@ -84,6 +88,10 @@ classdef Progress < handle
         function handleEvent(obj, ev)
             if ~isstruct(ev) || ~isfield(ev, 'type')
                 return;
+            end
+            % Persist to crash-safe batch.log / JSONL / incremental manifest first
+            if ~isempty(obj.LogSink) && isa(obj.LogSink, 'batch_sim.BatchLog')
+                obj.LogSink.recordEvent(ev);
             end
             ts = obj.c('dim', ['[' char(datetime('now', 'Format', 'HH:mm:ss')) ']']);
             wTag = obj.formatWorkerTag(ev);
@@ -150,6 +158,9 @@ classdef Progress < handle
 
                 case 'group_done'
                     fprintf('%s %s %s\n', ts, wTag, obj.c('dim', ev.message));
+
+                case 'worker_crash'
+                    fprintf(2, '%s %s %s %s\n', ts, wTag, obj.c('bold_red', 'CRASH'), ev.message);
             end
         end
 
@@ -206,6 +217,9 @@ classdef Progress < handle
                 obj.c('yellow', sprintf('SKIP:%d', nSkipped)), ...
                 obj.c('bold_red', sprintf('FAIL:%d', nFailed)), totMB);
             fprintf('  Manifest : %s\n', manifestPath);
+            if ~isempty(obj.LogSink) && isa(obj.LogSink, 'batch_sim.BatchLog') && obj.LogSink.Enabled
+                fprintf('  Log      : %s\n', obj.LogSink.LogPath);
+            end
             if ~isempty(zipPath)
                 fprintf('  Archive  : %s\n', zipPath);
             end

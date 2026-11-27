@@ -24,6 +24,7 @@ function summary = sm_car_batch_sim(userCfg)
 %     +batch_sim/Parallel.m        parpool lifecycle, DataQueue streaming & parfeval dispatch
 %     +batch_sim/workerRunGroup.m  parfeval worker entry point (isolated cache dir)
 %     +batch_sim/Progress.m        Live TUI banner, progress bar, ETA & summary table
+%     +batch_sim/BatchLog.m        Crash-resilient batch.log, JSONL, error dumps & checkpoints
 %     +batch_sim/Logging.m         OutBus/yout & logsout extraction, bus/path filtering, t_end
 %     +batch_sim/IO.m              -v7/-v7.3 MAT export, manifest CSV, ZIP & SDI cleanup
 %
@@ -131,7 +132,8 @@ function summary = sm_car_batch_sim(userCfg)
     effWorkers = batch_sim.Execution.resolveWorkers(reqWorkers, nRuns);
     execGroups = batch_sim.Execution.buildGroups(normRuns, cfg.useFastRestart, effWorkers);
 
-    tracker = batch_sim.Progress(nRuns, numel(execGroups), effWorkers);
+    batchLog = batch_sim.BatchLog(cfg, normRuns, execGroups, effWorkers);
+    tracker  = batch_sim.Progress(nRuns, numel(execGroups), effWorkers, batchLog);
     tracker.printBanner(cfg, execGroups);
 
     results  = repmat(batch_sim.Config.emptyResult(), nRuns, 1);
@@ -162,11 +164,14 @@ function summary = sm_car_batch_sim(userCfg)
     % 6. Final summary
     % ---------------------------------------------------------------------
     totalWall = toc(batchTic);
+    batchLog.recordBatchComplete(results, totalWall, manifestPath, zipPath);
     tracker.printSummary(results, totalWall, manifestPath, zipPath);
 
     summary = struct();
     summary.outputDir    = cfg.outputDir;
     summary.manifestPath = manifestPath;
+    summary.logPath      = batchLog.LogPath;
+    summary.eventsPath   = batchLog.JsonlPath;
     summary.zipPath      = zipPath;
     summary.totalWall_s  = totalWall;
     summary.results      = results;

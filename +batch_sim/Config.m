@@ -36,6 +36,7 @@ classdef Config
             cfg.useFastRestart          = true;      % Groups same-maneuver tunable sweeps (muScale/tvParams/stopTime) to skip recompiles
             cfg.shutDownPoolAfterBatch  = false;     % Set true to delete(gcp) after batch to immediately free worker RAM
             cfg.lowMemoryMode           = true;      % Skips loading sm_car on parallel client (saves ~2.5 GB RAM & ~90 s) & avoids R2026b close_system hangs
+            cfg.enableBatchLog          = true;      % Crash-resilient batch.log, batch_events.jsonl, error dumps & incremental manifest
             cfg.logBuses                = {};        % Empty = all buses; or subset of {'VehBus','DrvBus','CtrlBus','RdBus','PostBus','TrlBus'}
             cfg.logElements             = {};        % Empty = keep all elements/buses; or cell array of element/bus names
             cfg.logSignalPaths          = {};        % Empty = keep full elements; or dot-paths e.g. {'VehBus.Chassis.Body.CG.gx','VehBus.Chassis.Whl*.n'}

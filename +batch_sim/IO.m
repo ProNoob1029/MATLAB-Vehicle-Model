@@ -57,6 +57,15 @@ classdef IO
                 end
                 zipPath = fullfile(cfg.outputDir, zipName);
                 filesToZip = [exportedFiles, {manifestPath}];
+                extraLogs = { ...
+                    fullfile(cfg.outputDir, 'batch.log'), ...
+                    fullfile(cfg.outputDir, 'batch_events.jsonl'), ...
+                    fullfile(cfg.outputDir, 'batch_config_snapshot.json')};
+                for k = 1:numel(extraLogs)
+                    if exist(extraLogs{k}, 'file') == 2
+                        filesToZip{end+1} = extraLogs{k}; %#ok<AGROW>
+                    end
+                end
                 fprintf('\n[zip] Compressing %d file(s) -> %s\n', numel(filesToZip), zipPath);
                 zip(zipPath, filesToZip);
                 zInfo = dir(zipPath);

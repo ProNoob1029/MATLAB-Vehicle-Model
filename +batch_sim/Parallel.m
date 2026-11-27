@@ -52,7 +52,18 @@ classdef Parallel
                         results(r.index) = r;
                     end
                 catch ME
-                    fprintf(2, '[parpool] Group future failed: %s\n', ME.message);
+                    errReport = batch_sim.BatchLog.formatException(ME);
+                    crashEv = struct( ...
+                        'type', 'worker_crash', 'workerLabel', '[PAR]', ...
+                        'index', 0, 'tag', 'worker_future', ...
+                        'message', sprintf('Group future failed: %s', ME.message), ...
+                        'errorId', ME.identifier, 'errorReport', errReport, ...
+                        'mem', batch_sim.BatchLog.sampleMemory());
+                    if ~isempty(tracker) && isa(tracker, 'batch_sim.Progress')
+                        tracker.handleEvent(crashEv);
+                    else
+                        fprintf(2, '[parpool] Group future failed: %s\n', ME.message);
+                    end
                     if ~cfg.continueOnError
                         rethrow(ME);
                     end
