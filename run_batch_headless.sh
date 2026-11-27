@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # ============================================================================
-# run_batch_headless.sh  —  Headless MATLAB batch launcher for SSVT_FSAE (Linux)
+# run_batch_headless.sh -- Headless MATLAB batch launcher & TUI (Linux)
 #
 # Usage:
-#   ./run_batch_headless.sh [path/to/batch_config.json]
-#   ./run_batch_headless.sh --default
+#   ./run_batch_headless.sh [path/to/batch_config.json | --default] [options]
 #
-# If no JSON path is provided:
-#   - On a desktop session with zenity or kdialog, opens a file picker dialog.
-#   - In a pure terminal / SSH session, checks for ./batch_config.json or asks
-#     whether to run the default sm_car_batch_sim() batch.
+# Options:
+#   --default         Run default sm_car_batch_sim() batch without prompting
+#   --workers N       Override cfg.numWorkers (e.g. --workers 2)
+#   --no-zip          Override cfg.createZip = false
+#   --log <file>      Tee live output to <file> as well as the terminal
+#   --no-color        Disable ANSI terminal colors
+#   -h, --help        Show this help message
 # ============================================================================
 
 set -euo pipefail
@@ -19,24 +21,73 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CONFIG_PATH=""
 RUN_DEFAULT=0
+WORKERS_OVR=""
+NO_ZIP=0
+NO_COLOR_FLAG=0
+LOG_FILE=""
 
-for arg in "$@"; do
-    case "$arg" in
+show_help() {
+    cat <<'EOF'
+SSVT_FSAE Headless Batch Runner (Linux)
+Usage: ./run_batch_headless.sh [path/to/batch_config.json | --default] [options]
+
+Options:
+  --default         Run default sm_car_batch_sim() batch without prompting
+  --workers N       Override cfg.numWorkers (1=serial, 2=recommended on 16 GB)
+  --no-zip          Skip creating the final .zip archive
+  --log <file>      Tee live output to <file> as well as the terminal
+  --no-color        Disable ANSI terminal colors
+  -h, --help        Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --default)
             RUN_DEFAULT=1
+            shift
+            ;;
+        --no-zip)
+            NO_ZIP=1
+            shift
+            ;;
+        --no-color)
+            NO_COLOR_FLAG=1
+            shift
+            ;;
+        --workers)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERROR] --workers requires a numeric argument." >&2
+                exit 1
+            fi
+            WORKERS_OVR="$2"
+            shift 2
+            ;;
+        --log)
+            if [[ $# -lt 2 ]]; then
+                echo "[ERROR] --log requires a file path argument." >&2
+                exit 1
+            fi
+            if [[ "$2" = /* ]]; then
+                LOG_FILE="$2"
+            else
+                LOG_FILE="$ORIG_DIR/$2"
+            fi
+            shift 2
             ;;
         -h|--help)
-            echo "Usage: ./run_batch_headless.sh [path/to/batch_config.json | --default]"
+            show_help
             exit 0
             ;;
         *)
             if [[ -z "$CONFIG_PATH" ]]; then
-                if [[ "$arg" = /* ]]; then
-                    CONFIG_PATH="$arg"
+                if [[ "$1" = /* ]]; then
+                    CONFIG_PATH="$1"
                 else
-                    CONFIG_PATH="$ORIG_DIR/$arg"
+                    CONFIG_PATH="$ORIG_DIR/$1"
                 fi
             fi
+            shift
             ;;
     esac
 done
@@ -97,8 +148,6 @@ if [[ -n "$CONFIG_PATH" ]]; then
         exit 1
     fi
     CONFIG_PATH="$(cd "$(dirname "$CONFIG_PATH")" && pwd)/$(basename "$CONFIG_PATH")"
-    MATLAB_CFG="${CONFIG_PATH//\'/\'\'}"
-    MATLAB_CMD="sm_car_batch_sim('${MATLAB_CFG}');"
 else
     if [[ "$RUN_DEFAULT" -eq 0 ]]; then
         read -r -p "No JSON selected. Run default sm_car_batch_sim() batch? [y/N]: " RUN_DEF
@@ -107,34 +156,124 @@ else
             exit 0
         fi
     fi
-    MATLAB_CMD="sm_car_batch_sim();"
 fi
 
-echo ""
-echo "============================================================================"
-echo " SSVT_FSAE Headless Batch Runner (Linux)"
-echo " Project : $ROOT_DIR"
-echo " MATLAB  : $MATLAB_BIN"
-if [[ -n "$CONFIG_PATH" ]]; then
-    echo " Config  : $CONFIG_PATH"
+# Enable ANSI colors only when stdout is a TTY and neither --no-color nor --log is set
+if [[ "$NO_COLOR_FLAG" -eq 1 || -n "$LOG_FILE" || ! -t 1 ]]; then
+    export BATCH_TUI_COLOR=0
 else
-    echo " Config  : (default_config inside sm_car_batch_sim.m)"
+    export BATCH_TUI_COLOR=1
 fi
-echo " Tip     : Close MATLAB Desktop UI / heavy browsers for max RAM headroom."
-echo "============================================================================"
+
+# Pre-flight system & config dashboard
+HOST_NAME="$(hostname 2>/dev/null || echo 'linux')"
+CPU_CORES="$(nproc 2>/dev/null || echo '?')"
+RAM_INFO="unknown"
+FREE_GB="999"
+if [[ -r /proc/meminfo ]]; then
+    MEM_TOT_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+    MEM_AVAIL_KB="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+    TOT_GB="$(awk -v k="$MEM_TOT_KB" 'BEGIN {printf "%.1f", k/1048576}')"
+    FREE_GB="$(awk -v k="$MEM_AVAIL_KB" 'BEGIN {printf "%.1f", k/1048576}')"
+    RAM_INFO="${FREE_GB} / ${TOT_GB} GB available"
+fi
+
+BATCH_LINE=""
+EFF_W="${WORKERS_OVR:-1}"
+if [[ -n "$CONFIG_PATH" ]] && command -v python3 >/dev/null 2>&1; then
+    BATCH_META="$(python3 - "$CONFIG_PATH" "${WORKERS_OVR}" "$NO_ZIP" <<'PY' 2>/dev/null || true
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+runs = cfg.get('runs') or cfg.get('maneuvers') or [None]*13
+n_runs = len(runs) if isinstance(runs, list) else 1
+w = int(sys.argv[2]) if sys.argv[2] else int(cfg.get('numWorkers', 1))
+fr = cfg.get('useFastRestart', True)
+lm = cfg.get('lowMemoryMode', True)
+zp = False if sys.argv[3] == '1' else cfg.get('createZip', True)
+mv = cfg.get('matVersion', '-v7')
+print(f"{w}|{n_runs} run(s) | workers={w} | fastRestart={fr} | lowMem={lm} | mat={mv} | zip={zp}")
+PY
+)"
+    if [[ -n "$BATCH_META" ]]; then
+        EFF_W="${BATCH_META%%|*}"
+        BATCH_LINE="${BATCH_META#*|}"
+    fi
+fi
+
+# Color helpers for Linux TTY dashboard
+if [[ "$BATCH_TUI_COLOR" == "1" ]]; then
+    C_DIM=$'\033[90m'; C_CYAN=$'\033[1;36m'; C_GRN=$'\033[1;32m'; C_YEL=$'\033[33m'; C_RED=$'\033[1;31m'; C_RST=$'\033[0m'
+else
+    C_DIM=""; C_CYAN=""; C_GRN=""; C_YEL=""; C_RED=""; C_RST=""
+fi
+
+echo ""
+echo "${C_DIM}============================================================================${C_RST}"
+echo "  ${C_CYAN}SSVT_FSAE Headless Batch Runner (Linux)${C_RST}"
+echo "${C_DIM}----------------------------------------------------------------------------${C_RST}"
+echo "  Host    : $HOST_NAME | CPU: ${CPU_CORES} threads | RAM: $RAM_INFO"
+echo "${C_DIM}  Project : $ROOT_DIR${C_RST}"
+echo "${C_DIM}  MATLAB  : $MATLAB_BIN${C_RST}"
+if [[ -n "$CONFIG_PATH" ]]; then
+    echo "  Config  : $CONFIG_PATH"
+    [[ -n "$BATCH_LINE" ]] && echo "  ${C_CYAN}Batch   : $BATCH_LINE${C_RST}"
+else
+    echo "  ${C_CYAN}Config  : default_config (13 maneuvers) | workers=$EFF_W${C_RST}"
+fi
+if awk -v f="$FREE_GB" -v w="$EFF_W" 'BEGIN {exit !(f < (1.5 + w * 4.5))}'; then
+    NEED_GB="$(awk -v w="$EFF_W" 'BEGIN {printf "%.1f", 1.5 + w * 4.5}')"
+    echo "  ${C_YEL}[WARN]  : Available RAM (${FREE_GB} GB) is below typical peak (~${NEED_GB} GB for ${EFF_W}w).${C_RST}"
+else
+    echo "  ${C_GRN}Memory  : OK (sufficient available RAM headroom for launch)${C_RST}"
+fi
+echo "${C_DIM}============================================================================${C_RST}"
 echo ""
 
+# Build MATLAB command with optional --workers / --no-zip overrides
+if [[ -n "$CONFIG_PATH" ]]; then
+    MATLAB_CFG="${CONFIG_PATH//\'/\'\'}"
+    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 ]]; then
+        MATLAB_CMD="cfg = jsondecode(fileread('${MATLAB_CFG}'));"
+        [[ -n "$WORKERS_OVR" ]] && MATLAB_CMD="${MATLAB_CMD} cfg.numWorkers = ${WORKERS_OVR};"
+        [[ "$NO_ZIP" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.createZip = false;"
+        MATLAB_CMD="${MATLAB_CMD} sm_car_batch_sim(cfg);"
+    else
+        MATLAB_CMD="sm_car_batch_sim('${MATLAB_CFG}');"
+    fi
+else
+    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 ]]; then
+        MATLAB_CMD="cfg = struct();"
+        [[ -n "$WORKERS_OVR" ]] && MATLAB_CMD="${MATLAB_CMD} cfg.numWorkers = ${WORKERS_OVR};"
+        [[ "$NO_ZIP" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.createZip = false;"
+        MATLAB_CMD="${MATLAB_CMD} sm_car_batch_sim(cfg);"
+    else
+        MATLAB_CMD="sm_car_batch_sim();"
+    fi
+fi
+
+START_TS="$(date +%s)"
 set +e
-"$MATLAB_BIN" -batch "$MATLAB_CMD"
-EXIT_CODE=$?
+if [[ -n "$LOG_FILE" ]]; then
+    echo "[log] Mirroring output to: $LOG_FILE"
+    "$MATLAB_BIN" -batch "$MATLAB_CMD" 2>&1 | tee "$LOG_FILE"
+    EXIT_CODE="${PIPESTATUS[0]}"
+else
+    "$MATLAB_BIN" -batch "$MATLAB_CMD"
+    EXIT_CODE=$?
+fi
 set -e
+
+END_TS="$(date +%s)"
+ELAPSED=$((END_TS - START_TS))
+ELAPSED_MIN=$((ELAPSED / 60))
+ELAPSED_REM=$((ELAPSED % 60))
 
 echo ""
 echo "============================================================================"
 if [[ "$EXIT_CODE" -eq 0 ]]; then
-    echo " Headless batch finished cleanly (exit code 0)."
+    echo "  Headless batch finished cleanly (exit code 0) in ${ELAPSED_MIN}m ${ELAPSED_REM}s."
 else
-    echo " Headless batch exited with error code $EXIT_CODE."
+    echo "  Headless batch exited with error code $EXIT_CODE after ${ELAPSED_MIN}m ${ELAPSED_REM}s."
 fi
 echo "============================================================================"
 

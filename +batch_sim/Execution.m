@@ -74,7 +74,15 @@ classdef Execution
             end
         end
 
-        function grpResults = runGroup(mdl, grp, baseline, cfg, totalRuns, workerPrefix)
+        function grpResults = runGroup(mdl, grp, baseline, cfg, totalRuns, workerPrefix, progressSink)
+            if nargin < 7
+                progressSink = [];
+            end
+            workerLabel = strtrim(char(workerPrefix));
+            if isempty(workerLabel)
+                workerLabel = '[S1]';
+            end
+
             nGrp = numel(grp.indices);
             grpResults = repmat(batch_sim.Config.emptyResult(), nGrp, 1);
 
@@ -95,9 +103,6 @@ classdef Execution
                 res.maneuver = runSpec.maneuver;
                 res.tag      = runSpec.tag;
 
-                fprintf('\n%s[%d/%d] Maneuver: %s | Tag: %s\n', ...
-                    workerPrefix, iRun, totalRuns, runSpec.maneuver, runSpec.tag);
-
                 runTic = tic;
                 sdiIdsBefore = batch_sim.IO.safeSdiRunIds();
 
@@ -112,33 +117,40 @@ classdef Execution
                         groupConfigMode = configMode;
                         groupConfigNote = configNote;
                         res.configMode  = configMode;
-                        if ~isempty(configNote)
-                            fprintf('%s  [config:%s] %s\n', workerPrefix, configMode, configNote);
-                        end
 
                         if strcmp(configMode, 'skipped')
                             res.status     = 'SKIPPED';
                             res.wallTime_s = toc(runTic);
                             res.message    = configNote;
                             grpResults(k)  = res;
+                            batch_sim.Progress.emit(progressSink, struct( ...
+                                'type', 'run_skip', 'workerLabel', workerLabel, ...
+                                'index', iRun, 'maneuver', runSpec.maneuver, ...
+                                'tag', runSpec.tag, 'message', configNote));
                             continue;
                         end
 
                         groupDefaultStopTime = get_param(mdl, 'StopTime');
                         tweaksDesc = batch_sim.Tweaks.applyAll(mdl, runSpec, baseline);
                         res.tweaksDesc = tweaksDesc;
-                        if ~isempty(tweaksDesc)
-                            fprintf('%s  [tweaks] %s\n', workerPrefix, tweaksDesc);
-                        end
 
                         stopTimeStr = batch_sim.Execution.resolveStopTimeStr(runSpec, groupDefaultStopTime);
                         if useFR
                             set_param(mdl, 'FastRestart', 'on');
                             frActive = true;
-                            fprintf('%s  [sim:FastRestart compile] Running (StopTime = %s s)...\n', ...
-                                workerPrefix, stopTimeStr);
+                            simModeLabel = sprintf('FR compile, t=%ss', stopTimeStr);
                         else
-                            fprintf('%s  [sim] Running (StopTime = %s s)...\n', workerPrefix, stopTimeStr);
+                            simModeLabel = sprintf('Normal, t=%ss', stopTimeStr);
+                        end
+
+                        batch_sim.Progress.emit(progressSink, struct( ...
+                            'type', 'run_start', 'workerLabel', workerLabel, ...
+                            'index', iRun, 'maneuver', runSpec.maneuver, ...
+                            'tag', runSpec.tag, 'tweaks', tweaksDesc, 'simMode', simModeLabel));
+                        if ~isempty(configNote) && ~strcmp(configMode, 'native')
+                            batch_sim.Progress.emit(progressSink, struct( ...
+                                'type', 'run_info', 'workerLabel', workerLabel, ...
+                                'message', sprintf('[config:%s] %s', configMode, configNote)));
                         end
 
                         out = batch_sim.Execution.runSim(mdl, cfg.suppressSimWarnings, stopTimeStr);
@@ -152,13 +164,14 @@ classdef Execution
                         try
                             tweaksDesc = batch_sim.Tweaks.applyTunableFastRestart(mdl, runSpec, baseline);
                             res.tweaksDesc = tweaksDesc;
-                            if ~isempty(tweaksDesc)
-                                fprintf('%s  [tweaks:FastRestart] %s\n', workerPrefix, tweaksDesc);
-                            end
 
                             stopTimeStr = batch_sim.Execution.resolveStopTimeStr(runSpec, groupDefaultStopTime);
-                            fprintf('%s  [sim:FastRestart warm] Running (StopTime = %s s)...\n', ...
-                                workerPrefix, stopTimeStr);
+                            batch_sim.Progress.emit(progressSink, struct( ...
+                                'type', 'run_start', 'workerLabel', workerLabel, ...
+                                'index', iRun, 'maneuver', runSpec.maneuver, ...
+                                'tag', runSpec.tag, 'tweaks', tweaksDesc, ...
+                                'simMode', sprintf('FR warm, t=%ss', stopTimeStr)));
+
                             out = batch_sim.Execution.runSim(mdl, cfg.suppressSimWarnings, stopTimeStr);
                             if ~isempty(out.ErrorMessage)
                                 error('sm_car_batch_sim:FastRestartSimFailed', '%s', out.ErrorMessage);
@@ -166,8 +179,10 @@ classdef Execution
                             res.fastRestartUsed = true;
                         catch ME_fr
                             % Safe automatic fallback to full non-Fast-Restart simulation
-                            fprintf('%s  [FastRestart fallback] %s — retrying with full recompile...\n', ...
-                                workerPrefix, ME_fr.message);
+                            batch_sim.Progress.emit(progressSink, struct( ...
+                                'type', 'run_warn', 'workerLabel', workerLabel, ...
+                                'index', iRun, ...
+                                'message', sprintf('FastRestart fallback (%s) — retrying full recompile', ME_fr.message)));
                             batch_sim.Workspace.disableFastRestart(mdl);
                             frActive = false;
                             batch_sim.Workspace.restoreBaseline(mdl, baseline);
@@ -218,12 +233,12 @@ classdef Execution
                     res.fileSizeMB   = fileSizeMB;
                     res.message      = groupConfigNote;
 
-                    frTag = '';
-                    if res.fastRestartUsed
-                        frTag = ' [FR]';
-                    end
-                    fprintf('%s  [OK%s] t_end=%.2f s | wall=%.1f s | %d elements | %.2f MB -> %s\n', ...
-                        workerPrefix, frTag, simEndTime, res.wallTime_s, data.numElements, fileSizeMB, matPath);
+                    batch_sim.Progress.emit(progressSink, struct( ...
+                        'type', 'run_done', 'workerLabel', workerLabel, ...
+                        'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
+                        'fastRestartUsed', res.fastRestartUsed, ...
+                        'simEndTime_s', simEndTime, 'wallTime_s', res.wallTime_s, ...
+                        'numElements', data.numElements, 'fileSizeMB', fileSizeMB));
 
                     clear out data;
 
@@ -233,7 +248,10 @@ classdef Execution
                     res.status     = 'FAILED';
                     res.wallTime_s = toc(runTic);
                     res.message    = ME.message;
-                    fprintf(2, '%s  [FAILED] %s\n', workerPrefix, ME.message);
+                    batch_sim.Progress.emit(progressSink, struct( ...
+                        'type', 'run_fail', 'workerLabel', workerLabel, ...
+                        'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
+                        'wallTime_s', res.wallTime_s, 'message', ME.message));
                     if ~cfg.continueOnError
                         batch_sim.IO.cleanupNewSdiRuns(sdiIdsBefore, cfg.clearSdiAfterRun);
                         rethrow(ME);

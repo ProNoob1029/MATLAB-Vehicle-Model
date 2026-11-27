@@ -27,7 +27,8 @@ classdef Workspace
             % isn't open yet, bootstrap paths and databases directly without calling
             % startup_sm_car's open_system('sm_car') on the client (~2.5 GB RAM & ~90 s saved).
             if lightweightBootstrap && ~alreadyOpen
-                fprintf('[lowMem] Lightweight project bootstrap (no client sm_car load)...\n');
+                tBoot = tic;
+                fprintf('[boot] Loading project paths & databases (lightweight, no client sm_car)... ');
                 origDir = pwd;
                 cd(projectRoot);
                 dirGuard = onCleanup(@() cd(origDir)); %#ok<NASGU>
@@ -46,29 +47,32 @@ classdef Workspace
                     customCode = dir(fullfile(projectRoot, '**', 'custom_abs.ssc'));
                     if ~isempty(customCode)
                         cd(customCode(1).folder);
-                        ssc_build;
+                        evalc('ssc_build;');
                         cd(projectRoot);
                     end
                 end
 
+                % Suppress ~55 lines of verbose startup chatter while preserving errors
                 Visual = sm_car_param_visual('default');
                 assignin('base', 'Visual', Visual);
-                evalin('base', 'Vehicle = sm_car_read_database;');
-                sm_car_gen_init_database;
+                evalc('evalin(''base'', ''Vehicle = sm_car_read_database;'');');
+                evalc('sm_car_gen_init_database;');
                 evalin('base', 'Init = IDatabase.Skidpad.FSAE_Achilles;');
-                sm_car_import_maneuver_data;
-                sm_car_gen_driver_database;
-                CDatabase.Camera = sm_car_gen_camera_database;
+                evalc('sm_car_import_maneuver_data;');
+                evalc('sm_car_gen_driver_database;');
+                [~, camDb] = evalc('sm_car_gen_camera_database');
+                CDatabase.Camera = camDb;
                 assignin('base', 'CDatabase', CDatabase);
-                Scene = sm_car_import_scene_data;
+                [~, Scene] = evalc('sm_car_import_scene_data');
                 assignin('base', 'Scene', Scene);
-                Control = sm_car_import_control_param;
+                [~, Control] = evalc('sm_car_import_control_param');
                 Control.TrqVec = Control.Ideal_L1_R1_L2_R2_achilles;
                 assignin('base', 'Control', Control);
 
                 % Mirror startup_sm_car solver patches
                 try limitDerivativePerturbations(); catch, end
                 try daesscSetMultibody(); catch, end
+                fprintf('done (%.1f s)\n', toc(tBoot));
                 return;
             end
 

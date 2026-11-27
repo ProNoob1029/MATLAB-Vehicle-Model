@@ -21,8 +21,9 @@ function summary = sm_car_batch_sim(userCfg)
 %     +batch_sim/Maneuvers.m       Native maneuver config, aliases, tire class & fallbacks
 %     +batch_sim/Tweaks.m          Per-run parameter hooks (mu, mass, TV/controller, custom)
 %     +batch_sim/Execution.m       Worker sizing, Fast Restart grouping & group execution loop
-%     +batch_sim/Parallel.m        parpool lifecycle, worker env capture & parfeval dispatch
+%     +batch_sim/Parallel.m        parpool lifecycle, DataQueue streaming & parfeval dispatch
 %     +batch_sim/workerRunGroup.m  parfeval worker entry point (isolated cache dir)
+%     +batch_sim/Progress.m        Live TUI banner, progress bar, ETA & summary table
 %     +batch_sim/Logging.m         OutBus/yout & logsout extraction, bus/path filtering, t_end
 %     +batch_sim/IO.m              -v7/-v7.3 MAT export, manifest CSV, ZIP & SDI cleanup
 %
@@ -130,29 +131,26 @@ function summary = sm_car_batch_sim(userCfg)
     effWorkers = batch_sim.Execution.resolveWorkers(reqWorkers, nRuns);
     execGroups = batch_sim.Execution.buildGroups(normRuns, cfg.useFastRestart, effWorkers);
 
-    fprintf('\n==============================================================\n');
-    fprintf(' sm_car Batch Runner | %d run(s) | %d group(s) | workers=%d | fastRestart=%s | lowMem=%s\n', ...
-        nRuns, numel(execGroups), effWorkers, string(logical(cfg.useFastRestart)), string(logical(cfg.lowMemoryMode)));
-    fprintf(' Output dir: %s\n', cfg.outputDir);
-    fprintf('==============================================================\n');
+    tracker = batch_sim.Progress(nRuns, numel(execGroups), effWorkers);
+    tracker.printBanner(cfg, execGroups);
 
     results  = repmat(batch_sim.Config.emptyResult(), nRuns, 1);
     batchTic = tic;
 
     % ---------------------------------------------------------------------
-    % 4. Execute groups serially or in parallel via parpool + parfeval
+    % 4. Execute groups serially or in parallel via parpool + DataQueue
     % ---------------------------------------------------------------------
     if effWorkers <= 1
         for iGrp = 1:numel(execGroups)
             batch_sim.Workspace.prepareModel(mdl, cfg);
-            grpRes = batch_sim.Execution.runGroup(mdl, execGroups{iGrp}, baseline, cfg, nRuns, '');
+            grpRes = batch_sim.Execution.runGroup(mdl, execGroups{iGrp}, baseline, cfg, nRuns, '[S1] ', tracker);
             for k = 1:numel(grpRes)
                 results(grpRes(k).index) = grpRes(k);
             end
         end
     else
         results = batch_sim.Parallel.executeGroups( ...
-            projectRoot, mdl, execGroups, baseline, cfg, nRuns, effWorkers, results);
+            projectRoot, mdl, execGroups, baseline, cfg, nRuns, effWorkers, results, tracker);
     end
 
     % ---------------------------------------------------------------------
@@ -164,18 +162,7 @@ function summary = sm_car_batch_sim(userCfg)
     % 6. Final summary
     % ---------------------------------------------------------------------
     totalWall = toc(batchTic);
-    nOk       = sum(strcmp({results.status}, 'OK'));
-    nSkipped  = sum(strcmp({results.status}, 'SKIPPED'));
-    nFailed   = sum(strcmp({results.status}, 'FAILED'));
-
-    fprintf('\n==============================================================\n');
-    fprintf(' Batch complete in %.1f s | OK: %d | SKIPPED: %d | FAILED: %d\n', ...
-        totalWall, nOk, nSkipped, nFailed);
-    fprintf(' Manifest: %s\n', manifestPath);
-    if ~isempty(zipPath)
-        fprintf(' Archive:  %s\n', zipPath);
-    end
-    fprintf('==============================================================\n');
+    tracker.printSummary(results, totalWall, manifestPath, zipPath);
 
     summary = struct();
     summary.outputDir    = cfg.outputDir;

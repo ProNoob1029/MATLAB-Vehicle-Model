@@ -2,12 +2,22 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================================
-REM run_batch_headless.bat -- Headless MATLAB batch launcher for SSVT_FSAE
+REM run_batch_headless.bat -- Headless MATLAB batch launcher & TUI for SSVT_FSAE
 REM
 REM Usage:
 REM   1) Drag & drop a batch_config.json file onto this .bat file
 REM   2) Double-click to choose a batch_config.json via Windows file picker
-REM   3) CLI: run_batch_headless.bat [path\to\batch_config.json] [--no-pause]
+REM   3) CLI:
+REM      run_batch_headless.bat [batch_config.json | --default] [options]
+REM
+REM Options:
+REM   --default         Run default sm_car_batch_sim() batch without prompt
+REM   --workers N       Override cfg.numWorkers (e.g. --workers 2)
+REM   --no-zip          Override cfg.createZip = false
+REM   --log <file>      Tee console output to a log file
+REM   --no-color        Disable ANSI terminal colors
+REM   --no-pause        Exit immediately without waiting for keypress
+REM   -h, --help        Show this help message
 REM ============================================================================
 
 set "ROOT_DIR=%~dp0"
@@ -15,15 +25,80 @@ if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 cd /d "%ROOT_DIR%"
 
 set "CONFIG_PATH="
+set "RUN_DEFAULT=0"
 set "NO_PAUSE=0"
+set "NO_COLOR_FLAG=0"
+set "NO_ZIP=0"
+set "WORKERS_OVR="
+set "LOG_FILE="
 
-for %%A in (%*) do (
-    if /I "%%~A"=="--no-pause" (
-        set "NO_PAUSE=1"
-    ) else (
-        if not defined CONFIG_PATH set "CONFIG_PATH=%%~fA"
-    )
+:parse_args
+if "%~1"=="" goto done_args
+if /I "%~1"=="-h" goto show_help
+if /I "%~1"=="--help" goto show_help
+if /I "%~1"=="--default" (
+    set "RUN_DEFAULT=1"
+    shift
+    goto parse_args
 )
+if /I "%~1"=="--no-pause" (
+    set "NO_PAUSE=1"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--no-color" (
+    set "NO_COLOR_FLAG=1"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--no-zip" (
+    set "NO_ZIP=1"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--workers" (
+    if "%~2"=="" (
+        echo [ERROR] --workers requires a numeric argument.
+        exit /b 1
+    )
+    set "WORKERS_OVR=%~2"
+    shift
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--log" (
+    if "%~2"=="" (
+        echo [ERROR] --log requires a file path argument.
+        exit /b 1
+    )
+    set "LOG_FILE=%~f2"
+    shift
+    shift
+    goto parse_args
+)
+if not defined CONFIG_PATH (
+    set "CONFIG_PATH=%~f1"
+)
+shift
+goto parse_args
+
+:show_help
+echo.
+echo SSVT_FSAE Headless Batch Runner ^(Windows^)
+echo Usage: run_batch_headless.bat [batch_config.json ^| --default] [options]
+echo.
+echo Options:
+echo   --default         Run default sm_car_batch_sim^(^) batch without prompting
+echo   --workers N       Override cfg.numWorkers ^(1=serial, 2=recommended on 16 GB^)
+echo   --no-zip          Skip creating the final .zip archive
+echo   --log ^<file^>      Tee live output to ^<file^> as well as the terminal
+echo   --no-color        Disable ANSI colors ^(plain ASCII output^)
+echo   --no-pause        Do not pause at exit ^(for scheduled / scripted runs^)
+echo   -h, --help        Show this help message
+echo.
+exit /b 0
+
+:done_args
 
 REM Locate matlab.exe (PATH first, then C:\Program Files\MATLAB\*\bin\matlab.exe)
 set "MATLAB_EXE="
@@ -41,9 +116,9 @@ if not defined MATLAB_EXE (
     exit /b 1
 )
 
-REM If no config path was passed/dropped, open a Windows file picker
-if not defined CONFIG_PATH (
-    echo Opening file picker to select batch_config.json ^(Cancel to run default batch^)...
+REM If no config path and not --default, open a Windows file picker
+if not defined CONFIG_PATH if "%RUN_DEFAULT%"=="0" (
+    echo Opening file picker to select batch_config.json ^(Cancel for default batch^)...
     for /f "usebackq delims=" %%F in (`powershell -NoProfile -STA -Command ^
         "Add-Type -AssemblyName System.Windows.Forms; " ^
         "$d = New-Object System.Windows.Forms.OpenFileDialog; " ^
@@ -57,48 +132,130 @@ if not defined CONFIG_PATH (
     )
 )
 
+REM Validate config or confirm default batch
 if defined CONFIG_PATH (
     if not exist "!CONFIG_PATH!" (
         echo [ERROR] Config file not found: !CONFIG_PATH!
         if "%NO_PAUSE%"=="0" pause
         exit /b 1
     )
-    REM Escape single quotes for MATLAB string literal
-    set "MATLAB_CFG=!CONFIG_PATH:'=''!"
-    set "MATLAB_CMD=sm_car_batch_sim('!MATLAB_CFG!');"
 ) else (
-    echo.
-    set /p "RUN_DEF=No JSON selected. Run default sm_car_batch_sim() batch? [y/N]: "
-    if /I not "!RUN_DEF!"=="y" (
-        echo Cancelled.
-        exit /b 0
+    if "%RUN_DEFAULT%"=="0" (
+        echo.
+        set /p "RUN_DEF=No JSON selected. Run default sm_car_batch_sim() batch? [y/N]: "
+        if /I not "!RUN_DEF!"=="y" (
+            echo Cancelled.
+            exit /b 0
+        )
     )
-    set "MATLAB_CMD=sm_car_batch_sim();"
 )
 
-echo.
-echo ============================================================================
-echo  SSVT_FSAE Headless Batch Runner
-echo  Project : %ROOT_DIR%
-echo  MATLAB  : %MATLAB_EXE%
-if defined CONFIG_PATH (
-    echo  Config  : !CONFIG_PATH!
+REM Enable ANSI colors unless --no-color, --log, or NO_COLOR env var is set
+if "%NO_COLOR_FLAG%"=="1" (
+    set "BATCH_TUI_COLOR=0"
+) else if defined LOG_FILE (
+    set "BATCH_TUI_COLOR=0"
+) else if defined NO_COLOR (
+    set "BATCH_TUI_COLOR=0"
 ) else (
-    echo  Config  : ^(default_config inside sm_car_batch_sim.m^)
+    set "BATCH_TUI_COLOR=1"
 )
-echo  Tip     : Close MATLAB Desktop UI / heavy browsers for max RAM headroom.
-echo ============================================================================
-echo.
 
-"%MATLAB_EXE%" -batch "!MATLAB_CMD!"
-set "EXIT_CODE=%ERRORLEVEL%"
+REM Update console window title
+if defined CONFIG_PATH (
+    for %%F in ("!CONFIG_PATH!") do title SSVT_FSAE Batch Runner - %%~nxF
+) else (
+    title SSVT_FSAE Batch Runner - Default Batch
+)
+
+REM Pre-flight system & JSON dashboard (instant, colorized when BATCH_TUI_COLOR=1)
+set "PS_CFG=!CONFIG_PATH!"
+set "PS_WOVR=!WORKERS_OVR!"
+set "PS_NOZIP=!NO_ZIP!"
+set "PS_MATLAB=!MATLAB_EXE!"
+set "PS_ROOT=!ROOT_DIR!"
+powershell -NoProfile -Command ^
+    "$useCol = ($env:BATCH_TUI_COLOR -eq '1') -and (-not [Console]::IsOutputRedirected); " ^
+    "function Out($txt, $col) { if ($useCol -and $col) { Write-Host $txt -ForegroundColor $col } else { Write-Host $txt } }; " ^
+    "$os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1; " ^
+    "$totGB = [math]::Round($os.TotalVisibleMemorySize/1MB, 1); $freeGB = [math]::Round($os.FreePhysicalMemory/1MB, 1); " ^
+    "Write-Host ''; Out '============================================================================' 'DarkGray'; " ^
+    "Out '  SSVT_FSAE Headless Batch Runner (Windows)' 'Cyan'; " ^
+    "Out '----------------------------------------------------------------------------' 'DarkGray'; " ^
+    "Out ('  Host    : {0} | CPU: {1}c/{2}t | RAM: {3} / {4} GB free' -f $env:COMPUTERNAME, $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors, $freeGB, $totGB) 'Gray'; " ^
+    "Out ('  Project : {0}' -f $env:PS_ROOT) 'DarkGray'; " ^
+    "Out ('  MATLAB  : {0}' -f $env:PS_MATLAB) 'DarkGray'; " ^
+    "$effW = 1; " ^
+    "if ($env:PS_CFG) { " ^
+    "  Out ('  Config  : {0}' -f $env:PS_CFG) 'White'; " ^
+    "  try { " ^
+    "    $j = Get-Content -Raw -Path $env:PS_CFG | ConvertFrom-Json; " ^
+    "    $nRuns = if ($j.runs) { @($j.runs).Count } elseif ($j.maneuvers) { @($j.maneuvers).Count } else { 13 }; " ^
+    "    $effW = if ($env:PS_WOVR) { [int]$env:PS_WOVR } elseif ($j.numWorkers) { [int]$j.numWorkers } else { 1 }; " ^
+    "    $fr = if ($null -ne $j.useFastRestart) { $j.useFastRestart } else { $true }; " ^
+    "    $lm = if ($null -ne $j.lowMemoryMode) { $j.lowMemoryMode } else { $true }; " ^
+    "    $zp = if ($env:PS_NOZIP -eq '1') { $false } elseif ($null -ne $j.createZip) { $j.createZip } else { $true }; " ^
+    "    $mv = if ($j.matVersion) { $j.matVersion } else { '-v7' }; " ^
+    "    Out ('  Batch   : {0} run(s) | workers={1} | fastRestart={2} | lowMem={3} | mat={4} | zip={5}' -f $nRuns, $effW, $fr, $lm, $mv, $zp) 'Cyan'; " ^
+    "  } catch { Out '  Batch   : (could not pre-parse JSON; MATLAB will validate)' 'Yellow' } " ^
+    "} else { " ^
+    "  if ($env:PS_WOVR) { $effW = [int]$env:PS_WOVR }; " ^
+    "  Out ('  Config  : default_config (13 maneuvers) | workers={0}' -f $effW) 'Cyan'; " ^
+    "} " ^
+    "$needGB = 1.5 + ($effW * 4.5); " ^
+    "if ($freeGB -lt $needGB) { " ^
+    "  Out ('  [WARN]  : Free RAM ({0} GB) is below typical peak (~{1:N1} GB for {2}w). Close browsers/MATLAB UI for best stability.' -f $freeGB, $needGB, $effW) 'Yellow'; " ^
+    "} else { " ^
+    "  Out '  Memory  : OK (sufficient free RAM headroom for launch)' 'Green'; " ^
+    "} " ^
+    "Out '============================================================================' 'DarkGray'; Write-Host ''"
+
+REM Build MATLAB invocation (applying optional --workers / --no-zip overrides cleanly)
+if defined CONFIG_PATH (
+    set "MATLAB_CFG=!CONFIG_PATH:'=''!"
+    if defined WORKERS_OVR (
+        set "MATLAB_CMD=cfg = jsondecode(fileread('!MATLAB_CFG!')); cfg.numWorkers = !WORKERS_OVR!;"
+        if "%NO_ZIP%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.createZip = false;"
+        set "MATLAB_CMD=!MATLAB_CMD! sm_car_batch_sim(cfg);"
+    ) else if "%NO_ZIP%"=="1" (
+        set "MATLAB_CMD=cfg = jsondecode(fileread('!MATLAB_CFG!')); cfg.createZip = false; sm_car_batch_sim(cfg);"
+    ) else (
+        set "MATLAB_CMD=sm_car_batch_sim('!MATLAB_CFG!');"
+    )
+) else (
+    if defined WORKERS_OVR (
+        set "MATLAB_CMD=cfg = struct('numWorkers', !WORKERS_OVR!);"
+        if "%NO_ZIP%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.createZip = false;"
+        set "MATLAB_CMD=!MATLAB_CMD! sm_car_batch_sim(cfg);"
+    ) else if "%NO_ZIP%"=="1" (
+        set "MATLAB_CMD=sm_car_batch_sim(struct('createZip', false));"
+    ) else (
+        set "MATLAB_CMD=sm_car_batch_sim();"
+    )
+)
+
+for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "[int][double]::Parse((Get-Date -UFormat %%s))"`) do set "START_EPOCH=%%T"
+
+if defined LOG_FILE (
+    echo [log] Mirroring output to: !LOG_FILE!
+    powershell -NoProfile -Command "& '!MATLAB_EXE!' -batch \"!MATLAB_CMD!\" 2>&1 | Tee-Object -FilePath '!LOG_FILE!'; exit $LASTEXITCODE"
+    set "EXIT_CODE=!ERRORLEVEL!"
+) else (
+    "%MATLAB_EXE%" -batch "!MATLAB_CMD!"
+    set "EXIT_CODE=!ERRORLEVEL!"
+)
+
+for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "[int][double]::Parse((Get-Date -UFormat %%s))"`) do set "END_EPOCH=%%T"
+set /a "ELAPSED_SEC=END_EPOCH-START_EPOCH"
+set /a "ELAPSED_MIN=ELAPSED_SEC/60"
+set /a "ELAPSED_REM=ELAPSED_SEC%%60"
 
 echo.
 echo ============================================================================
 if "%EXIT_CODE%"=="0" (
-    echo  Headless batch finished cleanly ^(exit code 0^).
+    echo  Headless batch finished cleanly ^(exit code 0^) in !ELAPSED_MIN!m !ELAPSED_REM!s.
 ) else (
-    echo  Headless batch exited with error code %EXIT_CODE%.
+    echo  Headless batch exited with error code %EXIT_CODE% after !ELAPSED_MIN!m !ELAPSED_REM!s.
 )
 echo ============================================================================
 

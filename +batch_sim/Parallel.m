@@ -1,8 +1,12 @@
 classdef Parallel
-%BATCH_SIM.PARALLEL Process-based parpool lifecycle, worker env snapshot & parfeval dispatch.
+%BATCH_SIM.PARALLEL Process-based parpool lifecycle, DataQueue streaming & parfeval dispatch.
 
     methods (Static)
-        function results = executeGroups(projectRoot, mdl, execGroups, baseline, cfg, totalRuns, effWorkers, results)
+        function results = executeGroups(projectRoot, mdl, execGroups, baseline, cfg, totalRuns, effWorkers, results, tracker)
+            if nargin < 9
+                tracker = [];
+            end
+
             % Capture base-workspace databases & project path ONCE on the client so
             % workers never race on openProject(), Excel imports, or ssc_build().
             workerEnv = batch_sim.Parallel.captureWorkerEnv(projectRoot);
@@ -10,8 +14,10 @@ classdef Parallel
             % Start or reuse a Process-based parpool
             pool = gcp('nocreate');
             if isempty(pool)
+                tPool = tic;
                 fprintf('[parpool] Starting process pool with %d worker(s)...\n', effWorkers);
                 pool = parpool('Processes', effWorkers);
+                fprintf('[parpool] %d worker(s) ready in %.1f s.\n', pool.NumWorkers, toc(tPool));
             else
                 fprintf('[parpool] Reusing active pool (%d worker(s)).\n', pool.NumWorkers);
             end
@@ -20,15 +26,22 @@ classdef Parallel
                 poolGuard = onCleanup(@() batch_sim.Parallel.deletePoolSafe(pool)); %#ok<NASGU>
             end
 
+            % Wire live parallel progress streaming via parallel.pool.DataQueue
+            progressQueue = parallel.pool.DataQueue;
+            if ~isempty(tracker) && isa(tracker, 'batch_sim.Progress')
+                tracker.resetTimer();
+                afterEach(progressQueue, @(ev) tracker.handleEvent(ev));
+            end
+
             nGroups = numel(execGroups);
             futures(1, nGroups) = parallel.FevalFuture;
             for g = 1:nGroups
                 futures(g) = parfeval(pool, @batch_sim.workerRunGroup, 1, ...
-                    projectRoot, mdl, execGroups{g}, baseline, cfg, totalRuns, workerEnv);
+                    projectRoot, mdl, execGroups{g}, baseline, cfg, totalRuns, workerEnv, progressQueue);
             end
             cancelGuard = onCleanup(@() batch_sim.Parallel.cancelPendingFutures(futures)); %#ok<NASGU>
 
-            fprintf('[parpool] Queued %d group(s) dynamically across %d worker(s)...\n', ...
+            fprintf('[parpool] Dispatched %d group(s) across %d worker(s) (live progress active)...\n\n', ...
                 nGroups, pool.NumWorkers);
 
             for completed = 1:nGroups
@@ -37,12 +50,6 @@ classdef Parallel
                     for k = 1:numel(grpRes)
                         r = grpRes(k);
                         results(r.index) = r;
-                        frTag = '';
-                        if r.fastRestartUsed
-                            frTag = ' [FR]';
-                        end
-                        fprintf('[parpool %d/%d] #%02d %s (%s) -> %s%s (wall=%.1f s)\n', ...
-                            completed, nGroups, r.index, r.maneuver, r.tag, r.status, frTag, r.wallTime_s);
                     end
                 catch ME
                     fprintf(2, '[parpool] Group future failed: %s\n', ME.message);

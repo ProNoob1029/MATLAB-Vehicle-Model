@@ -1,9 +1,13 @@
-function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns, workerEnv)
+function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns, workerEnv, progressQueue)
 %BATCH_SIM.WORKERRUNGROUP parfeval entry point executing one run group on a parpool worker.
 %   Kept as a standalone package function so @batch_sim.workerRunGroup serializes
-%   cleanly across Process-based parpool workers with isolated Simulink cache dirs
-%   and zero openProject/ssc_build contention.
+%   cleanly across Process-based parpool workers with isolated Simulink cache dirs,
+%   zero openProject/ssc_build contention, and live DataQueue progress streaming.
     persistent workerInitialized
+
+    if nargin < 8
+        progressQueue = [];
+    end
 
     taskObj = getCurrentTask();
     pidVal  = get_worker_pid();
@@ -12,9 +16,14 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
     else
         wNum = pidVal;
     end
-    workerPrefix = sprintf('[W%d] ', wNum);
+    workerLabel  = sprintf('[W%d]', wNum);
+    workerPrefix = [workerLabel ' '];
 
     if isempty(workerInitialized)
+        batch_sim.Progress.emit(progressQueue, struct( ...
+            'type', 'worker_boot', 'workerLabel', workerLabel, ...
+            'message', sprintf('Bootstrapping worker (PID %d, isolated cache)...', pidVal)));
+
         if ~isempty(workerEnv.projectPaths)
             addpath(workerEnv.projectPaths{:});
         end
@@ -44,10 +53,26 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
         workerInitialized = true;
     end
 
-    % Ensure model is loaded & configured for this group
+    % Ensure model is loaded & configured for this group (emit live load timing)
+    wasLoaded = bdIsLoaded(mdl);
+    if ~wasLoaded
+        batch_sim.Progress.emit(progressQueue, struct( ...
+            'type', 'worker_boot', 'workerLabel', workerLabel, ...
+            'message', sprintf('Loading %s.slx...', mdl)));
+    end
+    tPrep = tic;
     batch_sim.Workspace.prepareModel(mdl, cfg);
+    if ~wasLoaded
+        batch_sim.Progress.emit(progressQueue, struct( ...
+            'type', 'worker_ready', 'workerLabel', workerLabel, ...
+            'message', sprintf('%s loaded in %.1f s — starting %d run(s)', mdl, toc(tPrep), numel(grp.indices))));
+    end
 
-    grpRes = batch_sim.Execution.runGroup(mdl, grp, baseline, cfg, totalRuns, workerPrefix);
+    grpRes = batch_sim.Execution.runGroup(mdl, grp, baseline, cfg, totalRuns, workerPrefix, progressQueue);
+
+    batch_sim.Progress.emit(progressQueue, struct( ...
+        'type', 'group_done', 'workerLabel', workerLabel, ...
+        'message', sprintf('Completed group (%d run(s))', numel(grp.indices))));
 end
 
 function pid = get_worker_pid()
