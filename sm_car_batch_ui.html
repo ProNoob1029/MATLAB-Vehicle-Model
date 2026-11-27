@@ -1,0 +1,1497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>sm_car Batch Simulation Builder — SSVT_FSAE</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --surface: #171a21;
+    --surface-2: #1e232d;
+    --border: #2a3140;
+    --text: #e6eaf2;
+    --muted: #8b95a7;
+    --accent: #4f8cff;
+    --accent-dim: rgba(79, 140, 255, 0.14);
+    --ok: #34d399;
+    --warn: #f59e0b;
+    --danger: #f87171;
+    --radius: 8px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f5f7fa;
+    --surface: #ffffff;
+    --surface-2: #eef1f6;
+    --border: #d8dee9;
+    --text: #1b2230;
+    --muted: #5c677d;
+    --accent: #2563eb;
+    --accent-dim: rgba(37, 99, 235, 0.10);
+    --ok: #059669;
+    --warn: #d97706;
+    --danger: #dc2626;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .brand span { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  button, select, input, textarea {
+    font-family: inherit;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  button {
+    cursor: pointer;
+    font-weight: 500;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.ghost { background: transparent; }
+  button.danger { color: var(--danger); }
+  button.sm { padding: 3px 7px; font-size: 11.5px; }
+
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.95fr);
+    gap: 16px;
+    padding: 16px 20px 28px;
+    max-width: 1480px;
+    margin: 0 auto;
+  }
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .panel-head h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .panel-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+
+  .chip-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .chip:hover { border-color: var(--accent); background: var(--accent-dim); }
+  .chip .sub { color: var(--muted); font-size: 10.5px; }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin: 2px 0 4px;
+  }
+
+  .run-list { display: flex; flex-direction: column; gap: 8px; }
+  .run-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg);
+    overflow: hidden;
+  }
+  .run-card.expanded { border-color: var(--accent); }
+  .run-summary {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    cursor: pointer;
+  }
+  .run-summary:hover { background: var(--surface-2); }
+  .run-idx {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    text-align: center;
+  }
+  .run-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .run-title strong { font-size: 13px; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .badge.accent { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); }
+  .badge.warn { border-color: var(--warn); color: var(--warn); }
+  .run-actions { display: flex; gap: 4px; }
+
+  .run-editor {
+    display: none;
+    padding: 12px;
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+    gap: 10px;
+    flex-direction: column;
+  }
+  .run-card.expanded .run-editor { display: flex; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  @media (max-width: 640px) {
+    .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  }
+
+  label.field { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
+  label.field input, label.field select, label.field textarea { width: 100%; }
+  label.check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+    color: var(--text);
+  }
+  label.check input[type="checkbox"], label.check input[type="radio"] {
+    width: auto;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+
+  .check-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 6px 10px;
+  }
+  .sensor-group {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    background: var(--bg);
+  }
+  .sensor-group-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  .sensor-group-head span { font-size: 11.5px; font-weight: 600; color: var(--text); }
+
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding: 0 14px; background: var(--surface-2); }
+  .tab {
+    padding: 8px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+  }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  pre.code-out {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    overflow: auto;
+    max-height: 290px;
+    white-space: pre;
+    color: var(--text);
+  }
+
+  .empty-state {
+    text-align: center;
+    padding: 24px 12px;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+  }
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    background: var(--surface);
+    border: 1px solid var(--ok);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s;
+    z-index: 50;
+  }
+  .toast.show { opacity: 1; }
+  .hint { font-size: 11px; color: var(--muted); }
+  .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>sm_car Batch Simulation Builder</h1>
+    <span>SSVT_FSAE &middot; sm_car_batch_sim.m</span>
+  </div>
+  <div class="header-actions">
+    <input type="file" id="importFile" accept=".json" style="display:none" />
+    <button class="ghost" id="btnImport" title="Load a previously exported batch_config.json">Import JSON</button>
+    <button id="btnCopyHeadless" title="Copy one-line PowerShell/CMD headless command">Copy Headless CMD</button>
+    <button id="btnCopyMatlab">Copy MATLAB</button>
+    <button id="btnDownloadM">Download .m</button>
+    <button class="primary" id="btnDownloadJson">Download batch_config.json</button>
+    <button class="ghost" id="btnTheme" title="Toggle light/dark theme">&#9680;</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- LEFT COLUMN: MANEUVER QUEUE & MODIFICATIONS -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>1. Batch Runs &amp; Modifications (<span id="runCount">0</span>)</h2>
+      <div style="display:flex;gap:6px;">
+        <button class="sm" id="btnPresetTable">Load All 9 Table Tests</button>
+        <button class="sm danger" id="btnClearRuns">Clear</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div>
+        <div class="section-label">Quick Add — sm_car.slx Test Table (native)</div>
+        <div class="chip-bar" id="chipsNative"></div>
+      </div>
+      <div>
+        <div class="section-label">Quick Add — Extra / Fallback Maneuvers</div>
+        <div class="chip-bar" id="chipsExtra"></div>
+      </div>
+
+      <div class="row-between" style="margin-top:4px;">
+        <div class="section-label" style="margin:0;">Queued Runs (click a row to edit tweaks)</div>
+        <span class="hint">Baseline Vehicle/Control/MDatabase reset automatically before every run</span>
+      </div>
+
+      <div class="run-list" id="runList"></div>
+    </div>
+  </section>
+
+  <!-- RIGHT COLUMN: SIGNALS, EXPORT OPTIONS & CODE OUTPUT -->
+  <div class="stack">
+    <!-- SIGNAL SELECTION -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>2. Signals to Log &amp; Export</h2>
+        <div style="display:flex;gap:6px;">
+          <button class="sm" id="btnSigFull">SDI Full</button>
+          <button class="sm" id="btnSigAutoencoder">Autoencoder Core</button>
+          <button class="sm" id="btnSigMinimal">IMU + Wheels</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div>
+          <div class="section-label">Top-Level Simulink Buses (port DataLogging)</div>
+          <div class="check-grid" id="busChecks"></div>
+        </div>
+
+        <div>
+          <div class="section-label">Export Granularity</div>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;">
+            <label class="check">
+              <input type="radio" name="sigMode" value="all" checked />
+              Keep all logged buses &amp; scope signals
+            </label>
+            <label class="check">
+              <input type="radio" name="sigMode" value="elements" />
+              Select top-level elements
+            </label>
+            <label class="check">
+              <input type="radio" name="sigMode" value="paths" />
+              Filter to specific sensor paths
+            </label>
+          </div>
+        </div>
+
+        <div id="elementsBox" style="display:none;">
+          <div class="section-label">Logged Elements to Keep in <code>data</code></div>
+          <div class="check-grid" id="elementChecks"></div>
+        </div>
+
+        <div id="pathsBox" style="display:none;flex-direction:column;gap:8px;">
+          <div class="section-label">Specific Sensor Paths (supports <code>*</code> wildcards, e.g. <code>VehBus.Chassis.Whl*.n</code>)</div>
+          <div id="sensorGroups" style="display:flex;flex-direction:column;gap:8px;"></div>
+          <label class="field">
+            Additional custom paths (one per line)
+            <textarea id="customPaths" rows="2" placeholder="e.g. VehBus.Chassis.SuspA1.Steer.aWheel&#10;CtrlBus"></textarea>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- BATCH SETTINGS -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>3. Batch &amp; Export Settings</h2>
+      </div>
+      <div class="panel-body">
+        <div class="grid-3">
+          <label class="field">
+            Parallel Workers (parpool)
+            <select id="cfgNumWorkers">
+              <option value="1">1 — Serial (~5 GB RAM)</option>
+              <option value="2">2 — parpool (~10–12 GB, max on 16 GB)</option>
+              <option value="3">3 — parpool (24+ GB RAM)</option>
+              <option value="4">4 — parpool (32+ GB RAM)</option>
+            </select>
+          </label>
+          <label class="field">
+            MAT Format
+            <select id="cfgMatVersion">
+              <option value="-v7">-v7 (compressed, SDI default)</option>
+              <option value="-v7.3">-v7.3 (HDF5, &gt;2 GB / Python h5py)</option>
+            </select>
+          </label>
+          <label class="field">
+            Custom Output Dir (optional)
+            <input type="text" id="cfgOutputDir" placeholder="Default: work/batch_exports/batch_<timestamp>" />
+          </label>
+        </div>
+        <div class="check-grid">
+          <label class="check" title="Groups same-maneuver tunable sweeps (muScale, tvParams, stopTime) to skip recompiles"><input type="checkbox" id="cfgFastRestart" checked /> Fast Restart (compatible sweeps)</label>
+          <label class="check" title="Skips loading sm_car on the parallel client (lightweight bootstrap), saving ~2.5 GB RAM and ~90 s startup"><input type="checkbox" id="cfgLowMemory" checked /> Low-memory mode (lightweight parallel client)</label>
+          <label class="check" title="Deletes parpool after batch completes to free worker RAM"><input type="checkbox" id="cfgShutdownPool" /> Shut down parpool after batch</label>
+          <label class="check"><input type="checkbox" id="cfgCreateZip" checked /> Create .zip archive</label>
+          <label class="check"><input type="checkbox" id="cfgSuppressWarn" checked /> Suppress tire warnings</label>
+          <label class="check"><input type="checkbox" id="cfgDisableSimscape" checked /> Disable Simscape log</label>
+          <label class="check"><input type="checkbox" id="cfgHideExplorer" checked /> Hide Mechanics Explorer</label>
+          <label class="check"><input type="checkbox" id="cfgClearSdi" checked /> Clear SDI after run</label>
+          <label class="check"><input type="checkbox" id="cfgFallbacks" checked /> Enable fallback maneuvers</label>
+          <label class="check"><input type="checkbox" id="cfgContinueErr" checked /> Continue on error</label>
+        </div>
+      </div>
+    </section>
+
+    <!-- GENERATED OUTPUT -->
+    <section class="panel">
+      <div class="tabs">
+        <button class="tab active" data-tab="matlab">MATLAB Command</button>
+        <button class="tab" data-tab="json">batch_config.json</button>
+        <button class="tab" data-tab="headless">Headless CMD</button>
+      </div>
+      <div class="panel-body">
+        <div class="hint" id="outputHint">
+          Download <code>batch_config.json</code> and drag-and-drop it onto <code>run_batch_headless.bat</code>, run <code>sm_car_batch_sim('batch_config.json')</code> in MATLAB, or copy the snippet below.
+        </div>
+        <pre class="code-out" id="codePreview"></pre>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const NATIVE_MANEUVERS = [
+    { id: 'WOT Braking',             label: 'Accel/Decel',       tire: 'MFEval',  defaultTag: 'baseline' },
+    { id: 'Turn',                    label: 'Constant Steer',    tire: 'MFEval',  defaultTag: 'baseline' },
+    { id: 'Ramp Steer',              label: 'Ramp Steer',        tire: 'MFEval',  defaultTag: 'baseline' },
+    { id: 'Double Lane Change',      label: 'DLC',               tire: 'MFEval',  defaultTag: 'baseline' },
+    { id: 'Skidpad',                 label: 'Skidpad',           tire: 'MFEval',  defaultTag: 'baseline' },
+    { id: 'CRG Balkans',             label: 'Balkans',           tire: 'MFMbody', defaultTag: 'baseline' },
+    { id: 'CRG Balkans End',         label: 'Balkans Endurance', tire: 'MFMbody', defaultTag: 'baseline' },
+    { id: 'CRG Germania',            label: 'FSG',               tire: 'MFMbody', defaultTag: 'baseline' },
+    { id: 'Straight Constant Speed', label: 'Constant Speed',    tire: 'MFEval',  defaultTag: '50kph', targetSpeedKph: 50 }
+  ];
+
+  const EXTRA_MANEUVERS = [
+    { id: 'Double Lane Change ISO3888', label: 'DLC ISO3888',      tire: 'MFEval',  defaultTag: 'baseline', note: 'Plane Grid scene' },
+    { id: 'Low Speed Steer',            label: 'Low Speed Steer',  tire: 'MFEval',  defaultTag: 'baseline', note: 'fallback' },
+    { id: 'Mallory Park',               label: 'Mallory Park',     tire: 'MFEval',  defaultTag: 'baseline', note: 'fallback' },
+    { id: 'Mallory Park CCW',           label: 'Mallory Park CCW', tire: 'MFEval',  defaultTag: 'baseline', note: 'fallback' },
+    { id: 'CRG Hockenheim F',           label: 'Hockenheim Flat',  tire: 'MFMbody', defaultTag: 'baseline' },
+    { id: 'CRG Dej Wide F',             label: 'CRG Dej Wide',     tire: 'MFMbody', defaultTag: 'baseline' },
+    { id: 'Slalom',                     label: 'Slalom',           tire: 'MFEval',  defaultTag: 'baseline', note: 'unconfigured' }
+  ];
+
+  const ALL_MANEUVERS = [...NATIVE_MANEUVERS, ...EXTRA_MANEUVERS];
+
+  const CONTROLLER_MODES = [
+    { value: '',                      label: 'Baseline (Default)' },
+    { value: 'Default',               label: 'Default' },
+    { value: 'FLC_DYC_V3',            label: 'FLC_DYC_V3' },
+    { value: 'FLC_DYC_V2',            label: 'FLC_DYC_V2' },
+    { value: 'FLC_DYC',               label: 'FLC_DYC' },
+    { value: 'Slip_Ctrl_V2',          label: 'Slip_Ctrl_V2' },
+    { value: 'Slip_Ctrl',             label: 'Slip_Ctrl' },
+    { value: 'FeedF_Ctrl',            label: 'FeedF_Ctrl' },
+    { value: 'NoIMU',                 label: 'NoIMU' },
+    { value: 'Torque Vector 4 Motor', label: 'Torque Vector 4 Motor' }
+  ];
+
+  const TOP_BUSES = [
+    { id: 'VehBus',  desc: 'Vehicle sensors & chassis' },
+    { id: 'DrvBus',  desc: 'Driver steer/pedals' },
+    { id: 'CtrlBus', desc: 'Controller / TV outputs' },
+    { id: 'RdBus',   desc: 'Road & mu scaling' },
+    { id: 'TrlBus',  desc: 'Trailer (unused in FSAE)' }
+  ];
+
+  const LOGGED_ELEMENTS = [
+    'VehBus', 'DrvBus', 'CtrlBus', 'RdBus', 'TrlBus',
+    'Yaw Rate [deg/s]', 'Yaw Ref [deg/s]', 'Understeer Gradient',
+    'Speed (kph)', 'aSteerWheel deg', 'Mz',
+    'TireUsage_Comb', 'TireUsage_Lat', 'TireUsage_Long',
+    '<aSteerWheel>', '<rAccelPedal>', '<rBrakePedal>'
+  ];
+
+  const SENSOR_GROUPS = [
+    {
+      title: 'Body CG / IMU (VehBus.Chassis.Body.CG)',
+      items: [
+        { path: 'VehBus.Chassis.Body.CG.vx',     label: 'CG vx (m/s)' },
+        { path: 'VehBus.Chassis.Body.CG.vy',     label: 'CG vy (m/s)' },
+        { path: 'VehBus.Chassis.Body.CG.vz',     label: 'CG vz (m/s)' },
+        { path: 'VehBus.Chassis.Body.CG.gx',     label: 'CG ax / gx' },
+        { path: 'VehBus.Chassis.Body.CG.gy',     label: 'CG ay / gy' },
+        { path: 'VehBus.Chassis.Body.CG.gz',     label: 'CG az / gz' },
+        { path: 'VehBus.Chassis.Body.CG.nYaw',   label: 'Yaw rate (nYaw)' },
+        { path: 'VehBus.Chassis.Body.CG.nPitch', label: 'Pitch rate (nPitch)' },
+        { path: 'VehBus.Chassis.Body.CG.nRoll',  label: 'Roll rate (nRoll)' },
+        { path: 'VehBus.Chassis.Body.CG.gYaw',   label: 'Yaw accel (gYaw)' }
+      ]
+    },
+    {
+      title: 'World Pose & Velocity (VehBus.World)',
+      items: [
+        { path: 'VehBus.World.x',      label: 'World x (m)' },
+        { path: 'VehBus.World.y',      label: 'World y (m)' },
+        { path: 'VehBus.World.vx',     label: 'World vx (m/s)' },
+        { path: 'VehBus.World.vy',     label: 'World vy (m/s)' },
+        { path: 'VehBus.World.aRoll',  label: 'Roll angle' },
+        { path: 'VehBus.World.aPitch', label: 'Pitch angle' },
+        { path: 'VehBus.World.aYaw',   label: 'Yaw angle' }
+      ]
+    },
+    {
+      title: 'Wheels & Tires — All 4 Corners (WhlL1/R1/L2/R2)',
+      items: [
+        { path: 'VehBus.Chassis.Whl*.n',     label: 'Wheel speeds (n)' },
+        { path: 'VehBus.Chassis.Whl*.aSlip', label: 'Slip angles (aSlip)' },
+        { path: 'VehBus.Chassis.Whl*.Fx',    label: 'Tire Fx (N)' },
+        { path: 'VehBus.Chassis.Whl*.Fy',    label: 'Tire Fy (N)' },
+        { path: 'VehBus.Chassis.Whl*.Fz',    label: 'Tire Fz (N)' },
+        { path: 'VehBus.Chassis.Whl*.Mz',    label: 'Aligning Mz (N*m)' }
+      ]
+    },
+    {
+      title: 'Steering, Suspension & Powertrain',
+      items: [
+        { path: 'VehBus.Chassis.SuspA1.Steer.aWheel', label: 'Steer angle (aWheel)' },
+        { path: 'VehBus.Chassis.SuspA1.Steer.xRack',  label: 'Steer rack (xRack)' },
+        { path: 'VehBus.Chassis.Spring.*.xSpring',    label: 'Spring travel (4x)' },
+        { path: 'VehBus.Power.Battery.SOC',           label: 'Battery SOC' },
+        { path: 'VehBus.Power.Battery.i',             label: 'Battery current' }
+      ]
+    },
+    {
+      title: 'Driver, Controller & Scope Signals',
+      items: [
+        { path: 'DrvBus',               label: 'DrvBus (full)' },
+        { path: 'CtrlBus',              label: 'CtrlBus (full)' },
+        { path: 'Yaw Rate [deg/s]',     label: 'Yaw Rate [deg/s]' },
+        { path: 'Yaw Ref [deg/s]',      label: 'Yaw Ref [deg/s]' },
+        { path: 'Understeer Gradient',  label: 'Understeer Gradient' },
+        { path: 'Speed (kph)',          label: 'Speed (kph)' },
+        { path: 'aSteerWheel deg',      label: 'aSteerWheel deg' }
+      ]
+    }
+  ];
+
+  // State
+  let nextId = 1;
+  let expandedRunId = null;
+  let activeTab = 'matlab';
+
+  const state = {
+    runs: [],
+    logBuses: ['VehBus', 'DrvBus', 'CtrlBus', 'RdBus', 'TrlBus'],
+    sigMode: 'all',
+    logElements: [...LOGGED_ELEMENTS],
+    logSignalPaths: [
+      'VehBus.Chassis.Body.CG.vx',
+      'VehBus.Chassis.Body.CG.vy',
+      'VehBus.Chassis.Body.CG.gx',
+      'VehBus.Chassis.Body.CG.gy',
+      'VehBus.Chassis.Body.CG.nYaw',
+      'VehBus.Chassis.Body.CG.nPitch',
+      'VehBus.Chassis.Body.CG.nRoll',
+      'VehBus.World.aRoll',
+      'VehBus.World.aPitch',
+      'VehBus.Chassis.Whl*.n',
+      'VehBus.Chassis.Whl*.aSlip',
+      'VehBus.Chassis.Whl*.Fx',
+      'VehBus.Chassis.Whl*.Fy',
+      'VehBus.Chassis.Whl*.Fz',
+      'VehBus.Chassis.SuspA1.Steer.aWheel',
+      'VehBus.Chassis.SuspA1.Steer.xRack',
+      'DrvBus',
+      'CtrlBus'
+    ],
+    customPaths: '',
+    settings: {
+      numWorkers: 1,
+      useFastRestart: true,
+      lowMemoryMode: true,
+      shutDownPoolAfterBatch: false,
+      matVersion: '-v7',
+      outputDir: '',
+      createZip: true,
+      suppressSimWarnings: true,
+      disableSimscapeLog: true,
+      hideMechanicsExplorer: true,
+      clearSdiAfterRun: true,
+      enableFallbackManeuvers: true,
+      continueOnError: true
+    }
+  };
+
+  function createRun(maneuverId, overrides = {}) {
+    const meta = ALL_MANEUVERS.find(m => m.id === maneuverId) || { id: maneuverId, defaultTag: 'baseline' };
+    return {
+      _uid: nextId++,
+      maneuver: meta.id,
+      tag: overrides.tag ?? meta.defaultTag ?? 'baseline',
+      muMode: overrides.muMode ?? 'none', // 'none' | 'uniform' | 'split'
+      muUniform: overrides.muUniform ?? 0.80,
+      muSplit: overrides.muSplit ?? [1.0, 0.7, 1.0, 0.7],
+      massMode: overrides.massMode ?? 'none', // 'none' | 'delta' | 'abs' | 'scale'
+      massVal: overrides.massVal ?? 25,
+      syncDriverMass: overrides.syncDriverMass ?? false,
+      controllerMode: overrides.controllerMode ?? '',
+      tvMaxDelta: overrides.tvMaxDelta ?? '',
+      tvPGain: overrides.tvPGain ?? '',
+      tvIGain: overrides.tvIGain ?? '',
+      tvFrontRatio: overrides.tvFrontRatio ?? '',
+      tireClass: overrides.tireClass ?? '',
+      targetSpeedKph: overrides.targetSpeedKph ?? (meta.targetSpeedKph ?? ''),
+      rampSteerArgs: overrides.rampSteerArgs ?? '',
+      stopTime: overrides.stopTime ?? '',
+      customHookExpr: overrides.customHookExpr ?? ''
+    };
+  }
+
+  function loadAll9TableRuns() {
+    state.runs = NATIVE_MANEUVERS.map(m => createRun(m.id));
+    expandedRunId = null;
+    renderAll();
+    toast('Loaded all 9 sm_car.slx test-table maneuvers (Slalom excluded).');
+  }
+
+  function buildConfigObject() {
+    const cfg = {
+      numWorkers: Number(state.settings.numWorkers) || 1,
+      useFastRestart: state.settings.useFastRestart,
+      lowMemoryMode: state.settings.lowMemoryMode,
+      shutDownPoolAfterBatch: state.settings.shutDownPoolAfterBatch,
+      createZip: state.settings.createZip,
+      matVersion: state.settings.matVersion,
+      suppressSimWarnings: state.settings.suppressSimWarnings,
+      disableSimscapeLog: state.settings.disableSimscapeLog,
+      hideMechanicsExplorer: state.settings.hideMechanicsExplorer,
+      clearSdiAfterRun: state.settings.clearSdiAfterRun,
+      enableFallbackManeuvers: state.settings.enableFallbackManeuvers,
+      continueOnError: state.settings.continueOnError
+    };
+    if (state.settings.outputDir.trim()) {
+      cfg.outputDir = state.settings.outputDir.trim();
+    }
+
+    // Top-level buses
+    if (state.logBuses.length > 0 && state.logBuses.length < TOP_BUSES.length) {
+      cfg.logBuses = [...state.logBuses];
+    }
+
+    // Element / path filtering
+    if (state.sigMode === 'elements') {
+      cfg.logElements = [...state.logElements];
+    } else if (state.sigMode === 'paths') {
+      const extra = state.customPaths
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      cfg.logSignalPaths = [...new Set([...state.logSignalPaths, ...extra])];
+    }
+
+    cfg.runs = state.runs.map(r => {
+      const obj = { maneuver: r.maneuver, tag: (r.tag || 'baseline').trim() };
+      if (r.muMode === 'uniform' && r.muUniform !== '' && !isNaN(Number(r.muUniform))) {
+        obj.muScale = Number(r.muUniform);
+      } else if (r.muMode === 'split') {
+        obj.muScale = r.muSplit.map(v => Number(v));
+      }
+
+      if (r.massMode === 'delta' && r.massVal !== '' && !isNaN(Number(r.massVal))) {
+        obj.massDeltaKg = Number(r.massVal);
+      } else if (r.massMode === 'abs' && r.massVal !== '' && !isNaN(Number(r.massVal))) {
+        obj.massKg = Number(r.massVal);
+      } else if (r.massMode === 'scale' && r.massVal !== '' && !isNaN(Number(r.massVal))) {
+        obj.massScale = Number(r.massVal);
+      }
+      if (r.massMode !== 'none' && r.syncDriverMass) {
+        obj.syncDriverMass = true;
+      }
+
+      if (r.controllerMode) {
+        obj.controllerMode = r.controllerMode;
+      }
+      const tvParams = {};
+      if (r.tvMaxDelta !== '' && !isNaN(Number(r.tvMaxDelta))) tvParams.max_torque_delta = Number(r.tvMaxDelta);
+      if (r.tvPGain !== '' && !isNaN(Number(r.tvPGain))) tvParams.pGain = Number(r.tvPGain);
+      if (r.tvIGain !== '' && !isNaN(Number(r.tvIGain))) tvParams.iGain = Number(r.tvIGain);
+      if (r.tvFrontRatio !== '' && !isNaN(Number(r.tvFrontRatio))) tvParams.trq_ratio_front = Number(r.tvFrontRatio);
+      if (Object.keys(tvParams).length > 0) {
+        obj.tvParams = tvParams;
+      }
+
+      if (r.tireClass) obj.tireClass = r.tireClass;
+      if (r.maneuver === 'Straight Constant Speed' && r.targetSpeedKph !== '' && !isNaN(Number(r.targetSpeedKph))) {
+        obj.targetSpeedKph = Number(r.targetSpeedKph);
+      }
+      if (r.maneuver === 'Ramp Steer' && r.rampSteerArgs.trim()) {
+        const parsed = r.rampSteerArgs.split(',').map(s => {
+          const t = s.trim();
+          return (/^nan$/i.test(t) || t === '') ? null : Number(t);
+        });
+        if (parsed.length === 7 && parsed.every(v => v === null || !isNaN(v))) {
+          obj.rampSteerArgs = parsed;
+        }
+      }
+      if (r.stopTime !== '' && !isNaN(Number(r.stopTime))) {
+        obj.stopTime = Number(r.stopTime);
+      }
+      if (r.customHookExpr.trim()) {
+        obj.customHookExpr = r.customHookExpr.trim();
+      }
+      return obj;
+    });
+
+    return cfg;
+  }
+
+  function mStr(s) {
+    return `'${String(s).replace(/'/g, "''")}'`;
+  }
+
+  function mCellStr(arr) {
+    return `{${arr.map(mStr).join(', ')}}`;
+  }
+
+  function generateMatlabCode(cfg) {
+    const lines = [
+      '% Auto-generated by sm_car_batch_ui.html',
+      'cfg = struct();',
+      `cfg.numWorkers              = ${cfg.numWorkers};`,
+      `cfg.useFastRestart          = ${cfg.useFastRestart};`,
+      `cfg.lowMemoryMode           = ${cfg.lowMemoryMode};`,
+      `cfg.shutDownPoolAfterBatch  = ${cfg.shutDownPoolAfterBatch};`,
+      `cfg.createZip               = ${cfg.createZip};`,
+      `cfg.matVersion              = ${mStr(cfg.matVersion)};`,
+      `cfg.suppressSimWarnings     = ${cfg.suppressSimWarnings};`,
+      `cfg.disableSimscapeLog      = ${cfg.disableSimscapeLog};`,
+      `cfg.hideMechanicsExplorer   = ${cfg.hideMechanicsExplorer};`,
+      `cfg.clearSdiAfterRun        = ${cfg.clearSdiAfterRun};`,
+      `cfg.enableFallbackManeuvers = ${cfg.enableFallbackManeuvers};`,
+      `cfg.continueOnError         = ${cfg.continueOnError};`
+    ];
+    if (cfg.outputDir) {
+      lines.push(`cfg.outputDir               = ${mStr(cfg.outputDir)};`);
+    }
+    if (cfg.logBuses) {
+      lines.push(`cfg.logBuses                = ${mCellStr(cfg.logBuses)};`);
+    }
+    if (cfg.logElements) {
+      lines.push(`cfg.logElements             = ${mCellStr(cfg.logElements)};`);
+    }
+    if (cfg.logSignalPaths) {
+      lines.push('cfg.logSignalPaths = { ...');
+      cfg.logSignalPaths.forEach((p, idx) => {
+        const comma = idx < cfg.logSignalPaths.length - 1 ? ',' : '';
+        lines.push(`    ${mStr(p)}${comma} ...`);
+      });
+      lines.push('};');
+    }
+
+    lines.push('');
+    lines.push('cfg.runs = { ...');
+    cfg.runs.forEach((r, idx) => {
+      const pairs = [`'maneuver', ${mStr(r.maneuver)}`, `'tag', ${mStr(r.tag)}`];
+      if (r.muScale !== undefined) {
+        const mv = Array.isArray(r.muScale) ? `[${r.muScale.join(' ')}]` : `${r.muScale}`;
+        pairs.push(`'muScale', ${mv}`);
+      }
+      if (r.massDeltaKg !== undefined) pairs.push(`'massDeltaKg', ${r.massDeltaKg}`);
+      if (r.massKg !== undefined) pairs.push(`'massKg', ${r.massKg}`);
+      if (r.massScale !== undefined) pairs.push(`'massScale', ${r.massScale}`);
+      if (r.syncDriverMass) pairs.push(`'syncDriverMass', true`);
+      if (r.controllerMode) pairs.push(`'controllerMode', ${mStr(r.controllerMode)}`);
+      if (r.tvParams) {
+        const tvPairs = Object.entries(r.tvParams).map(([k, v]) => `${mStr(k)}, ${v}`).join(', ');
+        pairs.push(`'tvParams', struct(${tvPairs})`);
+      }
+      if (r.tireClass) pairs.push(`'tireClass', ${mStr(r.tireClass)}`);
+      if (r.targetSpeedKph !== undefined) pairs.push(`'targetSpeedKph', ${r.targetSpeedKph}`);
+      if (r.rampSteerArgs) {
+        const ra = r.rampSteerArgs.map(v => (v === null ? 'NaN' : v)).join(', ');
+        pairs.push(`'rampSteerArgs', {{${ra}}}`);
+      }
+      if (r.stopTime !== undefined) pairs.push(`'stopTime', ${r.stopTime}`);
+      if (r.customHookExpr) pairs.push(`'customHookExpr', ${mStr(r.customHookExpr)}`);
+
+      const comma = idx < cfg.runs.length - 1 ? ',' : '';
+      lines.push(`    struct(${pairs.join(', ')})${comma} ...`);
+    });
+    lines.push('};');
+    lines.push('');
+    lines.push('summary = sm_car_batch_sim(cfg);');
+    return lines.join('\n');
+  }
+
+  function describeTweaks(r) {
+    const badges = [];
+    if (r.muMode === 'uniform') badges.push(`mu=${r.muUniform}`);
+    else if (r.muMode === 'split') badges.push(`mu=[${r.muSplit.join(',')}]`);
+
+    if (r.massMode === 'delta') badges.push(`m${Number(r.massVal) >= 0 ? '+' : ''}${r.massVal}kg`);
+    else if (r.massMode === 'abs') badges.push(`m=${r.massVal}kg`);
+    else if (r.massMode === 'scale') badges.push(`m*${r.massVal}`);
+
+    if (r.controllerMode) badges.push(r.controllerMode);
+    if (r.tireClass) badges.push(r.tireClass);
+    if (r.maneuver === 'Straight Constant Speed' && r.targetSpeedKph !== '') badges.push(`${r.targetSpeedKph} km/h`);
+    if (r.stopTime !== '') badges.push(`t=${r.stopTime}s`);
+    if (r.customHookExpr.trim()) badges.push('customExpr');
+    return badges;
+  }
+
+  function renderChips() {
+    const mk = (list, elId) => {
+      const container = document.getElementById(elId);
+      container.innerHTML = '';
+      list.forEach(m => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'chip';
+        chip.innerHTML = `+ ${m.label} <span class="sub">${m.note || m.tire}</span>`;
+        chip.addEventListener('click', () => {
+          const r = createRun(m.id);
+          state.runs.push(r);
+          expandedRunId = r._uid;
+          renderAll();
+        });
+        container.appendChild(chip);
+      });
+    };
+    mk(NATIVE_MANEUVERS, 'chipsNative');
+    mk(EXTRA_MANEUVERS, 'chipsExtra');
+  }
+
+  function renderRunList() {
+    document.getElementById('runCount').textContent = state.runs.length;
+    const list = document.getElementById('runList');
+    list.innerHTML = '';
+
+    if (state.runs.length === 0) {
+      list.innerHTML = '<div class="empty-state">No runs queued yet. Click any maneuver chip above or <strong>Load All 9 Table Tests</strong>.</div>';
+      return;
+    }
+
+    state.runs.forEach((r, idx) => {
+      const card = document.createElement('div');
+      card.className = 'run-card' + (expandedRunId === r._uid ? ' expanded' : '');
+
+      const badges = describeTweaks(r);
+      const meta = ALL_MANEUVERS.find(m => m.id === r.maneuver);
+      const displayLabel = meta && meta.label !== meta.id ? `${meta.label} (${meta.id})` : r.maneuver;
+
+      const summary = document.createElement('div');
+      summary.className = 'run-summary';
+      summary.innerHTML = `
+        <div class="run-idx">${String(idx + 1).padStart(2, '0')}</div>
+        <div class="run-title">
+          <strong>${escapeHtml(displayLabel)}</strong>
+          <span class="badge">${escapeHtml(r.tag || 'baseline')}</span>
+          ${badges.map(b => `<span class="badge accent">${escapeHtml(b)}</span>`).join('')}
+        </div>
+        <div class="run-actions">
+          <button type="button" class="sm ghost" data-act="up" title="Move up">&uarr;</button>
+          <button type="button" class="sm ghost" data-act="down" title="Move down">&darr;</button>
+          <button type="button" class="sm ghost" data-act="dup" title="Duplicate for variation">Dup</button>
+          <button type="button" class="sm ghost danger" data-act="del" title="Remove">&times;</button>
+        </div>
+      `;
+      summary.addEventListener('click', (e) => {
+        const act = e.target.closest('button')?.dataset.act;
+        if (act) {
+          e.stopPropagation();
+          if (act === 'up' && idx > 0) {
+            [state.runs[idx - 1], state.runs[idx]] = [state.runs[idx], state.runs[idx - 1]];
+          } else if (act === 'down' && idx < state.runs.length - 1) {
+            [state.runs[idx + 1], state.runs[idx]] = [state.runs[idx], state.runs[idx + 1]];
+          } else if (act === 'dup') {
+            const copy = { ...r, _uid: nextId++, muSplit: [...r.muSplit], tag: `${r.tag}_var` };
+            state.runs.splice(idx + 1, 0, copy);
+            expandedRunId = copy._uid;
+          } else if (act === 'del') {
+            state.runs.splice(idx, 1);
+            if (expandedRunId === r._uid) expandedRunId = null;
+          }
+          renderAll();
+          return;
+        }
+        expandedRunId = expandedRunId === r._uid ? null : r._uid;
+        renderRunList();
+      });
+
+      const editor = document.createElement('div');
+      editor.className = 'run-editor';
+      editor.innerHTML = `
+        <div class="grid-3">
+          <label class="field">
+            Maneuver
+            <select data-k="maneuver">
+              ${ALL_MANEUVERS.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === r.maneuver ? 'selected' : ''}>${escapeHtml(m.label)} — ${escapeHtml(m.id)}</option>`).join('')}
+            </select>
+          </label>
+          <label class="field">
+            Run Tag (filename suffix)
+            <input type="text" data-k="tag" value="${escapeHtml(r.tag)}" placeholder="baseline" />
+          </label>
+          <label class="field">
+            Stop Time override (s)
+            <input type="number" step="any" min="0.1" data-k="stopTime" value="${escapeHtml(r.stopTime)}" placeholder="Maneuver default" />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <div class="sensor-group">
+            <div class="section-label">Tire Friction (muScale)</div>
+            <div class="grid-2">
+              <label class="field">
+                Mode
+                <select data-k="muMode">
+                  <option value="none" ${r.muMode === 'none' ? 'selected' : ''}>Baseline (1.0)</option>
+                  <option value="uniform" ${r.muMode === 'uniform' ? 'selected' : ''}>Uniform scalar</option>
+                  <option value="split" ${r.muMode === 'split' ? 'selected' : ''}>Split [FL FR RL RR]</option>
+                </select>
+              </label>
+              ${r.muMode === 'uniform' ? `
+                <label class="field">
+                  mu Scale
+                  <input type="number" step="0.05" min="0.1" max="2" data-k="muUniform" value="${r.muUniform}" />
+                </label>
+              ` : '<div></div>'}
+            </div>
+            ${r.muMode === 'split' ? `
+              <div class="grid-4" style="margin-top:6px;">
+                ${['FL','FR','RL','RR'].map((c, ci) => `
+                  <label class="field">${c}<input type="number" step="0.05" min="0.1" max="2" data-split="${ci}" value="${r.muSplit[ci]}" /></label>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="sensor-group">
+            <div class="section-label">Chassis Mass (base 255.07 kg)</div>
+            <div class="grid-2">
+              <label class="field">
+                Mode
+                <select data-k="massMode">
+                  <option value="none" ${r.massMode === 'none' ? 'selected' : ''}>Baseline (255.07 kg)</option>
+                  <option value="delta" ${r.massMode === 'delta' ? 'selected' : ''}>Delta (kg)</option>
+                  <option value="abs" ${r.massMode === 'abs' ? 'selected' : ''}>Absolute (kg)</option>
+                  <option value="scale" ${r.massMode === 'scale' ? 'selected' : ''}>Scale factor</option>
+                </select>
+              </label>
+              ${r.massMode !== 'none' ? `
+                <label class="field">
+                  Value
+                  <input type="number" step="any" data-k="massVal" value="${r.massVal}" />
+                </label>
+              ` : '<div></div>'}
+            </div>
+            ${r.massMode !== 'none' ? `
+              <label class="check" style="margin-top:6px;">
+                <input type="checkbox" data-k="syncDriverMass" ${r.syncDriverMass ? 'checked' : ''} />
+                Sync Driver.Long.mVehicle
+              </label>
+            ` : ''}
+          </div>
+        </div>
+
+        <div class="sensor-group">
+          <div class="section-label">Controller / Torque Vectoring &amp; Tire Model</div>
+          <div class="grid-2">
+            <label class="field">
+              Controller Mode (sm_car/Controller)
+              <select data-k="controllerMode">
+                ${CONTROLLER_MODES.map(c => `<option value="${escapeHtml(c.value)}" ${c.value === r.controllerMode ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="field">
+              Tire Class Override
+              <select data-k="tireClass">
+                <option value="" ${r.tireClass === '' ? 'selected' : ''}>Auto (matches hyperlink)</option>
+                <option value="MFEval" ${r.tireClass === 'MFEval' ? 'selected' : ''}>MFEval</option>
+                <option value="MFMbody" ${r.tireClass === 'MFMbody' ? 'selected' : ''}>MFMbody</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid-4" style="margin-top:6px;">
+            <label class="field">TV max_torque_delta<input type="number" step="any" data-k="tvMaxDelta" value="${escapeHtml(r.tvMaxDelta)}" placeholder="200" /></label>
+            <label class="field">TV pGain<input type="number" step="any" data-k="tvPGain" value="${escapeHtml(r.tvPGain)}" placeholder="4000" /></label>
+            <label class="field">TV iGain<input type="number" step="any" data-k="tvIGain" value="${escapeHtml(r.tvIGain)}" placeholder="100" /></label>
+            <label class="field">TV trq_ratio_front<input type="number" step="0.05" min="0" max="1" data-k="tvFrontRatio" value="${escapeHtml(r.tvFrontRatio)}" placeholder="0" /></label>
+          </div>
+        </div>
+
+        ${r.maneuver === 'Straight Constant Speed' ? `
+          <label class="field">
+            Target Speed (km/h) — replaces interactive inputdlg
+            <input type="number" step="5" min="5" data-k="targetSpeedKph" value="${escapeHtml(r.targetSpeedKph)}" placeholder="50" />
+          </label>
+        ` : ''}
+
+        ${r.maneuver === 'Ramp Steer' ? `
+          <label class="field">
+            Ramp Steer Args: tgtSpd, tgtTime, tgtDist, qStr, tStr, tStart, tOff (blank = hyperlink default 10, 8, NaN, 30, 0.1, 10, 8)
+            <input type="text" data-k="rampSteerArgs" value="${escapeHtml(r.rampSteerArgs)}" placeholder="10, 8, NaN, 30, 0.1, 10, 8" />
+          </label>
+        ` : ''}
+
+        <div class="row-between">
+          <label class="field" style="flex:1;min-width:220px;">
+            Custom MATLAB Hook Expression (evaluated in base workspace before sim)
+            <input type="text" data-k="customHookExpr" value="${escapeHtml(r.customHookExpr)}" placeholder="e.g. Maneuver.vGain.Value = 0.85;" />
+          </label>
+          <div style="display:flex;gap:4px;align-self:flex-end;">
+            <button type="button" class="sm" data-spawn="wet">+ Wet (&mu;=0.7)</button>
+            <button type="button" class="sm" data-spawn="mass">+ Heavy (+25kg)</button>
+            <button type="button" class="sm" data-spawn="tv">+ FLC_DYC_V3</button>
+          </div>
+        </div>
+      `;
+
+      editor.addEventListener('input', (e) => {
+        const el = e.target;
+        if (el.dataset.split !== undefined) {
+          r.muSplit[Number(el.dataset.split)] = Number(el.value);
+          updatePreviewOnly();
+          return;
+        }
+        const k = el.dataset.k;
+        if (!k) return;
+        r[k] = el.type === 'checkbox' ? el.checked : el.value;
+        if (k === 'maneuver' || k === 'muMode' || k === 'massMode') {
+          if (k === 'maneuver' && r.maneuver === 'Straight Constant Speed' && r.targetSpeedKph === '') {
+            r.targetSpeedKph = 50;
+          }
+          renderAll();
+        } else {
+          updatePreviewOnly();
+          // Refresh summary badges live
+          const titleDiv = card.querySelector('.run-title');
+          const b = describeTweaks(r);
+          titleDiv.innerHTML = `
+            <strong>${escapeHtml(displayLabel)}</strong>
+            <span class="badge">${escapeHtml(r.tag || 'baseline')}</span>
+            ${b.map(x => `<span class="badge accent">${escapeHtml(x)}</span>`).join('')}
+          `;
+        }
+      });
+
+      editor.addEventListener('click', (e) => {
+        const sp = e.target.closest('button')?.dataset.spawn;
+        if (!sp) return;
+        let copy;
+        if (sp === 'wet') {
+          copy = { ...r, _uid: nextId++, muSplit: [...r.muSplit], tag: 'wet_mu070', muMode: 'uniform', muUniform: 0.70 };
+        } else if (sp === 'mass') {
+          copy = { ...r, _uid: nextId++, muSplit: [...r.muSplit], tag: 'mass_plus25kg', massMode: 'delta', massVal: 25 };
+        } else if (sp === 'tv') {
+          copy = { ...r, _uid: nextId++, muSplit: [...r.muSplit], tag: 'dyc_v3', controllerMode: 'FLC_DYC_V3' };
+        }
+        if (copy) {
+          state.runs.splice(idx + 1, 0, copy);
+          renderAll();
+          toast(`Added "${copy.tag}" variation.`);
+        }
+      });
+
+      card.appendChild(summary);
+      card.appendChild(editor);
+      list.appendChild(card);
+    });
+  }
+
+  function renderSignalControls() {
+    // Top buses
+    const busBox = document.getElementById('busChecks');
+    busBox.innerHTML = '';
+    TOP_BUSES.forEach(b => {
+      const lbl = document.createElement('label');
+      lbl.className = 'check';
+      lbl.title = b.desc;
+      const checked = state.logBuses.includes(b.id) ? 'checked' : '';
+      lbl.innerHTML = `<input type="checkbox" value="${b.id}" ${checked} /> <span>${b.id}</span>`;
+      lbl.querySelector('input').addEventListener('change', (e) => {
+        if (e.target.checked) {
+          if (!state.logBuses.includes(b.id)) state.logBuses.push(b.id);
+        } else {
+          state.logBuses = state.logBuses.filter(x => x !== b.id);
+        }
+        updatePreviewOnly();
+      });
+      busBox.appendChild(lbl);
+    });
+
+    // Signal mode radios
+    document.querySelectorAll('input[name="sigMode"]').forEach(rad => {
+      rad.checked = (rad.value === state.sigMode);
+    });
+    document.getElementById('elementsBox').style.display = state.sigMode === 'elements' ? 'block' : 'none';
+    document.getElementById('pathsBox').style.display = state.sigMode === 'paths' ? 'flex' : 'none';
+
+    // Top-level elements
+    const elemBox = document.getElementById('elementChecks');
+    elemBox.innerHTML = '';
+    LOGGED_ELEMENTS.forEach(elName => {
+      const lbl = document.createElement('label');
+      lbl.className = 'check';
+      const checked = state.logElements.includes(elName) ? 'checked' : '';
+      lbl.innerHTML = `<input type="checkbox" ${checked} /> <span>${escapeHtml(elName)}</span>`;
+      lbl.querySelector('input').addEventListener('change', (e) => {
+        if (e.target.checked) {
+          if (!state.logElements.includes(elName)) state.logElements.push(elName);
+        } else {
+          state.logElements = state.logElements.filter(x => x !== elName);
+        }
+        updatePreviewOnly();
+      });
+      elemBox.appendChild(lbl);
+    });
+
+    // Sensor path groups
+    const sgBox = document.getElementById('sensorGroups');
+    sgBox.innerHTML = '';
+    SENSOR_GROUPS.forEach(group => {
+      const div = document.createElement('div');
+      div.className = 'sensor-group';
+      div.innerHTML = `
+        <div class="sensor-group-head">
+          <span>${escapeHtml(group.title)}</span>
+          <div style="display:flex;gap:4px;">
+            <button type="button" class="sm ghost" data-all="1">All</button>
+            <button type="button" class="sm ghost" data-all="0">None</button>
+          </div>
+        </div>
+        <div class="check-grid"></div>
+      `;
+      const grid = div.querySelector('.check-grid');
+      group.items.forEach(it => {
+        const lbl = document.createElement('label');
+        lbl.className = 'check';
+        lbl.title = it.path;
+        const checked = state.logSignalPaths.includes(it.path) ? 'checked' : '';
+        lbl.innerHTML = `<input type="checkbox" ${checked} /> <span>${escapeHtml(it.label)}</span>`;
+        lbl.querySelector('input').addEventListener('change', (e) => {
+          if (e.target.checked) {
+            if (!state.logSignalPaths.includes(it.path)) state.logSignalPaths.push(it.path);
+          } else {
+            state.logSignalPaths = state.logSignalPaths.filter(x => x !== it.path);
+          }
+          updatePreviewOnly();
+        });
+        grid.appendChild(lbl);
+      });
+      div.querySelector('[data-all="1"]').addEventListener('click', () => {
+        group.items.forEach(it => {
+          if (!state.logSignalPaths.includes(it.path)) state.logSignalPaths.push(it.path);
+        });
+        renderSignalControls();
+        updatePreviewOnly();
+      });
+      div.querySelector('[data-all="0"]').addEventListener('click', () => {
+        const set = new Set(group.items.map(it => it.path));
+        state.logSignalPaths = state.logSignalPaths.filter(p => !set.has(p));
+        renderSignalControls();
+        updatePreviewOnly();
+      });
+      sgBox.appendChild(div);
+    });
+    document.getElementById('customPaths').value = state.customPaths;
+  }
+
+  function renderSettings() {
+    document.getElementById('cfgNumWorkers').value = String(state.settings.numWorkers);
+    document.getElementById('cfgFastRestart').checked = state.settings.useFastRestart;
+    document.getElementById('cfgLowMemory').checked = state.settings.lowMemoryMode;
+    document.getElementById('cfgShutdownPool').checked = state.settings.shutDownPoolAfterBatch;
+    document.getElementById('cfgMatVersion').value = state.settings.matVersion;
+    document.getElementById('cfgOutputDir').value = state.settings.outputDir;
+    document.getElementById('cfgCreateZip').checked = state.settings.createZip;
+    document.getElementById('cfgSuppressWarn').checked = state.settings.suppressSimWarnings;
+    document.getElementById('cfgDisableSimscape').checked = state.settings.disableSimscapeLog;
+    document.getElementById('cfgHideExplorer').checked = state.settings.hideMechanicsExplorer;
+    document.getElementById('cfgClearSdi').checked = state.settings.clearSdiAfterRun;
+    document.getElementById('cfgFallbacks').checked = state.settings.enableFallbackManeuvers;
+    document.getElementById('cfgContinueErr').checked = state.settings.continueOnError;
+  }
+
+  function generateHeadlessCmd() {
+    return [
+      '# 1) Windows — Drag & drop batch_config.json onto run_batch_headless.bat',
+      '#    (or double-click run_batch_headless.bat, or run in PowerShell/CMD):',
+      '.\\run_batch_headless.bat batch_config.json',
+      '',
+      '# 2) Linux — Make executable once (chmod +x run_batch_headless.sh), then run:',
+      './run_batch_headless.sh batch_config.json',
+      '',
+      '# 3) Direct MATLAB CLI (Windows / Linux, from project root):',
+      'matlab -batch "sm_car_batch_sim(\'batch_config.json\')"',
+      '',
+      '# Tip: Close the MATLAB Desktop UI before running headless with 2 workers on 16 GB RAM.'
+    ].join('\n');
+  }
+
+  function updatePreviewOnly() {
+    const cfg = buildConfigObject();
+    const pre = document.getElementById('codePreview');
+    if (activeTab === 'matlab') {
+      pre.textContent = generateMatlabCode(cfg);
+    } else if (activeTab === 'json') {
+      pre.textContent = JSON.stringify(cfg, null, 2);
+    } else {
+      pre.textContent = generateHeadlessCmd();
+    }
+  }
+
+  function renderAll() {
+    renderRunList();
+    renderSignalControls();
+    renderSettings();
+    updatePreviewOnly();
+  }
+
+  function escapeHtml(v) {
+    return String(v ?? '').replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  function downloadText(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  // Event wiring
+  document.getElementById('btnPresetTable').addEventListener('click', loadAll9TableRuns);
+  document.getElementById('btnClearRuns').addEventListener('click', () => {
+    state.runs = [];
+    expandedRunId = null;
+    renderAll();
+  });
+
+  document.querySelectorAll('input[name="sigMode"]').forEach(rad => {
+    rad.addEventListener('change', (e) => {
+      state.sigMode = e.target.value;
+      renderSignalControls();
+      updatePreviewOnly();
+    });
+  });
+
+  document.getElementById('customPaths').addEventListener('input', (e) => {
+    state.customPaths = e.target.value;
+    updatePreviewOnly();
+  });
+
+  document.getElementById('btnSigFull').addEventListener('click', () => {
+    state.logBuses = ['VehBus', 'DrvBus', 'CtrlBus', 'RdBus', 'TrlBus'];
+    state.sigMode = 'all';
+    renderSignalControls();
+    updatePreviewOnly();
+    toast('Signal preset: SDI Full (all buses & scope signals).');
+  });
+
+  document.getElementById('btnSigAutoencoder').addEventListener('click', () => {
+    state.logBuses = ['VehBus', 'DrvBus', 'CtrlBus'];
+    state.sigMode = 'paths';
+    state.logSignalPaths = [
+      'VehBus.Chassis.Body.CG.vx',
+      'VehBus.Chassis.Body.CG.vy',
+      'VehBus.Chassis.Body.CG.gx',
+      'VehBus.Chassis.Body.CG.gy',
+      'VehBus.Chassis.Body.CG.nYaw',
+      'VehBus.Chassis.Body.CG.nPitch',
+      'VehBus.Chassis.Body.CG.nRoll',
+      'VehBus.World.aRoll',
+      'VehBus.World.aPitch',
+      'VehBus.Chassis.Whl*.n',
+      'VehBus.Chassis.Whl*.aSlip',
+      'VehBus.Chassis.Whl*.Fx',
+      'VehBus.Chassis.Whl*.Fy',
+      'VehBus.Chassis.Whl*.Fz',
+      'VehBus.Chassis.SuspA1.Steer.aWheel',
+      'VehBus.Chassis.SuspA1.Steer.xRack',
+      'DrvBus',
+      'CtrlBus'
+    ];
+    renderSignalControls();
+    updatePreviewOnly();
+    toast('Signal preset: Autoencoder Core Sensors.');
+  });
+
+  document.getElementById('btnSigMinimal').addEventListener('click', () => {
+    state.logBuses = ['VehBus', 'DrvBus'];
+    state.sigMode = 'paths';
+    state.logSignalPaths = [
+      'VehBus.Chassis.Body.CG.vx',
+      'VehBus.Chassis.Body.CG.vy',
+      'VehBus.Chassis.Body.CG.gx',
+      'VehBus.Chassis.Body.CG.gy',
+      'VehBus.Chassis.Body.CG.nYaw',
+      'VehBus.Chassis.Whl*.n',
+      'VehBus.Chassis.SuspA1.Steer.aWheel',
+      'DrvBus'
+    ];
+    renderSignalControls();
+    updatePreviewOnly();
+    toast('Signal preset: Minimal IMU + Wheel Speeds.');
+  });
+
+  const bindSetting = (id, key, isCheck = true) => {
+    const el = document.getElementById(id);
+    el.addEventListener(isCheck ? 'change' : 'input', () => {
+      state.settings[key] = isCheck ? el.checked : el.value;
+      updatePreviewOnly();
+    });
+  };
+  document.getElementById('cfgNumWorkers').addEventListener('change', (e) => {
+    state.settings.numWorkers = Number(e.target.value) || 1;
+    updatePreviewOnly();
+  });
+  bindSetting('cfgFastRestart', 'useFastRestart', true);
+  bindSetting('cfgLowMemory', 'lowMemoryMode', true);
+  bindSetting('cfgShutdownPool', 'shutDownPoolAfterBatch', true);
+  bindSetting('cfgMatVersion', 'matVersion', false);
+  bindSetting('cfgOutputDir', 'outputDir', false);
+  bindSetting('cfgCreateZip', 'createZip', true);
+  bindSetting('cfgSuppressWarn', 'suppressSimWarnings', true);
+  bindSetting('cfgDisableSimscape', 'disableSimscapeLog', true);
+  bindSetting('cfgHideExplorer', 'hideMechanicsExplorer', true);
+  bindSetting('cfgClearSdi', 'clearSdiAfterRun', true);
+  bindSetting('cfgFallbacks', 'enableFallbackManeuvers', true);
+  bindSetting('cfgContinueErr', 'continueOnError', true);
+
+  document.querySelectorAll('.tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      btn.classList.add('active');
+      activeTab = btn.dataset.tab;
+      updatePreviewOnly();
+    });
+  });
+
+  document.getElementById('btnDownloadJson').addEventListener('click', () => {
+    const cfg = buildConfigObject();
+    downloadText('batch_config.json', JSON.stringify(cfg, null, 2), 'application/json');
+    toast("Downloaded batch_config.json — run sm_car_batch_sim('batch_config.json') in MATLAB.");
+  });
+
+  document.getElementById('btnDownloadM').addEventListener('click', () => {
+    const cfg = buildConfigObject();
+    downloadText('run_batch_custom.m', generateMatlabCode(cfg), 'text/plain');
+    toast('Downloaded run_batch_custom.m.');
+  });
+
+  document.getElementById('btnCopyHeadless').addEventListener('click', async () => {
+    const cmd = `matlab -batch "sm_car_batch_sim('batch_config.json')"`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      toast('Copied headless matlab -batch command to clipboard.');
+    } catch {
+      toast('Clipboard unavailable — open the Headless CMD tab to copy.');
+    }
+  });
+
+  document.getElementById('btnCopyMatlab').addEventListener('click', async () => {
+    const code = generateMatlabCode(buildConfigObject());
+    try {
+      await navigator.clipboard.writeText(code);
+      toast('Copied MATLAB batch command to clipboard.');
+    } catch {
+      toast('Clipboard unavailable — use Download .m or select from preview.');
+    }
+  });
+
+  document.getElementById('btnTheme').addEventListener('click', () => {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    document.documentElement.setAttribute('data-theme', isLight ? 'dark' : 'light');
+  });
+
+  document.getElementById('btnImport').addEventListener('click', () => {
+    document.getElementById('importFile').click();
+  });
+
+  document.getElementById('importFile').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const cfg = JSON.parse(reader.result);
+        Object.keys(state.settings).forEach(k => {
+          if (cfg[k] !== undefined) state.settings[k] = cfg[k];
+        });
+        state.logBuses = Array.isArray(cfg.logBuses) ? cfg.logBuses : TOP_BUSES.map(b => b.id);
+        if (Array.isArray(cfg.logSignalPaths) && cfg.logSignalPaths.length > 0) {
+          state.sigMode = 'paths';
+          const known = new Set(SENSOR_GROUPS.flatMap(g => g.items.map(i => i.path)));
+          state.logSignalPaths = cfg.logSignalPaths.filter(p => known.has(p));
+          state.customPaths = cfg.logSignalPaths.filter(p => !known.has(p)).join('\n');
+        } else if (Array.isArray(cfg.logElements) && cfg.logElements.length > 0) {
+          state.sigMode = 'elements';
+          state.logElements = cfg.logElements;
+        } else {
+          state.sigMode = 'all';
+        }
+        state.runs = (cfg.runs || []).map(raw => {
+          const ov = {
+            tag: raw.tag || 'baseline',
+            controllerMode: raw.controllerMode || '',
+            tireClass: raw.tireClass || '',
+            targetSpeedKph: raw.targetSpeedKph ?? '',
+            stopTime: raw.stopTime ?? '',
+            syncDriverMass: !!raw.syncDriverMass,
+            customHookExpr: raw.customHookExpr || ''
+          };
+          if (Array.isArray(raw.muScale)) {
+            ov.muMode = 'split';
+            ov.muSplit = raw.muScale.slice(0, 4);
+          } else if (typeof raw.muScale === 'number') {
+            ov.muMode = 'uniform';
+            ov.muUniform = raw.muScale;
+          }
+          if (typeof raw.massDeltaKg === 'number') { ov.massMode = 'delta'; ov.massVal = raw.massDeltaKg; }
+          else if (typeof raw.massKg === 'number') { ov.massMode = 'abs'; ov.massVal = raw.massKg; }
+          else if (typeof raw.massScale === 'number') { ov.massMode = 'scale'; ov.massVal = raw.massScale; }
+          if (raw.tvParams) {
+            ov.tvMaxDelta = raw.tvParams.max_torque_delta ?? '';
+            ov.tvPGain = raw.tvParams.pGain ?? '';
+            ov.tvIGain = raw.tvParams.iGain ?? '';
+            ov.tvFrontRatio = raw.tvParams.trq_ratio_front ?? '';
+          }
+          if (Array.isArray(raw.rampSteerArgs)) {
+            ov.rampSteerArgs = raw.rampSteerArgs.map(v => v === null ? 'NaN' : String(v)).join(', ');
+          }
+          return createRun(raw.maneuver, ov);
+        });
+        expandedRunId = null;
+        renderAll();
+        toast(`Imported ${state.runs.length} run(s) from ${file.name}.`);
+      } catch (err) {
+        toast('Failed to parse JSON: ' + err.message);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  });
+
+  // Initial load
+  renderChips();
+  state.runs = NATIVE_MANEUVERS.map(m => createRun(m.id));
+  renderAll();
+})();
+</script>
+</body>
+</html>
