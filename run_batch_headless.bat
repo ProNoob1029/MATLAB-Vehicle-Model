@@ -14,6 +14,7 @@ REM Options:
 REM   --default         Run default sm_car_batch_sim() batch without prompt
 REM   --workers N       Override cfg.numWorkers (e.g. --workers 2)
 REM   --no-zip          Override cfg.createZip = false
+REM   --clean-cache     Wipe unlocked persistent worker cache slots before launch
 REM   --log <file>      Tee console output to a log file
 REM   --no-color        Disable ANSI terminal colors
 REM   --no-pause        Exit immediately without waiting for keypress
@@ -29,6 +30,7 @@ set "RUN_DEFAULT=0"
 set "NO_PAUSE=0"
 set "NO_COLOR_FLAG=0"
 set "NO_ZIP=0"
+set "CLEAN_CACHE=0"
 set "WORKERS_OVR="
 set "LOG_FILE="
 
@@ -53,6 +55,11 @@ if /I "%~1"=="--no-color" (
 )
 if /I "%~1"=="--no-zip" (
     set "NO_ZIP=1"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--clean-cache" (
+    set "CLEAN_CACHE=1"
     shift
     goto parse_args
 )
@@ -91,6 +98,7 @@ echo Options:
 echo   --default         Run default sm_car_batch_sim^(^) batch without prompting
 echo   --workers N       Override cfg.numWorkers ^(1=serial, 2=recommended on 16 GB^)
 echo   --no-zip          Skip creating the final .zip archive
+echo   --clean-cache     Wipe unlocked persistent worker cache slots before launch
 echo   --log ^<file^>      Tee live output to ^<file^> as well as the terminal
 echo   --no-color        Disable ANSI colors ^(plain ASCII output^)
 echo   --no-pause        Do not pause at exit ^(for scheduled / scripted runs^)
@@ -210,25 +218,30 @@ powershell -NoProfile -Command ^
     "} " ^
     "Out '============================================================================' 'DarkGray'; Write-Host ''"
 
-REM Build MATLAB invocation (applying optional --workers / --no-zip overrides cleanly)
+REM Build MATLAB invocation (applying optional --workers / --no-zip / --clean-cache overrides)
+set "HAS_OVR=0"
+if defined WORKERS_OVR set "HAS_OVR=1"
+if "%NO_ZIP%"=="1" set "HAS_OVR=1"
+if "%CLEAN_CACHE%"=="1" set "HAS_OVR=1"
+
 if defined CONFIG_PATH (
     set "MATLAB_CFG=!CONFIG_PATH:'=''!"
-    if defined WORKERS_OVR (
-        set "MATLAB_CMD=cfg = jsondecode(fileread('!MATLAB_CFG!')); cfg.numWorkers = !WORKERS_OVR!;"
+    if "%HAS_OVR%"=="1" (
+        set "MATLAB_CMD=cfg = jsondecode(fileread('!MATLAB_CFG!'));"
+        if defined WORKERS_OVR set "MATLAB_CMD=!MATLAB_CMD! cfg.numWorkers = !WORKERS_OVR!;"
         if "%NO_ZIP%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.createZip = false;"
+        if "%CLEAN_CACHE%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.cleanWorkerCache = true;"
         set "MATLAB_CMD=!MATLAB_CMD! sm_car_batch_sim(cfg);"
-    ) else if "%NO_ZIP%"=="1" (
-        set "MATLAB_CMD=cfg = jsondecode(fileread('!MATLAB_CFG!')); cfg.createZip = false; sm_car_batch_sim(cfg);"
     ) else (
         set "MATLAB_CMD=sm_car_batch_sim('!MATLAB_CFG!');"
     )
 ) else (
-    if defined WORKERS_OVR (
-        set "MATLAB_CMD=cfg = struct('numWorkers', !WORKERS_OVR!);"
+    if "%HAS_OVR%"=="1" (
+        set "MATLAB_CMD=cfg = struct();"
+        if defined WORKERS_OVR set "MATLAB_CMD=!MATLAB_CMD! cfg.numWorkers = !WORKERS_OVR!;"
         if "%NO_ZIP%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.createZip = false;"
+        if "%CLEAN_CACHE%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.cleanWorkerCache = true;"
         set "MATLAB_CMD=!MATLAB_CMD! sm_car_batch_sim(cfg);"
-    ) else if "%NO_ZIP%"=="1" (
-        set "MATLAB_CMD=sm_car_batch_sim(struct('createZip', false));"
     ) else (
         set "MATLAB_CMD=sm_car_batch_sim();"
     )

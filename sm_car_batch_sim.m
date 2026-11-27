@@ -22,7 +22,8 @@ function summary = sm_car_batch_sim(userCfg)
 %     +batch_sim/Tweaks.m          Per-run parameter hooks (mu, mass, TV/controller, custom)
 %     +batch_sim/Execution.m       Worker sizing, Fast Restart grouping & group execution loop
 %     +batch_sim/Parallel.m        parpool lifecycle, DataQueue streaming & parfeval dispatch
-%     +batch_sim/workerRunGroup.m  parfeval worker entry point (isolated cache dir)
+%     +batch_sim/WorkerCache.m     Persistent lock-protected worker cache slots & seeding
+%     +batch_sim/workerRunGroup.m  parfeval worker entry point (slot-backed cache dir)
 %     +batch_sim/Progress.m        Live TUI banner, progress bar, ETA & summary table
 %     +batch_sim/BatchLog.m        Crash-resilient batch.log, JSONL, error dumps & checkpoints
 %     +batch_sim/Logging.m         OutBus/yout & logsout extraction, bus/path filtering, t_end

@@ -1,9 +1,21 @@
 function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns, workerEnv, progressQueue)
 %BATCH_SIM.WORKERRUNGROUP parfeval entry point executing one run group on a parpool worker.
 %   Kept as a standalone package function so @batch_sim.workerRunGroup serializes
-%   cleanly across Process-based parpool workers with isolated Simulink cache dirs,
-%   zero openProject/ssc_build contention, and live DataQueue progress streaming.
-    persistent workerInitialized
+%   cleanly across Process-based parpool workers with persistent lock-protected
+%   Simulink cache slots, zero openProject/ssc_build contention, and live DataQueue
+%   progress streaming.
+    persistent workerInitialized workerCacheLease
+
+    % Special control call used before parpool teardown to release slot locks cleanly
+    if ischar(projectRoot) && strcmp(projectRoot, '__release_cache__')
+        if ~isempty(workerCacheLease) && isvalid(workerCacheLease)
+            workerCacheLease.release();
+        end
+        workerCacheLease  = [];
+        workerInitialized = [];
+        grpRes = [];
+        return;
+    end
 
     if nargin < 8
         progressQueue = [];
@@ -11,7 +23,21 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
 
     taskObj = getCurrentTask();
     pidVal  = get_worker_pid();
-    if ~isempty(taskObj)
+    usePersist = ~isfield(cfg, 'persistentWorkerCache') || logical(cfg.persistentWorkerCache);
+
+    % Re-acquire cache lease if uninitialized, released, or persistence mode toggled
+    needAcquire = isempty(workerCacheLease) || ~isvalid(workerCacheLease) || ...
+        workerCacheLease.Released || (workerCacheLease.IsPersistent ~= usePersist);
+    if needAcquire
+        if ~isempty(workerCacheLease) && isvalid(workerCacheLease)
+            workerCacheLease.release();
+        end
+        workerCacheLease = batch_sim.WorkerCache.acquire(projectRoot, mdl, cfg, pidVal);
+    end
+
+    if workerCacheLease.SlotId > 0
+        wNum = workerCacheLease.SlotId;
+    elseif ~isempty(taskObj)
         wNum = taskObj.ID;
     else
         wNum = pidVal;
@@ -19,39 +45,40 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
     workerLabel  = sprintf('[W%d]', wNum);
     workerPrefix = [workerLabel ' '];
 
-    if isempty(workerInitialized)
-        batch_sim.Progress.emit(progressQueue, struct( ...
-            'type', 'worker_boot', 'workerLabel', workerLabel, 'workerPid', pidVal, ...
-            'message', sprintf('Bootstrapping worker (PID %d, isolated cache)...', pidVal), ...
-            'mem', batch_sim.BatchLog.sampleMemory()));
+    if isempty(workerInitialized) || needAcquire
+        if isempty(workerInitialized)
+            batch_sim.Progress.emit(progressQueue, struct( ...
+                'type', 'worker_boot', 'workerLabel', workerLabel, 'workerPid', pidVal, ...
+                'cacheSlot', workerCacheLease.SlotId, 'cacheState', workerCacheLease.stateTag(), ...
+                'message', sprintf('Bootstrapping worker (%s)...', workerCacheLease.describe()), ...
+                'mem', batch_sim.BatchLog.sampleMemory()));
 
-        if ~isempty(workerEnv.projectPaths)
-            addpath(workerEnv.projectPaths{:});
+            if ~isempty(workerEnv.projectPaths)
+                addpath(workerEnv.projectPaths{:});
+            end
+            addpath(projectRoot);
+            cd(projectRoot);
         end
-        addpath(projectRoot);
-        cd(projectRoot);
 
-        % Isolated Simulink cache & codegen folder per worker PID
-        cacheDir = fullfile(projectRoot, 'work', sprintf('par_worker_%d', pidVal));
-        if ~exist(cacheDir, 'dir')
-            mkdir(cacheDir);
-        end
+        % Point Simulink cache & codegen folders to this worker's exclusive cache dir
         Simulink.fileGenControl('set', ...
-            'CacheFolder', cacheDir, ...
-            'CodeGenFolder', cacheDir, ...
+            'CacheFolder', workerCacheLease.CacheDir, ...
+            'CodeGenFolder', workerCacheLease.CacheDir, ...
             'createDir', true);
 
-        % Populate worker base workspace from client snapshot (no Excel/ssc_build)
-        vNames = fieldnames(workerEnv.vars);
-        for k = 1:numel(vNames)
-            assignin('base', vNames{k}, workerEnv.vars.(vNames{k}));
+        if isempty(workerInitialized)
+            % Populate worker base workspace from client snapshot (no Excel/ssc_build)
+            vNames = fieldnames(workerEnv.vars);
+            for k = 1:numel(vNames)
+                assignin('base', vNames{k}, workerEnv.vars.(vNames{k}));
+            end
+
+            % Mirror startup_sm_car solver patches
+            try limitDerivativePerturbations(); catch, end
+            try daesscSetMultibody(); catch, end
+
+            workerInitialized = true;
         end
-
-        % Mirror startup_sm_car solver patches
-        try limitDerivativePerturbations(); catch, end
-        try daesscSetMultibody(); catch, end
-
-        workerInitialized = true;
     end
 
     % Ensure model is loaded & configured for this group (emit live load timing)
@@ -66,7 +93,7 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
     if ~wasLoaded
         batch_sim.Progress.emit(progressQueue, struct( ...
             'type', 'worker_ready', 'workerLabel', workerLabel, 'workerPid', pidVal, ...
-            'message', sprintf('%s loaded in %.1f s — starting %d run(s)', mdl, toc(tPrep), numel(grp.indices)), ...
+            'message', sprintf('%s loaded in %.1f s -- starting %d run(s)', mdl, toc(tPrep), numel(grp.indices)), ...
             'mem', batch_sim.BatchLog.sampleMemory()));
     end
 

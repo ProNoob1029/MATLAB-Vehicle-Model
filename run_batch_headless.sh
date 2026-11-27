@@ -9,6 +9,7 @@
 #   --default         Run default sm_car_batch_sim() batch without prompting
 #   --workers N       Override cfg.numWorkers (e.g. --workers 2)
 #   --no-zip          Override cfg.createZip = false
+#   --clean-cache     Wipe unlocked persistent worker cache slots before launch
 #   --log <file>      Tee live output to <file> as well as the terminal
 #   --no-color        Disable ANSI terminal colors
 #   -h, --help        Show this help message
@@ -23,6 +24,7 @@ CONFIG_PATH=""
 RUN_DEFAULT=0
 WORKERS_OVR=""
 NO_ZIP=0
+CLEAN_CACHE=0
 NO_COLOR_FLAG=0
 LOG_FILE=""
 
@@ -35,6 +37,7 @@ Options:
   --default         Run default sm_car_batch_sim() batch without prompting
   --workers N       Override cfg.numWorkers (1=serial, 2=recommended on 16 GB)
   --no-zip          Skip creating the final .zip archive
+  --clean-cache     Wipe unlocked persistent worker cache slots before launch
   --log <file>      Tee live output to <file> as well as the terminal
   --no-color        Disable ANSI terminal colors
   -h, --help        Show this help message
@@ -49,6 +52,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-zip)
             NO_ZIP=1
+            shift
+            ;;
+        --clean-cache)
+            CLEAN_CACHE=1
             shift
             ;;
         --no-color)
@@ -229,22 +236,24 @@ fi
 echo "${C_DIM}============================================================================${C_RST}"
 echo ""
 
-# Build MATLAB command with optional --workers / --no-zip overrides
+# Build MATLAB command with optional --workers / --no-zip / --clean-cache overrides
 if [[ -n "$CONFIG_PATH" ]]; then
     MATLAB_CFG="${CONFIG_PATH//\'/\'\'}"
-    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 ]]; then
+    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 || "$CLEAN_CACHE" -eq 1 ]]; then
         MATLAB_CMD="cfg = jsondecode(fileread('${MATLAB_CFG}'));"
         [[ -n "$WORKERS_OVR" ]] && MATLAB_CMD="${MATLAB_CMD} cfg.numWorkers = ${WORKERS_OVR};"
         [[ "$NO_ZIP" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.createZip = false;"
+        [[ "$CLEAN_CACHE" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.cleanWorkerCache = true;"
         MATLAB_CMD="${MATLAB_CMD} sm_car_batch_sim(cfg);"
     else
         MATLAB_CMD="sm_car_batch_sim('${MATLAB_CFG}');"
     fi
 else
-    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 ]]; then
+    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 || "$CLEAN_CACHE" -eq 1 ]]; then
         MATLAB_CMD="cfg = struct();"
         [[ -n "$WORKERS_OVR" ]] && MATLAB_CMD="${MATLAB_CMD} cfg.numWorkers = ${WORKERS_OVR};"
         [[ "$NO_ZIP" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.createZip = false;"
+        [[ "$CLEAN_CACHE" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.cleanWorkerCache = true;"
         MATLAB_CMD="${MATLAB_CMD} sm_car_batch_sim(cfg);"
     else
         MATLAB_CMD="sm_car_batch_sim();"

@@ -11,6 +11,10 @@ classdef Parallel
             % workers never race on openProject(), Excel imports, or ssc_build().
             workerEnv = batch_sim.Parallel.captureWorkerEnv(projectRoot);
 
+            % Prepare persistent worker cache slots (prune dead legacy PID folders,
+            % reclaim stale crash locks, honor cleanWorkerCache, and seed cold slots).
+            batch_sim.WorkerCache.prepareClient(projectRoot, mdl, effWorkers, cfg);
+
             % Start or reuse a Process-based parpool
             pool = gcp('nocreate');
             if isempty(pool)
@@ -102,6 +106,7 @@ classdef Parallel
         function deletePoolSafe(pool)
             try
                 if ~isempty(pool) && isvalid(pool)
+                    batch_sim.WorkerCache.releaseAllOnPool(pool);
                     fprintf('[parpool] Shutting down pool to release worker RAM...\n');
                     delete(pool);
                 end

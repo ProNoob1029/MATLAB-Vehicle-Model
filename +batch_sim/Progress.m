@@ -45,11 +45,19 @@ classdef Progress < handle
             frTxt  = batch_sim.Progress.onOff(cfg.useFastRestart);
             lmTxt  = batch_sim.Progress.onOff(cfg.lowMemoryMode);
             zipTxt = batch_sim.Progress.onOff(cfg.createZip);
+            cacheTxt = 'pid';
+            if ~isfield(cfg, 'persistentWorkerCache') || logical(cfg.persistentWorkerCache)
+                if isfield(cfg, 'cleanWorkerCache') && logical(cfg.cleanWorkerCache)
+                    cacheTxt = 'slots(clean)';
+                else
+                    cacheTxt = 'slots';
+                end
+            end
             fprintf('  Runs     : %s across %d group(s) | Workers: %s | FastRestart: %s\n', ...
                 obj.c('bold', sprintf('%d', obj.TotalRuns)), obj.TotalGroups, ...
                 obj.c('bold_cyan', sprintf('%d', obj.NumWorkers)), frTxt);
-            fprintf('  Settings : lowMem=%s | mat=%s | zip=%s | simscapeLog=%s\n', ...
-                lmTxt, cfg.matVersion, zipTxt, batch_sim.Progress.onOff(~cfg.disableSimscapeLog));
+            fprintf('  Settings : lowMem=%s | cache=%s | mat=%s | zip=%s | simscapeLog=%s\n', ...
+                lmTxt, cacheTxt, cfg.matVersion, zipTxt, batch_sim.Progress.onOff(~cfg.disableSimscapeLog));
             fprintf('  Output   : %s\n', cfg.outputDir);
 
             % Compact queue preview (cap at 20 lines to avoid flooding huge sweeps)
