@@ -9,9 +9,11 @@ function summary = sm_car_batch_sim(userCfg)
 %   every run, applying optional parameter-tweak hooks (tire friction, vehicle
 %   mass, torque vectoring / controller mode, custom callback), and exporting
 %   each run's logged dataset as:
-%       data = out.logsout_sm_car   (Simulink.SimulationData.Dataset)
-%   matching Simulation Data Inspector's MAT-file export format, plus an
-%   optional compressed .zip archive and a batch_manifest.csv summary.
+%       data = out.yout             (Simulink.SimulationData.Dataset, OutBus)
+%   (or legacy out.logsout_sm_car when SignalLogging is enabled),
+%   matching Simulation Data Inspector's MAT-file export format and
+%   sm_car_plot_data(data), plus an optional compressed .zip archive and a
+%   batch_manifest.csv summary.
 %
 %   TARGET MANEUVERS SUPPORTED (default list excludes Slalom):
 %     All sm_car.slx hyperlink-table maneuvers (aside from Slalom):
@@ -100,8 +102,11 @@ function summary = sm_car_batch_sim(userCfg)
             fprintf('[batch] Loading model "%s"...\n', mdl);
             load_system(mdl);
         end
-        % Guarantee top-level bus logging (DrvBus, CtrlBus, TrlBus, VehBus, RdBus)
-        sm_car_config_logging(mdl);
+        % Only touch SignalLogging port flags when SignalLogging is enabled;
+        % modern sm_car.slx exports typed OutBus via root outport `out.yout`.
+        if is_signal_logging_enabled(mdl)
+            sm_car_config_logging(mdl);
+        end
     else
         fprintf('[lowMem] Skipping "%s" load on parallel client (~2.5 GB RAM & ~90 s saved).\n', mdl);
     end
@@ -132,7 +137,9 @@ function summary = sm_car_batch_sim(userCfg)
         if cfg.disableSimscapeLog
             set_param(mdl, 'SimscapeLogType', 'none');
         end
-        apply_bus_logging_selection(mdl, cfg.logBuses);
+        if is_signal_logging_enabled(mdl)
+            apply_bus_logging_selection(mdl, cfg.logBuses);
+        end
     end
 
     % ---------------------------------------------------------------------
@@ -265,7 +272,7 @@ function cfg = default_config(projectRoot)
     cfg.zipFileName             = '';        % Empty => <outputDirName>.zip
     cfg.matVersion              = '-v7';     % '-v7' (compressed, matches SDI) or '-v7.3' (>2 GB)
     cfg.hideMechanicsExplorer   = true;      % Avoid Mechanics Explorer popups during batch
-    cfg.disableSimscapeLog      = true;      % Saves RAM; logsout_sm_car is unaffected
+    cfg.disableSimscapeLog      = true;      % Saves RAM; out.yout / OutBus and logsout_sm_car are unaffected
     cfg.clearSdiAfterRun        = true;      % Clears SDI run after export to bound RAM
     cfg.suppressSimWarnings     = true;      % Silences high-frequency tire model warnings during sim()
     cfg.enableFallbackManeuvers = true;      % Enables fallbacks for missing SSVT_FSAE scenes/data
@@ -274,8 +281,8 @@ function cfg = default_config(projectRoot)
     cfg.useFastRestart          = true;      % Groups same-maneuver tunable sweeps (muScale/tvParams/stopTime) to skip recompiles
     cfg.shutDownPoolAfterBatch  = false;     % Set true to delete(gcp) after batch to immediately free worker RAM
     cfg.lowMemoryMode           = true;      % Skips loading sm_car on parallel client (saves ~2.5 GB RAM & ~90 s) & avoids R2026b close_system hangs
-    cfg.logBuses                = {};        % Empty = all 5 buses; or subset of {'VehBus','DrvBus','CtrlBus','RdBus','TrlBus'}
-    cfg.logElements             = {};        % Empty = keep all logsout elements; or cell array of element names
+    cfg.logBuses                = {};        % Empty = all buses; or subset of {'VehBus','DrvBus','CtrlBus','RdBus','PostBus','TrlBus'}
+    cfg.logElements             = {};        % Empty = keep all elements/buses; or cell array of element/bus names
     cfg.logSignalPaths          = {};        % Empty = keep full elements; or dot-paths e.g. {'VehBus.Chassis.Body.CG.gx','VehBus.Chassis.Whl*.n'}
 
     % Default run list: all 9 sm_car.slx test-table maneuvers (Slalom excluded)
@@ -584,7 +591,9 @@ function restore_after_batch(mdl, baseline)
         % Turn FastRestart OFF first so structural parameters and logging can be restored
         set_param(mdl, 'FastRestart', 'off');
         restore_baseline_state(mdl, baseline);
-        sm_car_config_logging(mdl);
+        if is_signal_logging_enabled(mdl)
+            sm_car_config_logging(mdl);
+        end
         set_param(mdl, 'SimMechanicsOpenEditorOnUpdate', baseline.simMechanicsOpenEditor);
         set_param(mdl, 'SimscapeLogType', baseline.simscapeLogType);
         set_param(mdl, 'FastRestart', baseline.fastRestart);
@@ -606,8 +615,10 @@ function ensure_model_ready_for_batch(mdl, cfg)
     if cfg.disableSimscapeLog
         set_param(mdl, 'SimscapeLogType', 'none');
     end
-    sm_car_config_logging(mdl);
-    apply_bus_logging_selection(mdl, cfg.logBuses);
+    if is_signal_logging_enabled(mdl)
+        sm_car_config_logging(mdl);
+        apply_bus_logging_selection(mdl, cfg.logBuses);
+    end
 end
 
 % =========================================================================
@@ -868,22 +879,16 @@ function grpResults = execute_run_group(mdl, grp, baseline, cfg, totalRuns, work
                 end
             end
 
-            % Extract SDI-compatible Dataset (`data = out.logsout_sm_car`)
-            if ~isprop(out, 'logsout_sm_car') && ~any(strcmp(out.who, 'logsout_sm_car'))
-                error('sm_car_batch_sim:MissingLogsout', ...
-                    'SimulationOutput does not contain "logsout_sm_car".');
-            end
-            rawData = out.logsout_sm_car;
-            if ~isa(rawData, 'Simulink.SimulationData.Dataset') || rawData.numElements == 0
-                error('sm_car_batch_sim:EmptyLogsout', ...
-                    '"logsout_sm_car" is empty or not a Dataset.');
-            end
+            % Extract SDI / sm_car_plot_data-compatible Dataset:
+            % prefer typed root outport `out.yout` (OutBus), falling back to
+            % legacy signal-logged `out.logsout_sm_car` if enabled.
+            [rawData, outSource] = extract_output_dataset(out);
 
             simEndTime = extract_sim_end_time(out, rawData);
-            data = filter_logged_dataset(rawData, cfg.logElements, cfg.logSignalPaths);
+            data = filter_logged_dataset(rawData, cfg.logBuses, cfg.logElements, cfg.logSignalPaths, outSource);
             if data.numElements == 0
-                error('sm_car_batch_sim:EmptyFilteredLogsout', ...
-                    'Signal filter matched 0 signals in logsout_sm_car.');
+                error('sm_car_batch_sim:EmptyFilteredOutput', ...
+                    'Signal filter matched 0 signals in %s.', outSource);
             end
             clear rawData;
 
@@ -1685,11 +1690,44 @@ function desc = apply_run_tweaks(mdl, runSpec, baseline)
 end
 
 % =========================================================================
-% BUS LOGGING & SIGNAL FILTERING
+% BUS LOGGING, OUTPUT EXTRACTION & SIGNAL FILTERING
 % =========================================================================
+function tf = is_signal_logging_enabled(mdl)
+    tf = false;
+    try
+        tf = bdIsLoaded(mdl) && strcmpi(get_param(mdl, 'SignalLogging'), 'on');
+    catch
+    end
+end
+
+function [rawData, outSource] = extract_output_dataset(out)
+    outNames = out.who;
+    % Prefer typed root outport `yout` (OutBus), matching sm_car_plot_data.m
+    if any(strcmp(outNames, 'yout'))
+        cand = out.get('yout');
+        if isa(cand, 'Simulink.SimulationData.Dataset') && cand.numElements > 0
+            rawData   = cand;
+            outSource = 'yout';
+            return;
+        end
+    end
+    % Legacy fallback: signal-logged `logsout_sm_car`
+    if any(strcmp(outNames, 'logsout_sm_car'))
+        cand = out.get('logsout_sm_car');
+        if isa(cand, 'Simulink.SimulationData.Dataset') && cand.numElements > 0
+            rawData   = cand;
+            outSource = 'logsout_sm_car';
+            return;
+        end
+    end
+    error('sm_car_batch_sim:MissingSimOutput', ...
+        ['SimulationOutput does not contain a non-empty "yout" (OutBus) or ' ...
+         '"logsout_sm_car" Dataset. Available outputs: %s'], strjoin(outNames, ', '));
+end
+
 function apply_bus_logging_selection(mdl, logBuses)
     if isempty(logBuses)
-        return; % Keep all 5 buses enabled by sm_car_config_logging
+        return; % Keep all buses enabled by sm_car_config_logging
     end
     busPorts = { ...
         'DrvBus',  [mdl '/Driver'],     1; ...
@@ -1721,11 +1759,29 @@ function apply_bus_logging_selection(mdl, logBuses)
     end
 end
 
-function dsOut = filter_logged_dataset(dsIn, logElements, logSignalPaths)
-    % Mode 1: Extract specific dot-separated sensor paths (supports '*' wildcards)
+function dsOut = filter_logged_dataset(dsIn, logBuses, logElements, logSignalPaths, outSource)
+    if nargin < 5
+        outSource = '';
+    end
+
+    % Pre-step for OutBus (`out.yout`): apply `logBuses` by pruning top-level
+    % bus fields inside OutBus.Values while preserving the OutBus Dataset wrapper
+    % (so sm_car_plot_data(data) continues to work when VehBus is retained).
+    dsWork = dsIn;
+    outBusElem = find_dataset_element(dsWork, 'OutBus');
+    hasOutBusStruct = ~isempty(outBusElem) && isprop(outBusElem, 'Values') && isstruct(outBusElem.Values);
+    if hasOutBusStruct && ~isempty(logBuses) && ~strcmp(outSource, 'logsout_sm_car')
+        dsWork = prune_outbus_fields(dsWork, logBuses, true);
+        outBusElem = find_dataset_element(dsWork, 'OutBus');
+        hasOutBusStruct = ~isempty(outBusElem) && isprop(outBusElem, 'Values') && isstruct(outBusElem.Values);
+    end
+
+    % Mode 1: Extract specific dot-separated sensor paths (supports '*' wildcards).
+    % Supports both legacy bus-rooted paths ('VehBus.Chassis.Body.CG.gx') and
+    % explicit OutBus-rooted paths ('OutBus.VehBus.Chassis.Body.CG.gx').
     if ~isempty(logSignalPaths)
         dsOut = Simulink.SimulationData.Dataset;
-        dsOut.Name = dsIn.Name;
+        dsOut.Name = dsWork.Name;
         for iPath = 1:numel(logSignalPaths)
             rawPath = strtrim(logSignalPaths{iPath});
             if isempty(rawPath)
@@ -1733,16 +1789,40 @@ function dsOut = filter_logged_dataset(dsIn, logElements, logSignalPaths)
             end
             tokens = strsplit(rawPath, '.');
             elemName = tokens{1};
-            elem = find_dataset_element(dsIn, elemName);
-            if isempty(elem)
+            elem = find_dataset_element(dsWork, elemName);
+            rootVal = [];
+            rootElemForMeta = elem;
+            if ~isempty(elem)
+                rootVal = elem.Values;
+            elseif hasOutBusStruct
+                subField = match_struct_field(outBusElem.Values, elemName);
+                if ~isempty(subField)
+                    elemName = subField;
+                    rootVal = outBusElem.Values.(subField);
+                    rootElemForMeta = outBusElem;
+                end
+            end
+
+            if isempty(rootElemForMeta)
                 warning('sm_car_batch_sim:SignalNotFound', ...
-                    'Logged element "%s" (from path "%s") not found.', elemName, rawPath);
+                    'Logged element "%s" (from path "%s") not found.', tokens{1}, rawPath);
                 continue;
             end
+
             if numel(tokens) == 1
-                dsOut = dsOut.addElement(elem, elemName);
+                if ~isempty(elem)
+                    dsOut = dsOut.addElement(elem, elemName);
+                else
+                    sig = Simulink.SimulationData.Signal;
+                    sig.Name   = elemName;
+                    sig.Values = rootVal;
+                    if isprop(rootElemForMeta, 'BlockPath')
+                        sig.BlockPath = rootElemForMeta.BlockPath;
+                    end
+                    dsOut = dsOut.addElement(sig, elemName);
+                end
             else
-                matches = resolve_struct_path(elem.Values, tokens(2:end), elemName);
+                matches = resolve_struct_path(rootVal, tokens(2:end), elemName);
                 if isempty(matches)
                     warning('sm_car_batch_sim:SignalPathNotFound', ...
                         'Signal path "%s" matched no fields.', rawPath);
@@ -1751,8 +1831,8 @@ function dsOut = filter_logged_dataset(dsIn, logElements, logSignalPaths)
                     sig = Simulink.SimulationData.Signal;
                     sig.Name   = matches(m).name;
                     sig.Values = matches(m).value;
-                    if isprop(elem, 'BlockPath')
-                        sig.BlockPath = elem.BlockPath;
+                    if isprop(rootElemForMeta, 'BlockPath')
+                        sig.BlockPath = rootElemForMeta.BlockPath;
                     end
                     dsOut = dsOut.addElement(sig, matches(m).name);
                 end
@@ -1761,22 +1841,92 @@ function dsOut = filter_logged_dataset(dsIn, logElements, logSignalPaths)
         return;
     end
 
-    % Mode 2: Keep only selected top-level elements (full bus structs preserved)
+    % Mode 2: Keep only selected top-level elements (or selected OutBus sub-buses
+    % such as {'VehBus','DrvBus'} while preserving the OutBus wrapper).
     if ~isempty(logElements)
         dsOut = Simulink.SimulationData.Dataset;
-        dsOut.Name = dsIn.Name;
-        for k = 1:dsIn.numElements
-            elem = dsIn.getElement(k);
+        dsOut.Name = dsWork.Name;
+        matchedOutBusDirect = false;
+        for k = 1:dsWork.numElements
+            elem = dsWork.getElement(k);
             eName = char(elem.Name);
             if any(strcmp(logElements, eName))
                 dsOut = dsOut.addElement(elem, eName);
+                if strcmp(eName, 'OutBus')
+                    matchedOutBusDirect = true;
+                end
+            end
+        end
+        if hasOutBusStruct && ~matchedOutBusDirect
+            dsPruned = prune_outbus_fields(dsWork, logElements, false);
+            prunedElem = find_dataset_element(dsPruned, 'OutBus');
+            if ~isempty(prunedElem)
+                dsOut = dsOut.addElement(prunedElem, 'OutBus');
             end
         end
         return;
     end
 
-    % Mode 3: Default — export full logsout_sm_car unchanged
-    dsOut = dsIn;
+    % Mode 3: Default — export full dataset (or logBuses-pruned OutBus) unchanged
+    dsOut = dsWork;
+end
+
+function dsOut = prune_outbus_fields(dsIn, keepNames, ignoreCase)
+    dsOut = Simulink.SimulationData.Dataset;
+    dsOut.Name = dsIn.Name;
+    for k = 1:dsIn.numElements
+        elem = dsIn.getElement(k);
+        eName = char(elem.Name);
+        if strcmp(eName, 'OutBus') && isprop(elem, 'Values') && isstruct(elem.Values)
+            fns = fieldnames(elem.Values);
+            prunedStruct = struct();
+            for j = 1:numel(fns)
+                fn = fns{j};
+                if ignoreCase
+                    keep = any(strcmpi(keepNames, fn));
+                else
+                    keep = any(strcmp(keepNames, fn));
+                end
+                if keep
+                    prunedStruct.(fn) = elem.Values.(fn);
+                end
+            end
+            if ~isempty(fieldnames(prunedStruct))
+                newSig = Simulink.SimulationData.Signal;
+                newSig.Name   = eName;
+                newSig.Values = prunedStruct;
+                if isprop(elem, 'BlockPath')
+                    newSig.BlockPath = elem.BlockPath;
+                end
+                if isprop(elem, 'PortType') && isprop(elem, 'PortIndex')
+                    try
+                        newSig.PortType  = elem.PortType;
+                        newSig.PortIndex = elem.PortIndex;
+                    catch
+                    end
+                end
+                dsOut = dsOut.addElement(newSig, eName);
+            end
+        else
+            dsOut = dsOut.addElement(elem, eName);
+        end
+    end
+end
+
+function fieldName = match_struct_field(s, target)
+    fieldName = '';
+    if ~isstruct(s)
+        return;
+    end
+    if isfield(s, target)
+        fieldName = target;
+        return;
+    end
+    fns = fieldnames(s);
+    hit = find(strcmpi(fns, target), 1);
+    if ~isempty(hit)
+        fieldName = fns{hit};
+    end
 end
 
 function elem = find_dataset_element(ds, elemName)
@@ -1855,18 +2005,54 @@ end
 function tEnd = extract_sim_end_time(out, data)
     tEnd = NaN;
     try
-        if isprop(out, 'tout') && ~isempty(out.tout)
-            tEnd = out.tout(end);
+        if any(strcmp(out.who, 'tout'))
+            tVec = out.get('tout');
+            if ~isempty(tVec)
+                tEnd = tVec(end);
+                return;
+            end
+        end
+    catch
+    end
+    try
+        outBus = find_dataset_element(data, 'OutBus');
+        if ~isempty(outBus) && isstruct(outBus.Values) && isfield(outBus.Values, 'VehBus') && ...
+                isfield(outBus.Values.VehBus, 'World') && isfield(outBus.Values.VehBus.World, 'vx')
+            tEnd = outBus.Values.VehBus.World.vx.Time(end);
             return;
         end
     catch
     end
     try
-        vehElem = data.get('VehBus');
+        vehElem = find_dataset_element(data, 'VehBus');
         if ~isempty(vehElem) && isfield(vehElem.Values, 'World') && isfield(vehElem.Values.World, 'vx')
             tEnd = vehElem.Values.World.vx.Time(end);
+            return;
         end
     catch
+    end
+    try
+        if data.numElements > 0
+            tEnd = find_first_timeseries_end(data.getElement(1).Values);
+        end
+    catch
+    end
+end
+
+function tEnd = find_first_timeseries_end(node)
+    tEnd = NaN;
+    if isa(node, 'timeseries') && ~isempty(node.Time)
+        tEnd = node.Time(end);
+        return;
+    end
+    if isstruct(node) && isscalar(node)
+        fns = fieldnames(node);
+        for k = 1:numel(fns)
+            tEnd = find_first_timeseries_end(node.(fns{k}));
+            if ~isnan(tEnd)
+                return;
+            end
+        end
     end
 end
 
