@@ -255,7 +255,10 @@ classdef RapidAccel
 
             tAll = tic;
             pidVal = batch_sim.RapidAccel.currentPid();
-            stageDir  = fullfile(cacheRoot, sprintf('%s.building_%d', targetKey, round(pidVal)));
+            % Build inside a short OS temp path (e.g. %TEMP%\smr_<pid>) to avoid
+            % Windows' 260-char MAX_PATH limit on deep slprj\_sfprj\...\src\*.tlc paths
+            % when repo paths or maneuver/controller names are long (e.g. CRG Balkans).
+            stageDir  = fullfile(tempdir, sprintf('smr_%d', round(pidVal)));
             targetDir = fullfile(cacheRoot, targetKey);
             lockDir   = fullfile(cacheRoot, [targetKey '.build_lock']);
 
@@ -401,10 +404,17 @@ classdef RapidAccel
         end
 
         function rapidSlotDir = seedWorkerRapidSlot(baseCacheDir, mdl, rapidMeta)
-            % Syncs the master Rapid Accelerator runtime subset into an isolated
-            % subfolder under the worker's exclusive cache dir (never colliding
-            % with Normal-mode slxc/slprj caches).
-            rapidSlotDir = fullfile(baseCacheDir, 'rapid', rapidMeta.targetKey);
+            % Syncs the master Rapid Accelerator runtime subset into a short isolated
+            % subfolder under the worker's exclusive cache dir (short hash avoids
+            % Windows 260-char MAX_PATH and never collides with Normal-mode caches).
+            tKey = char(rapidMeta.targetKey);
+            tok  = regexp(tKey, '([0-9a-f]{10})$', 'tokens', 'once');
+            if ~isempty(tok)
+                shortSlotKey = tok{1};
+            else
+                shortSlotKey = batch_sim.RapidAccel.shortSha256(tKey);
+            end
+            rapidSlotDir = fullfile(baseCacheDir, 'r', shortSlotKey);
             stampPath    = fullfile(rapidSlotDir, 'synced_build_id.txt');
             raccelDir    = fullfile(rapidSlotDir, 'slprj', 'raccel', mdl);
             rtpBakPath   = fullfile(raccelDir, 'build_rtp_bak.mat');
@@ -653,11 +663,15 @@ classdef RapidAccel
                     if ~cfg.rapidFallbackToNormal
                         rethrow(ME);
                     end
-                    rootMsg = ME.message;
-                    if ~isempty(ME.cause) && ~isempty(ME.cause{1})
-                        rootMsg = [rootMsg ' | Cause: ' ME.cause{1}.message];
-                    end
+                    rootMsg = batch_sim.RapidAccel.extractDeepestCause(ME);
                     fprintf(2, '[rapid] Isolated build failed for "%s": %s\n', e.targetKey, rootMsg);
+                    if ~isempty(tracker) && isa(tracker, 'batch_sim.Progress')
+                        tracker.handleEvent(struct( ...
+                            'type', 'run_warn', 'workerLabel', '[RB]', 'index', 0, ...
+                            'errorId', ME.identifier, ...
+                            'message', sprintf('Rapid build failed for "%s": %s', e.targetKey, rootMsg), ...
+                            'mem', batch_sim.BatchLog.sampleMemory()));
+                    end
                 end
             end
         end
@@ -1089,6 +1103,35 @@ classdef RapidAccel
                     end
                 end
             end
+            % Also prune any orphaned short temp staging dirs (%TEMP%\smr_<pid>) from dead PIDs
+            tmpEntries = dir(fullfile(tempdir, 'smr_*'));
+            for k = 1:numel(tmpEntries)
+                if ~tmpEntries(k).isdir
+                    continue;
+                end
+                tok = regexp(tmpEntries(k).name, '^smr_(\d+)$', 'tokens', 'once');
+                if ~isempty(tok)
+                    pidNum = str2double(tok{1});
+                    if ~batch_sim.WorkerCache.isPidAlive(pidNum)
+                        batch_sim.RapidAccel.releaseDirSafe(fullfile(tempdir, tmpEntries(k).name));
+                    end
+                end
+            end
+        end
+
+        function msg = extractDeepestCause(ME)
+            % Walks nested ME.cause chains so parfeval/Simulink wrappers surface the leaf root cause.
+            cur = ME;
+            depth = 0;
+            while ~isempty(cur.cause) && depth < 8
+                nextCause = cur.cause{1};
+                if isempty(nextCause)
+                    break;
+                end
+                cur = nextCause;
+                depth = depth + 1;
+            end
+            msg = strtrim(regexprep(char(cur.message), '\s+', ' '));
         end
 
         function releaseDirSafe(dirPath)
