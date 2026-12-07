@@ -37,23 +37,27 @@ classdef ResourceGate < handle
 
     methods (Static)
         function prepareClient(projectRoot)
-            % Clear any stale dead-PID gate locks left behind by crashed runs.
+            % Clear any stale dead-PID gate locks (load_gate*.lock, compile_gate*.lock).
             locksRoot = batch_sim.ResourceGate.locksRootDir(projectRoot);
             if exist(locksRoot, 'dir') ~= 7
                 return;
             end
             thisHost = batch_sim.Util.currentHost();
-            gateDirs = {'compile_gate.lock', 'load_gate.lock'};
-            for k = 1:numel(gateDirs)
-                lockDir = fullfile(locksRoot, gateDirs{k});
+            entries = dir(fullfile(locksRoot, '*_gate*.lock'));
+            for k = 1:numel(entries)
+                if ~entries(k).isdir
+                    continue;
+                end
+                lockDir = fullfile(locksRoot, entries(k).name);
                 batch_sim.Util.inspectAndCleanStaleLock(lockDir, thisHost);
             end
         end
 
         function policy = evaluateRamPolicy(cfg, effWorkers, execGroups, memSample)
-            % Dynamically calculates required RAM for simultaneous model loads and
-            % cold Normal/FR compiles based on effWorkers + maneuver profile (CRG vs flat),
-            % then compares against live machine headroom to decide load/compile gating.
+            % Dynamically calculates safe concurrent slot count K (1..effWorkers) for
+            % model loads and cold Normal/FR compiles based on live machine RAM and
+            % maneuver profile (CRG vs flat). Enables partial concurrency (e.g. 4 of 8
+            % workers loading in parallel on a 32 GB machine) instead of binary 1 vs all.
             if nargin < 3, execGroups = {}; end
             if nargin < 4 || isempty(memSample)
                 mem = batch_sim.BatchLog.sampleMemory();
@@ -68,8 +72,10 @@ classdef ResourceGate < handle
             end
 
             % Measured sm_car footprints: ~4.5 GB/w load burst (+2 GB OS), ~6.0 GB/w compile burst (+2.5 GB OS)
-            neededLoadGB    = round(effWorkers * (4.5 + crgExtraGB) + 2.0, 1);
-            neededCompileGB = round(effWorkers * (6.0 + crgExtraGB) + 2.5, 1);
+            loadPerW        = 4.5 + crgExtraGB;
+            compilePerW     = 6.0 + crgExtraGB;
+            neededLoadGB    = round(effWorkers * loadPerW + 2.0, 1);
+            neededCompileGB = round(effWorkers * compilePerW + 2.5, 1);
 
             freeVals = [mem.sysFreeGB, mem.commitAvailGB];
             freeVals = freeVals(~isnan(freeVals));
@@ -79,62 +85,88 @@ classdef ResourceGate < handle
                 headroomGB = min(freeVals);
             end
 
-            % 1) Resolve load gate mode ('off' | 'serial' | 'delay')
+            % 1) Resolve load gate mode ('off' | 'gate' (K-slot semaphore) | 'delay')
             loadDelaySec = 0;
+            loadSlots    = max(1, round(effWorkers));
             if effWorkers <= 1
                 loadMode  = 'off';
+                loadSlots = 1;
                 loadLabel = 'off';
             elseif isfield(cfg, 'staggerLoadSec') && ~isempty(cfg.staggerLoadSec)
                 rawLoad = cfg.staggerLoadSec;
                 if (ischar(rawLoad) || isstring(rawLoad)) && strcmpi(strtrim(char(rawLoad)), 'serial')
-                    loadMode  = 'serial';
+                    loadMode  = 'gate';
+                    loadSlots = 1;
                     loadLabel = 'serial';
                 elseif isnumeric(rawLoad)
                     val = max(0, double(rawLoad(1)));
                     if val == 0
                         loadMode  = 'off';
+                        loadSlots = effWorkers;
                         loadLabel = 'off';
                     else
                         loadMode     = 'delay';
                         loadDelaySec = val;
+                        loadSlots    = effWorkers;
                         loadLabel    = sprintf('%ds', round(val));
                     end
                 else
-                    loadMode  = 'serial';
+                    loadMode  = 'gate';
+                    loadSlots = 1;
                     loadLabel = 'auto:serial';
                 end
             else
-                % Auto decision from live available RAM vs calculated simultaneous load requirement
-                if ~isnan(headroomGB) && headroomGB >= neededLoadGB
+                % Auto K-slot concurrency from live available RAM
+                if ~isnan(headroomGB)
+                    loadSlots = max(1, min(effWorkers, floor((headroomGB - 2.0) / loadPerW)));
+                else
+                    loadSlots = 1;
+                end
+                if loadSlots >= effWorkers
                     loadMode  = 'off';
                     loadLabel = 'auto:off';
-                else
-                    loadMode  = 'serial';
+                elseif loadSlots == 1
+                    loadMode  = 'gate';
                     loadLabel = 'auto:serial';
+                else
+                    loadMode  = 'gate';
+                    loadLabel = sprintf('auto:%d/%dw', loadSlots, effWorkers);
                 end
             end
 
-            % 2) Resolve compile gate mode (true | false)
+            % 2) Resolve compile gate mode (K-slot semaphore: 1..effWorkers)
+            compileSlots = max(1, round(effWorkers));
             if effWorkers <= 1
                 compileGate  = false;
+                compileSlots = 1;
                 compileLabel = 'off';
             elseif isfield(cfg, 'staggerCompile') && ~isempty(cfg.staggerCompile) && ...
                     ~( (ischar(cfg.staggerCompile) || isstring(cfg.staggerCompile)) && ...
                        strcmpi(strtrim(char(cfg.staggerCompile)), 'auto') )
                 compileGate = logical(cfg.staggerCompile);
                 if compileGate
+                    compileSlots = 1;
                     compileLabel = 'on';
                 else
+                    compileSlots = effWorkers;
                     compileLabel = 'off';
                 end
             else
-                % Auto decision from live available RAM vs calculated simultaneous compile requirement
-                if ~isnan(headroomGB) && headroomGB >= neededCompileGB
+                % Auto K-slot concurrency from live available RAM
+                if ~isnan(headroomGB)
+                    compileSlots = max(1, min(effWorkers, floor((headroomGB - 2.5) / compilePerW)));
+                else
+                    compileSlots = 1;
+                end
+                if compileSlots >= effWorkers
                     compileGate  = false;
                     compileLabel = 'auto:off';
-                else
+                elseif compileSlots == 1
                     compileGate  = true;
                     compileLabel = 'auto:on';
+                else
+                    compileGate  = true;
+                    compileLabel = sprintf('auto:%d/%dw', compileSlots, effWorkers);
                 end
             end
 
@@ -147,9 +179,11 @@ classdef ResourceGate < handle
                 'neededLoadGB',    neededLoadGB, ...
                 'neededCompileGB', neededCompileGB, ...
                 'loadMode',        loadMode, ...
+                'loadSlots',       loadSlots, ...
                 'loadDelaySec',    loadDelaySec, ...
                 'loadLabel',       loadLabel, ...
                 'compileGate',     compileGate, ...
+                'compileSlots',    compileSlots, ...
                 'compileLabel',    compileLabel);
         end
 
@@ -166,16 +200,18 @@ classdef ResourceGate < handle
             end
         end
 
-        function [mode, delaySec] = resolveLoadStagger(cfg, effWorkers)
-            % Returns mode: 'off', 'delay' (numeric > 0), or 'serial' (load_gate.lock).
+        function [mode, delaySec, maxSlots] = resolveLoadStagger(cfg, effWorkers)
+            % Returns mode ('off' | 'delay' | 'gate'), delaySec, and max concurrent load slots.
             if isfield(cfg, 'ramPolicy') && isstruct(cfg.ramPolicy) && isfield(cfg.ramPolicy, 'loadMode')
                 mode     = char(cfg.ramPolicy.loadMode);
                 delaySec = double(cfg.ramPolicy.loadDelaySec);
+                maxSlots = double(cfg.ramPolicy.loadSlots);
                 return;
             end
             p = batch_sim.ResourceGate.evaluateRamPolicy(cfg, effWorkers);
             mode     = p.loadMode;
             delaySec = p.loadDelaySec;
+            maxSlots = p.loadSlots;
         end
 
         function label = describeLoadStagger(cfg, effWorkers)
@@ -187,14 +223,16 @@ classdef ResourceGate < handle
             label = p.loadLabel;
         end
 
-        function tf = shouldUseCompileGate(cfg)
+        function [tf, maxSlots] = shouldUseCompileGate(cfg)
             if isfield(cfg, 'ramPolicy') && isstruct(cfg.ramPolicy) && isfield(cfg.ramPolicy, 'compileGate')
-                tf = logical(cfg.ramPolicy.compileGate);
+                tf       = logical(cfg.ramPolicy.compileGate);
+                maxSlots = double(cfg.ramPolicy.compileSlots);
                 return;
             end
             if isfield(cfg, 'staggerCompile') && ~isempty(cfg.staggerCompile) && ...
                     (islogical(cfg.staggerCompile) || isnumeric(cfg.staggerCompile))
-                tf = logical(cfg.staggerCompile);
+                tf       = logical(cfg.staggerCompile);
+                maxSlots = 1;
                 return;
             end
             effW = 2;
@@ -202,7 +240,8 @@ classdef ResourceGate < handle
                 effW = double(cfg.numWorkers);
             end
             p = batch_sim.ResourceGate.evaluateRamPolicy(cfg, effW);
-            tf = p.compileGate;
+            tf       = p.compileGate;
+            maxSlots = p.compileSlots;
         end
 
         function label = describeCompileGate(cfg, effWorkers)
@@ -215,11 +254,11 @@ classdef ResourceGate < handle
         end
 
         function lease = acquireLoadGate(projectRoot, slotRank, effWorkers, cfg, workerLabel, progressSink)
-            % Serializes parallel worker load_system('sm_car') via load_gate.lock
-            % when RAM headroom < neededLoadGB (or explicit 'serial'), applies fixed
-            % delay if numeric staggerLoadSec > 0, or runs unlocked when RAM is ample.
+            % Limits concurrent load_system('sm_car') workers via a K-slot counting
+            % semaphore (load_gate[_1..K].lock), applies fixed delay if numeric > 0,
+            % or runs unlocked when live RAM fits all effWorkers simultaneously.
             lease = batch_sim.ResourceGate();
-            [mode, staggerSec] = batch_sim.ResourceGate.resolveLoadStagger(cfg, effWorkers);
+            [mode, staggerSec, maxSlots] = batch_sim.ResourceGate.resolveLoadStagger(cfg, effWorkers);
             if strcmp(mode, 'off')
                 return;
             end
@@ -238,24 +277,24 @@ classdef ResourceGate < handle
                 return;
             end
 
-            % 'serial' mode: brief rank tie-breaker so [W1] loads first,
-            % then acquire atomic PID-validated load_gate.lock until load finishes.
-            if rankIdx > 1
-                pause(min(2.0, 0.25 * (rankIdx - 1)));
+            % K-slot counting semaphore: brief rank tie-breaker so [W1..WK] grab slots first
+            if rankIdx > maxSlots
+                pause(min(2.0, 0.25 * (rankIdx - maxSlots)));
             end
             lease = batch_sim.ResourceGate.acquireNamedGate( ...
-                projectRoot, 'load_gate.lock', 'model load gate', 'model load', ...
+                projectRoot, 'load_gate', maxSlots, 'model load gate', 'model load', ...
                 600, 90, workerLabel, progressSink, cfg);
         end
 
         function lease = acquireCompileGate(projectRoot, workerLabel, progressSink, cfg)
-            % Acquire mutual-exclusion compile lock before cold Normal/FR sim().
+            % Acquire a K-slot compile semaphore before cold Normal/FR sim().
             lease = batch_sim.ResourceGate();
-            if ~batch_sim.ResourceGate.shouldUseCompileGate(cfg)
+            [useGate, maxSlots] = batch_sim.ResourceGate.shouldUseCompileGate(cfg);
+            if ~useGate
                 return;
             end
             lease = batch_sim.ResourceGate.acquireNamedGate( ...
-                projectRoot, 'compile_gate.lock', 'compile gate', 'compile', ...
+                projectRoot, 'compile_gate', maxSlots, 'compile gate', 'compile', ...
                 1200, 60, workerLabel, progressSink, cfg);
         end
 
@@ -367,45 +406,70 @@ classdef ResourceGate < handle
 
     methods (Static, Access = private)
         function lease = acquireNamedGate( ...
-                projectRoot, lockName, gateLabel, headroomPhase, maxWaitSec, headroomWaitSec, workerLabel, progressSink, cfg)
+                projectRoot, lockPrefix, maxSlots, gateLabel, headroomPhase, maxWaitSec, headroomWaitSec, workerLabel, progressSink, cfg)
+            % K-slot counting semaphore built from atomic PID-validated lock dirs.
+            % maxSlots == 1 uses <lockPrefix>.lock; maxSlots > 1 uses <lockPrefix>_1..K.lock.
             lease = batch_sim.ResourceGate();
+            maxSlots = max(1, round(double(maxSlots)));
             locksRoot = batch_sim.ResourceGate.locksRootDir(projectRoot);
             if exist(locksRoot, 'dir') ~= 7
                 [~, ~, ~] = mkdir(locksRoot);
             end
-            lockDir  = fullfile(locksRoot, lockName);
+            slotDirs = cell(1, maxSlots);
+            if maxSlots == 1
+                slotDirs{1} = fullfile(locksRoot, [lockPrefix '.lock']);
+            else
+                for s = 1:maxSlots
+                    slotDirs{s} = fullfile(locksRoot, sprintf('%s_%d.lock', lockPrefix, s));
+                end
+            end
             myPid    = batch_sim.Util.currentPid();
             thisHost = batch_sim.Util.currentHost();
 
             tWait = tic;
             loggedWait = false;
             while true
-                [ok, ~] = batch_sim.Util.tryAcquireDirLock(lockDir, myPid, thisHost, struct('workerLabel', char(workerLabel)));
-                if ok
-                    lease.LockDir   = lockDir;
-                    lease.OwnerPid  = myPid;
-                    lease.OwnerHost = thisHost;
-                    lease.Acquired  = true;
-                    if loggedWait
-                        batch_sim.Progress.emit(progressSink, struct( ...
-                            'type', 'ram_wait', 'workerLabel', workerLabel, ...
-                            'message', sprintf('Acquired %s after %.1f s -- starting %s', gateLabel, toc(tWait), headroomPhase), ...
-                            'mem', batch_sim.BatchLog.sampleMemory()));
+                for s = 1:maxSlots
+                    [ok, ~] = batch_sim.Util.tryAcquireDirLock(slotDirs{s}, myPid, thisHost, struct('workerLabel', char(workerLabel)));
+                    if ok
+                        lease.LockDir   = slotDirs{s};
+                        lease.OwnerPid  = myPid;
+                        lease.OwnerHost = thisHost;
+                        lease.Acquired  = true;
+                        if loggedWait
+                            slotNote = '';
+                            if maxSlots > 1, slotNote = sprintf(' (slot %d/%d)', s, maxSlots); end
+                            batch_sim.Progress.emit(progressSink, struct( ...
+                                'type', 'ram_wait', 'workerLabel', workerLabel, ...
+                                'message', sprintf('Acquired %s%s after %.1f s -- starting %s', gateLabel, slotNote, toc(tWait), headroomPhase), ...
+                                'mem', batch_sim.BatchLog.sampleMemory()));
+                        end
+                        batch_sim.ResourceGate.waitForMemoryHeadroom(cfg, headroomPhase, workerLabel, progressSink, headroomWaitSec);
+                        return;
                     end
-                    batch_sim.ResourceGate.waitForMemoryHeadroom(cfg, headroomPhase, workerLabel, progressSink, headroomWaitSec);
-                    return;
                 end
 
                 if ~loggedWait
-                    holderLbl = 'another worker';
-                    owner = batch_sim.Util.readJsonSafe(fullfile(lockDir, 'owner.json'));
-                    if ~isempty(owner) && isfield(owner, 'workerLabel') && ~isempty(owner.workerLabel)
-                        holderLbl = char(owner.workerLabel);
+                    holders = {};
+                    for s = 1:maxSlots
+                        owner = batch_sim.Util.readJsonSafe(fullfile(slotDirs{s}, 'owner.json'));
+                        if ~isempty(owner) && isfield(owner, 'workerLabel') && ~isempty(owner.workerLabel)
+                            holders{end+1} = char(owner.workerLabel); %#ok<AGROW>
+                        end
+                    end
+                    if isempty(holders)
+                        holderTxt = 'another worker';
+                    else
+                        holderTxt = strjoin(holders, ', ');
+                    end
+                    if maxSlots == 1
+                        waitMsg = sprintf('Waiting for %s (held by %s) to avoid RAM spike...', gateLabel, holderTxt);
+                    else
+                        waitMsg = sprintf('Waiting for %s (%d/%d slots busy: %s) to avoid RAM spike...', gateLabel, maxSlots, maxSlots, holderTxt);
                     end
                     batch_sim.Progress.emit(progressSink, struct( ...
                         'type', 'ram_wait', 'workerLabel', workerLabel, ...
-                        'message', sprintf('Waiting for %s (held by %s) to avoid RAM spike...', gateLabel, holderLbl), ...
-                        'mem', batch_sim.BatchLog.sampleMemory()));
+                        'message', waitMsg, 'mem', batch_sim.BatchLog.sampleMemory()));
                     loggedWait = true;
                 end
 
