@@ -44,7 +44,7 @@ classdef WorkerCache < handle
                 if exist(obj.LockDir, 'dir') ~= 7
                     return;
                 end
-                owner = batch_sim.WorkerCache.readJsonSafe(fullfile(obj.LockDir, 'owner.json'));
+                owner = batch_sim.Util.readJsonSafe(fullfile(obj.LockDir, 'owner.json'));
                 % Only delete if unowned or still owned by this exact worker process
                 if isempty(owner) || (isfield(owner, 'pid') && owner.pid == obj.OwnerPid && ...
                         isfield(owner, 'host') && strcmpi(char(owner.host), obj.OwnerHost))
@@ -114,7 +114,7 @@ classdef WorkerCache < handle
 
             doClean = isfield(cfg, 'cleanWorkerCache') && logical(cfg.cleanWorkerCache);
             doSeed  = ~isfield(cfg, 'seedWorkerCache')  || logical(cfg.seedWorkerCache);
-            thisHost = batch_sim.WorkerCache.currentHost();
+            thisHost = batch_sim.Util.currentHost();
             curRel   = ['R' version('-release')];
             curArch  = computer;
 
@@ -129,7 +129,7 @@ classdef WorkerCache < handle
                 end
                 slotDir = fullfile(workDir, slotEntries(k).name);
                 lockDir = fullfile(slotDir, '.slot_lock');
-                [isLocked, reclaimed] = batch_sim.WorkerCache.inspectAndCleanStaleLock(lockDir, thisHost);
+                [isLocked, reclaimed] = batch_sim.Util.inspectAndCleanStaleLock(lockDir, thisHost);
                 if reclaimed
                     report.reclaimedStale = report.reclaimedStale + 1;
                 end
@@ -231,7 +231,7 @@ classdef WorkerCache < handle
             % Acquire a collision-free cache slot on a parallel worker process.
             lease = batch_sim.WorkerCache();
             lease.OwnerPid  = double(pidVal);
-            lease.OwnerHost = batch_sim.WorkerCache.currentHost();
+            lease.OwnerHost = batch_sim.Util.currentHost();
 
             workDir = fullfile(projectRoot, 'work');
             if ~exist(workDir, 'dir')
@@ -259,7 +259,8 @@ classdef WorkerCache < handle
                     [~, ~, ~] = mkdir(slotDir);
                 end
                 lockDir = fullfile(slotDir, '.slot_lock');
-                [acquired, reclaimed] = batch_sim.WorkerCache.tryAcquireLock(lockDir, pidVal, lease.OwnerHost);
+                lockExtra = struct('matlabRelease', curRel, 'arch', curArch);
+                [acquired, reclaimed] = batch_sim.Util.tryAcquireDirLock(lockDir, pidVal, lease.OwnerHost, lockExtra);
                 if ~acquired
                     continue;
                 end
@@ -271,7 +272,7 @@ classdef WorkerCache < handle
                 lease.WasStaleReclaimed = reclaimed;
 
                 % Validate release/arch compatibility and inspect warm/seeded state
-                meta = batch_sim.WorkerCache.readJsonSafe(fullfile(slotDir, 'slot_meta.json'));
+                meta = batch_sim.Util.readJsonSafe(fullfile(slotDir, 'slot_meta.json'));
                 if batch_sim.WorkerCache.isMetadataMismatched(slotDir, curRel, curArch)
                     batch_sim.WorkerCache.clearSlotArtifacts(slotDir);
                     lease.WasResetForMismatch = true;
@@ -298,7 +299,7 @@ classdef WorkerCache < handle
                     'lastUsed',      char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')), ...
                     'useCount',      useCount, ...
                     'seeded',        false);
-                batch_sim.WorkerCache.writeJsonSafe(fullfile(slotDir, 'slot_meta.json'), newMeta);
+                batch_sim.Util.writeJsonSafe(fullfile(slotDir, 'slot_meta.json'), newMeta);
                 return;
             end
 
@@ -330,7 +331,7 @@ classdef WorkerCache < handle
             if ~exist(workDir, 'dir')
                 return;
             end
-            thisHost = batch_sim.WorkerCache.currentHost();
+            thisHost = batch_sim.Util.currentHost();
 
             nRemoved = nRemoved + batch_sim.WorkerCache.pruneDeadLegacyFolders(workDir);
 
@@ -341,7 +342,7 @@ classdef WorkerCache < handle
                 end
                 slotDir = fullfile(workDir, entries(k).name);
                 lockDir = fullfile(slotDir, '.slot_lock');
-                [isLocked, ~] = batch_sim.WorkerCache.inspectAndCleanStaleLock(lockDir, thisHost);
+                [isLocked, ~] = batch_sim.Util.inspectAndCleanStaleLock(lockDir, thisHost);
                 if ~isLocked
                     try
                         rmdir(slotDir, 's');
@@ -404,100 +405,6 @@ classdef WorkerCache < handle
     end
 
     methods (Static, Access = private)
-        function [acquired, reclaimed] = tryAcquireLock(lockDir, pidVal, thisHost)
-            acquired  = false;
-            reclaimed = false;
-
-            for attempt = 1:2
-                [ok, ~, msgId] = mkdir(lockDir);
-                if ok && isempty(msgId)
-                    % Atomic mkdir succeeded: we hold the lock
-                    owner = struct( ...
-                        'pid',           double(pidVal), ...
-                        'host',          char(thisHost), ...
-                        'matlabRelease', ['R' version('-release')], ...
-                        'arch',          computer, ...
-                        'acquiredAt',    char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')));
-                    batch_sim.WorkerCache.writeJsonSafe(fullfile(lockDir, 'owner.json'), owner);
-                    acquired = true;
-                    return;
-                end
-
-                % Lock already exists: check if it is ours or stale
-                owner = batch_sim.WorkerCache.readJsonSafe(fullfile(lockDir, 'owner.json'));
-                if ~isempty(owner) && isfield(owner, 'pid') && isfield(owner, 'host')
-                    if owner.pid == double(pidVal) && strcmpi(char(owner.host), thisHost)
-                        acquired = true;
-                        return;
-                    end
-                end
-
-                if attempt == 1
-                    [isLocked, wasReclaimed] = batch_sim.WorkerCache.inspectAndCleanStaleLock(lockDir, thisHost);
-                    if ~isLocked && wasReclaimed
-                        reclaimed = true;
-                        continue; % Retry atomic mkdir once after clearing stale lock
-                    end
-                end
-                return;
-            end
-        end
-
-        function [isLocked, reclaimed] = inspectAndCleanStaleLock(lockDir, thisHost)
-            isLocked  = false;
-            reclaimed = false;
-            if exist(lockDir, 'dir') ~= 7
-                return;
-            end
-
-            ownerPath = fullfile(lockDir, 'owner.json');
-            owner = batch_sim.WorkerCache.readJsonSafe(ownerPath);
-            if isempty(owner)
-                % Another worker may be milliseconds away from writing owner.json;
-                % only treat an empty lock dir as stale if older than 10 seconds.
-                d = dir(lockDir);
-                if ~isempty(d)
-                    ageSec = (now - d(1).datenum) * 86400; %#ok<TNOW1>
-                    if ageSec > 10
-                        try
-                            rmdir(lockDir, 's');
-                            reclaimed = true;
-                            return;
-                        catch
-                        end
-                    end
-                end
-                isLocked = true;
-                return;
-            end
-
-            ownerHost = '';
-            if isfield(owner, 'host')
-                ownerHost = char(owner.host);
-            end
-            ownerPid = NaN;
-            if isfield(owner, 'pid') && isnumeric(owner.pid)
-                ownerPid = double(owner.pid);
-            end
-
-            % On a different host (e.g., shared network drive), treat as locked
-            if ~isempty(ownerHost) && ~strcmpi(ownerHost, thisHost)
-                isLocked = true;
-                return;
-            end
-
-            if batch_sim.WorkerCache.isPidAlive(ownerPid)
-                isLocked = true;
-            else
-                try
-                    rmdir(lockDir, 's');
-                    reclaimed = true;
-                catch
-                    isLocked = (exist(lockDir, 'dir') == 7);
-                end
-            end
-        end
-
         function nPruned = pruneDeadLegacyFolders(workDir)
             nPruned = 0;
             entries = dir(fullfile(workDir, 'par_worker_*'));
@@ -522,7 +429,7 @@ classdef WorkerCache < handle
         end
 
         function tf = isMetadataMismatched(slotDir, curRel, curArch)
-            meta = batch_sim.WorkerCache.readJsonSafe(fullfile(slotDir, 'slot_meta.json'));
+            meta = batch_sim.Util.readJsonSafe(fullfile(slotDir, 'slot_meta.json'));
             if isempty(meta)
                 tf = false;
                 return;
@@ -533,7 +440,7 @@ classdef WorkerCache < handle
         end
 
         function tf = isMetadataCompatible(slotDir, curRel, curArch, mdl)
-            meta = batch_sim.WorkerCache.readJsonSafe(fullfile(slotDir, 'slot_meta.json'));
+            meta = batch_sim.Util.readJsonSafe(fullfile(slotDir, 'slot_meta.json'));
             if isempty(meta)
                 tf = false;
                 return;
@@ -587,49 +494,11 @@ classdef WorkerCache < handle
                         'seededFrom',    donorSlotNum, ...
                         'seededAt',      char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')), ...
                         'useCount',      0);
-                    batch_sim.WorkerCache.writeJsonSafe(fullfile(targetDir, 'slot_meta.json'), meta);
+                    batch_sim.Util.writeJsonSafe(fullfile(targetDir, 'slot_meta.json'), meta);
                     ok = true;
                 end
             catch
                 ok = false;
-            end
-        end
-
-        function h = currentHost()
-            h = 'unknown';
-            try
-                if ispc
-                    v = getenv('COMPUTERNAME');
-                    if ~isempty(v), h = v; end
-                else
-                    [~, v] = system('hostname');
-                    v = strtrim(v);
-                    if ~isempty(v), h = v; end
-                end
-            catch
-            end
-        end
-
-        function s = readJsonSafe(filePath)
-            s = [];
-            try
-                if exist(filePath, 'file') == 2
-                    s = jsondecode(fileread(filePath));
-                end
-            catch
-                s = [];
-            end
-        end
-
-        function writeJsonSafe(filePath, data)
-            try
-                txt = jsonencode(data, 'PrettyPrint', true);
-                fid = fopen(filePath, 'w');
-                if fid ~= -1
-                    fwrite(fid, txt, 'char');
-                    fclose(fid);
-                end
-            catch
             end
         end
     end

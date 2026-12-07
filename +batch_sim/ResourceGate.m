@@ -41,11 +41,11 @@ classdef ResourceGate < handle
             if exist(locksRoot, 'dir') ~= 7
                 return;
             end
-            thisHost = batch_sim.ResourceGate.currentHost();
+            thisHost = batch_sim.Util.currentHost();
             gateDirs = {'compile_gate.lock', 'load_gate.lock'};
             for k = 1:numel(gateDirs)
                 lockDir = fullfile(locksRoot, gateDirs{k});
-                batch_sim.ResourceGate.inspectAndCleanStaleLock(lockDir, thisHost);
+                batch_sim.Util.inspectAndCleanStaleLock(lockDir, thisHost);
             end
         end
 
@@ -96,15 +96,15 @@ classdef ResourceGate < handle
                 [~, ~, ~] = mkdir(locksRoot);
             end
             lockDir  = fullfile(locksRoot, 'compile_gate.lock');
-            myPid    = batch_sim.ResourceGate.currentPid();
-            thisHost = batch_sim.ResourceGate.currentHost();
+            myPid    = batch_sim.Util.currentPid();
+            thisHost = batch_sim.Util.currentHost();
 
             maxWaitSec = 1200; % Generous 20-min bound; stale PIDs are reclaimed immediately
             tWait = tic;
             loggedWait = false;
 
             while true
-                [ok, ~] = batch_sim.ResourceGate.tryAcquireLock(lockDir, myPid, thisHost, workerLabel);
+                [ok, ~] = batch_sim.Util.tryAcquireDirLock(lockDir, myPid, thisHost, struct('workerLabel', char(workerLabel)));
                 if ok
                     lease.LockDir   = lockDir;
                     lease.OwnerPid  = myPid;
@@ -123,7 +123,7 @@ classdef ResourceGate < handle
 
                 if ~loggedWait
                     holderLbl = 'another worker';
-                    owner = batch_sim.ResourceGate.readJsonSafe(fullfile(lockDir, 'owner.json'));
+                    owner = batch_sim.Util.readJsonSafe(fullfile(lockDir, 'owner.json'));
                     if ~isempty(owner) && isfield(owner, 'workerLabel') && ~isempty(owner.workerLabel)
                         holderLbl = char(owner.workerLabel);
                     end
@@ -193,17 +193,7 @@ classdef ResourceGate < handle
 
         function releaseLockByOwner(lockDir, pidVal, hostStr)
             % Idempotent, microsecond-fast lock release safe to invoke from StartFcn.
-            try
-                if isempty(lockDir) || exist(lockDir, 'dir') ~= 7
-                    return;
-                end
-                owner = batch_sim.ResourceGate.readJsonSafe(fullfile(lockDir, 'owner.json'));
-                if isempty(owner) || (isfield(owner, 'pid') && owner.pid == double(pidVal) && ...
-                        isfield(owner, 'host') && strcmpi(char(owner.host), char(hostStr)))
-                    rmdir(lockDir, 's');
-                end
-            catch
-            end
+            batch_sim.Util.releaseLockByOwner(lockDir, pidVal, hostStr);
         end
 
         function waitForMemoryHeadroom(cfg, phaseLabel, workerLabel, progressSink, maxWaitSec)
@@ -264,138 +254,6 @@ classdef ResourceGate < handle
     methods (Static, Access = private)
         function p = locksRootDir(projectRoot)
             p = fullfile(projectRoot, 'work', '.batch_locks');
-        end
-
-        function [acquired, reclaimed] = tryAcquireLock(lockDir, pidVal, thisHost, workerLabel)
-            acquired  = false;
-            reclaimed = false;
-
-            for attempt = 1:2
-                [ok, ~, msgId] = mkdir(lockDir);
-                if ok && isempty(msgId)
-                    owner = struct( ...
-                        'pid',         double(pidVal), ...
-                        'host',        char(thisHost), ...
-                        'workerLabel', char(workerLabel), ...
-                        'acquiredAt',  char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')));
-                    batch_sim.ResourceGate.writeJsonSafe(fullfile(lockDir, 'owner.json'), owner);
-                    acquired = true;
-                    return;
-                end
-
-                owner = batch_sim.ResourceGate.readJsonSafe(fullfile(lockDir, 'owner.json'));
-                if ~isempty(owner) && isfield(owner, 'pid') && isfield(owner, 'host')
-                    if owner.pid == double(pidVal) && strcmpi(char(owner.host), thisHost)
-                        acquired = true;
-                        return;
-                    end
-                end
-
-                if attempt == 1
-                    [isLocked, wasReclaimed] = batch_sim.ResourceGate.inspectAndCleanStaleLock(lockDir, thisHost);
-                    if ~isLocked && wasReclaimed
-                        reclaimed = true;
-                        continue;
-                    end
-                end
-                return;
-            end
-        end
-
-        function [isLocked, reclaimed] = inspectAndCleanStaleLock(lockDir, thisHost)
-            isLocked  = false;
-            reclaimed = false;
-            if exist(lockDir, 'dir') ~= 7
-                return;
-            end
-            owner = batch_sim.ResourceGate.readJsonSafe(fullfile(lockDir, 'owner.json'));
-            if isempty(owner)
-                d = dir(lockDir);
-                if ~isempty(d)
-                    ageSec = (now - d(1).datenum) * 86400; %#ok<TNOW1>
-                    if ageSec > 10
-                        try
-                            rmdir(lockDir, 's');
-                            reclaimed = true;
-                            return;
-                        catch
-                        end
-                    end
-                end
-                isLocked = true;
-                return;
-            end
-
-            ownerHost = '';
-            if isfield(owner, 'host'), ownerHost = char(owner.host); end
-            ownerPid = NaN;
-            if isfield(owner, 'pid') && isnumeric(owner.pid), ownerPid = double(owner.pid); end
-
-            if ~isempty(ownerHost) && ~strcmpi(ownerHost, thisHost)
-                isLocked = true;
-                return;
-            end
-
-            if batch_sim.WorkerCache.isPidAlive(ownerPid)
-                isLocked = true;
-            else
-                try
-                    rmdir(lockDir, 's');
-                    reclaimed = true;
-                catch
-                    isLocked = (exist(lockDir, 'dir') == 7);
-                end
-            end
-        end
-
-        function pid = currentPid()
-            pid = 0;
-            try
-                if exist('matlabProcessID', 'builtin') || exist('matlabProcessID', 'file')
-                    pid = matlabProcessID();
-                else
-                    pid = feature('getpid'); %#ok<FEATGPID>
-                end
-            catch
-            end
-        end
-
-        function h = currentHost()
-            h = 'unknown';
-            try
-                if ispc
-                    v = getenv('COMPUTERNAME');
-                    if ~isempty(v), h = v; end
-                else
-                    [~, v] = system('hostname');
-                    v = strtrim(v);
-                    if ~isempty(v), h = v; end
-                end
-            catch
-            end
-        end
-
-        function s = readJsonSafe(filePath)
-            s = [];
-            try
-                if exist(filePath, 'file') == 2
-                    s = jsondecode(fileread(filePath));
-                end
-            catch
-                s = [];
-            end
-        end
-
-        function writeJsonSafe(filePath, data)
-            try
-                txt = jsonencode(data, 'PrettyPrint', true);
-                fid = fopen(filePath, 'w');
-                if fid ~= -1
-                    fwrite(fid, txt, 'char');
-                    fclose(fid);
-                end
-            catch
-            end
         end
     end
 end

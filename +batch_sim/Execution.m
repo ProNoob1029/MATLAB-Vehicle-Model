@@ -320,66 +320,17 @@ classdef Execution
                         end
                     end
 
-                    % Extract SDI / sm_car_plot_data-compatible Dataset:
-                    % prefer typed root outport `out.yout` (OutBus), falling back to
-                    % legacy signal-logged `out.logsout_sm_car` if enabled.
-                    [rawData, outSource] = batch_sim.Logging.extractDataset(out);
-
-                    simEndTime = batch_sim.Logging.extractEndTime(out, rawData);
-                    data = batch_sim.Logging.filterDataset( ...
-                        rawData, cfg.logBuses, cfg.logElements, cfg.logSignalPaths, outSource);
-                    if data.numElements == 0
-                        error('sm_car_batch_sim:EmptyFilteredOutput', ...
-                            'Signal filter matched 0 signals in %s.', outSource);
-                    end
-                    clear rawData;
-
-                    % Save `.mat` containing `data` (matching SDI MAT export)
-                    baseName = batch_sim.IO.buildFilename(iRun, runSpec);
-                    matPath  = fullfile(cfg.outputDir, [baseName '.mat']);
-                    batch_sim.IO.saveDatasetMat(matPath, data, cfg.matVersion);
-
-                    fInfo = dir(matPath);
-                    fileSizeMB = fInfo.bytes / (1024^2);
-
-                    res.status       = 'OK';
-                    res.simEndTime_s = simEndTime;
-                    res.wallTime_s   = toc(runTic);
-                    res.numElements  = data.numElements;
-                    res.matFile      = matPath;
-                    res.fileSizeMB   = fileSizeMB;
-                    res.message      = groupConfigNote;
-
-                    batch_sim.Progress.emit(progressSink, struct( ...
-                        'type', 'run_done', 'workerLabel', workerLabel, ...
-                        'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
-                        'configMode', res.configMode, 'simMode', res.simMode, ...
-                        'tweaksDesc', res.tweaksDesc, ...
-                        'fastRestartUsed', res.fastRestartUsed, 'outSource', outSource, ...
-                        'simEndTime_s', simEndTime, 'wallTime_s', res.wallTime_s, ...
-                        'numElements', data.numElements, 'matFile', matPath, ...
-                        'fileSizeMB', fileSizeMB, 'message', groupConfigNote, ...
-                        'mem', batch_sim.BatchLog.sampleMemory()));
-
-                    clear out data;
+                    res = batch_sim.Execution.finalizeRunOutput( ...
+                        res, out, iRun, runSpec, cfg, runTic, groupConfigNote, workerLabel, progressSink);
+                    clear out;
 
                 catch ME
                     batch_sim.Workspace.disableFastRestart(mdl);
                     batch_sim.ResourceGate.restoreStartFcn(startHook);
                     startHook.attached = false;
                     frActive = false;
-                    res.status     = 'FAILED';
-                    if isempty(res.simMode), res.simMode = 'normal'; end
-                    res.wallTime_s = toc(runTic);
-                    res.message    = ME.message;
-                    errReport = batch_sim.BatchLog.formatException(ME);
-                    batch_sim.Progress.emit(progressSink, struct( ...
-                        'type', 'run_fail', 'workerLabel', workerLabel, ...
-                        'workerPid', batch_sim.Execution.currentPid(), ...
-                        'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
-                        'wallTime_s', res.wallTime_s, 'message', ME.message, ...
-                        'errorId', ME.identifier, 'errorReport', errReport, ...
-                        'runSpec', runSpec, 'mem', batch_sim.BatchLog.sampleMemory()));
+                    res = batch_sim.Execution.recordRunFailure( ...
+                        res, ME, iRun, runSpec, runTic, 'normal', workerLabel, progressSink);
                     if ~cfg.continueOnError
                         batch_sim.IO.cleanupNewSdiRuns(sdiIdsBefore, cfg.clearSdiAfterRun);
                         rethrow(ME);
@@ -456,7 +407,7 @@ classdef Execution
             end
 
             origFgc = Simulink.fileGenControl('getConfig');
-            fgcGuard = onCleanup(@() batch_sim.Execution.restoreFileGenControlSafe(origFgc)); %#ok<NASGU>
+            fgcGuard = onCleanup(@() batch_sim.Util.restoreFileGenControlSafe(origFgc)); %#ok<NASGU>
 
             Simulink.fileGenControl('set', ...
                 'CacheFolder', rapidSlotDir, ...
@@ -516,7 +467,7 @@ classdef Execution
                             'message', sprintf('Rapid Accelerator fallback (%s) -- retrying in Normal mode', ME_ra.message), ...
                             'mem', batch_sim.BatchLog.sampleMemory()));
 
-                        batch_sim.Execution.restoreFileGenControlSafe(origFgc);
+                        batch_sim.Util.restoreFileGenControlSafe(origFgc);
                         batch_sim.Workspace.prepareModel(mdl, cfg);
                         batch_sim.Workspace.restoreBaseline(mdl, baseline);
                         [fbMode, fbNote] = batch_sim.Maneuvers.configure(mdl, runSpec, cfg.enableFallbackManeuvers);
@@ -550,63 +501,19 @@ classdef Execution
                             'createDir', true);
                     end
 
-                    [rawData, outSource] = batch_sim.Logging.extractDataset(out);
-                    simEndTime = batch_sim.Logging.extractEndTime(out, rawData);
-                    data = batch_sim.Logging.filterDataset( ...
-                        rawData, cfg.logBuses, cfg.logElements, cfg.logSignalPaths, outSource);
-                    if data.numElements == 0
-                        error('sm_car_batch_sim:EmptyFilteredOutput', ...
-                            'Signal filter matched 0 signals in %s.', outSource);
-                    end
-                    clear rawData;
-
-                    baseName = batch_sim.IO.buildFilename(iRun, runSpec);
-                    matPath  = fullfile(cfg.outputDir, [baseName '.mat']);
-                    batch_sim.IO.saveDatasetMat(matPath, data, cfg.matVersion);
-
-                    fInfo = dir(matPath);
-                    fileSizeMB = fInfo.bytes / (1024^2);
-
-                    res.status          = 'OK';
                     res.fastRestartUsed = false;
                     if usedRapid
                         res.simMode = 'rapid-accelerator';
                     else
                         res.simMode = 'normal';
                     end
-                    res.simEndTime_s = simEndTime;
-                    res.wallTime_s   = toc(runTic);
-                    res.numElements  = data.numElements;
-                    res.matFile      = matPath;
-                    res.fileSizeMB   = fileSizeMB;
-                    res.message      = cfgNote;
-
-                    batch_sim.Progress.emit(progressSink, struct( ...
-                        'type', 'run_done', 'workerLabel', workerLabel, ...
-                        'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
-                        'configMode', res.configMode, 'simMode', res.simMode, ...
-                        'tweaksDesc', res.tweaksDesc, ...
-                        'fastRestartUsed', false, 'outSource', outSource, ...
-                        'simEndTime_s', simEndTime, 'wallTime_s', res.wallTime_s, ...
-                        'numElements', data.numElements, 'matFile', matPath, ...
-                        'fileSizeMB', fileSizeMB, 'message', cfgNote, ...
-                        'mem', batch_sim.BatchLog.sampleMemory()));
-
-                    clear out data;
+                    res = batch_sim.Execution.finalizeRunOutput( ...
+                        res, out, iRun, runSpec, cfg, runTic, cfgNote, workerLabel, progressSink);
+                    clear out;
 
                 catch ME
-                    res.status     = 'FAILED';
-                    res.simMode    = 'rapid-accelerator';
-                    res.wallTime_s = toc(runTic);
-                    res.message    = ME.message;
-                    errReport = batch_sim.BatchLog.formatException(ME);
-                    batch_sim.Progress.emit(progressSink, struct( ...
-                        'type', 'run_fail', 'workerLabel', workerLabel, ...
-                        'workerPid', batch_sim.Execution.currentPid(), ...
-                        'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
-                        'wallTime_s', res.wallTime_s, 'message', ME.message, ...
-                        'errorId', ME.identifier, 'errorReport', errReport, ...
-                        'runSpec', runSpec, 'mem', batch_sim.BatchLog.sampleMemory()));
+                    res = batch_sim.Execution.recordRunFailure( ...
+                        res, ME, iRun, runSpec, runTic, 'rapid-accelerator', workerLabel, progressSink);
                     if ~cfg.continueOnError
                         batch_sim.IO.cleanupNewSdiRuns(sdiIdsBefore, cfg.clearSdiAfterRun);
                         rethrow(ME);
@@ -720,19 +627,68 @@ classdef Execution
             out = batch_sim.Execution.runSim(mdl, suppressWarnings, stopTimeStr);
         end
 
+        function res = finalizeRunOutput(res, out, iRun, runSpec, cfg, runTic, cfgNote, workerLabel, progressSink)
+            % Shared post-processing for Normal, FastRestart, and Rapid Accelerator runs:
+            % extract OutBus/logsout Dataset, apply signal filters, save MAT, emit run_done.
+            [rawData, outSource] = batch_sim.Logging.extractDataset(out);
+            simEndTime = batch_sim.Logging.extractEndTime(out, rawData);
+            data = batch_sim.Logging.filterDataset( ...
+                rawData, cfg.logBuses, cfg.logElements, cfg.logSignalPaths, outSource);
+            if data.numElements == 0
+                error('sm_car_batch_sim:EmptyFilteredOutput', ...
+                    'Signal filter matched 0 signals in %s.', outSource);
+            end
+            clear rawData;
+
+            baseName = batch_sim.IO.buildFilename(iRun, runSpec);
+            matPath  = fullfile(cfg.outputDir, [baseName '.mat']);
+            batch_sim.IO.saveDatasetMat(matPath, data, cfg.matVersion);
+
+            fInfo = dir(matPath);
+            fileSizeMB = fInfo.bytes / (1024^2);
+
+            res.status       = 'OK';
+            res.simEndTime_s = simEndTime;
+            res.wallTime_s   = toc(runTic);
+            res.numElements  = data.numElements;
+            res.matFile      = matPath;
+            res.fileSizeMB   = fileSizeMB;
+            res.message      = cfgNote;
+
+            batch_sim.Progress.emit(progressSink, struct( ...
+                'type', 'run_done', 'workerLabel', workerLabel, ...
+                'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
+                'configMode', res.configMode, 'simMode', res.simMode, ...
+                'tweaksDesc', res.tweaksDesc, ...
+                'fastRestartUsed', res.fastRestartUsed, 'outSource', outSource, ...
+                'simEndTime_s', simEndTime, 'wallTime_s', res.wallTime_s, ...
+                'numElements', data.numElements, 'matFile', matPath, ...
+                'fileSizeMB', fileSizeMB, 'message', cfgNote, ...
+                'mem', batch_sim.BatchLog.sampleMemory()));
+        end
+
+        function res = recordRunFailure(res, ME, iRun, runSpec, runTic, defaultSimMode, workerLabel, progressSink)
+            res.status = 'FAILED';
+            if isempty(res.simMode)
+                res.simMode = defaultSimMode;
+            end
+            res.wallTime_s = toc(runTic);
+            res.message    = ME.message;
+            errReport = batch_sim.BatchLog.formatException(ME);
+            batch_sim.Progress.emit(progressSink, struct( ...
+                'type', 'run_fail', 'workerLabel', workerLabel, ...
+                'workerPid', batch_sim.Util.currentPid(), ...
+                'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
+                'wallTime_s', res.wallTime_s, 'message', ME.message, ...
+                'errorId', ME.identifier, 'errorReport', errReport, ...
+                'runSpec', runSpec, 'mem', batch_sim.BatchLog.sampleMemory()));
+        end
+
         function cleanupGroupState(mdl, startHook)
             batch_sim.Workspace.disableFastRestart(mdl);
             batch_sim.ResourceGate.restoreStartFcn(startHook);
         end
 
-        function restoreFileGenControlSafe(origFgc)
-            try
-                Simulink.fileGenControl('set', ...
-                    'CacheFolder', origFgc.CacheFolder, ...
-                    'CodeGenFolder', origFgc.CodeGenFolder);
-            catch
-            end
-        end
         function [key, isTunableSafe] = computeFastRestartKey(runSpec, idx)
             % Any mass tweak or custom hook may alter compile-time Simscape parameters,
             % so isolate those runs into their own non-Fast-Restart group.
@@ -777,18 +733,6 @@ classdef Execution
                 stopTimeStr = num2str(runSpec.stopTime, '%.6g');
             else
                 stopTimeStr = char(defaultStopTimeStr);
-            end
-        end
-
-        function pid = currentPid()
-            pid = 0;
-            try
-                if exist('matlabProcessID', 'builtin') || exist('matlabProcessID', 'file')
-                    pid = matlabProcessID();
-                else
-                    pid = feature('getpid'); %#ok<FEATGPID>
-                end
-            catch
             end
         end
     end

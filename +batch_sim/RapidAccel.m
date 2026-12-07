@@ -255,7 +255,7 @@ classdef RapidAccel
             if nargin < 11, stageDirOverride = ''; end
 
             tAll = tic;
-            pidVal = batch_sim.RapidAccel.currentPid();
+            pidVal = batch_sim.Util.currentPid();
             % Build inside a short OS temp path (e.g. %TEMP%\smr_<pid>) to avoid
             % Windows' 260-char MAX_PATH limit on deep slprj\_sfprj\...\src\*.tlc paths
             % when repo paths or maneuver/controller names are long (e.g. CRG Balkans).
@@ -273,7 +273,7 @@ classdef RapidAccel
 
             % Acquire per-target build lock so concurrent sessions never collide
             batch_sim.RapidAccel.acquireBuildLock(lockDir, pidVal);
-            lockGuard = onCleanup(@() batch_sim.RapidAccel.releaseDirSafe(lockDir)); %#ok<NASGU>
+            lockGuard = onCleanup(@() batch_sim.Util.releaseDirSafe(lockDir)); %#ok<NASGU>
 
             % Re-check cache after acquiring lock (another session may have just finished it)
             forceRebuild = isfield(cfg, 'rebuildRapidTarget') && logical(cfg.rebuildRapidTarget);
@@ -287,10 +287,10 @@ classdef RapidAccel
                 rmdir(stageDir, 's');
             end
             mkdir(stageDir);
-            stageGuard = onCleanup(@() batch_sim.RapidAccel.releaseDirSafe(stageDir)); %#ok<NASGU>
+            stageGuard = onCleanup(@() batch_sim.Util.releaseDirSafe(stageDir)); %#ok<NASGU>
 
             origFgc = Simulink.fileGenControl('getConfig');
-            fgcGuard = onCleanup(@() batch_sim.RapidAccel.restoreFileGenControl(origFgc)); %#ok<NASGU>
+            fgcGuard = onCleanup(@() batch_sim.Util.restoreFileGenControlSafe(origFgc)); %#ok<NASGU>
             Simulink.fileGenControl('set', ...
                 'CacheFolder', stageDir, ...
                 'CodeGenFolder', stageDir, ...
@@ -362,7 +362,7 @@ classdef RapidAccel
             if exist(publishTmp, 'dir') == 7
                 rmdir(publishTmp, 's');
             end
-            pubGuard = onCleanup(@() batch_sim.RapidAccel.releaseDirSafe(publishTmp)); %#ok<NASGU>
+            pubGuard = onCleanup(@() batch_sim.Util.releaseDirSafe(publishTmp)); %#ok<NASGU>
 
             runtimeBytes = batch_sim.RapidAccel.copyRuntimeSubset(stageDir, publishTmp, mdl);
             buildId = sprintf('%s_%d', char(datetime('now', 'Format', 'yyyyMMdd_HHmmss')), round(pidVal));
@@ -386,7 +386,7 @@ classdef RapidAccel
             meta.fingerprint     = fpStruct;
             meta.rtpMap          = rtpMap;
 
-            batch_sim.RapidAccel.writeJsonSafe(fullfile(publishTmp, 'rapid_meta.json'), meta);
+            batch_sim.Util.writeJsonSafe(fullfile(publishTmp, 'rapid_meta.json'), meta);
 
             % Atomic replacement of targetDir
             if exist(targetDir, 'dir') == 7
@@ -657,7 +657,7 @@ classdef RapidAccel
                 afterEach(buildQueue, @(ev) tracker.handleEvent(ev));
             end
 
-            clientPid = round(batch_sim.RapidAccel.currentPid());
+            clientPid = round(batch_sim.Util.currentPid());
             for k = 1:nMiss
                 e = targetMap(missingKeys{k});
                 stageDir = fullfile(tempdir, sprintf('smr_%d_%d', clientPid, k));
@@ -777,7 +777,7 @@ classdef RapidAccel
             if ~batch_sim.RapidAccel.hasCompiledBinary(raccelDir, mdl)
                 return;
             end
-            m = batch_sim.RapidAccel.readJsonSafe(metaPath);
+            m = batch_sim.Util.readJsonSafe(metaPath);
             if isempty(m) || ~isfield(m, 'valid') || ~logical(m.valid)
                 return;
             end
@@ -1136,22 +1136,12 @@ classdef RapidAccel
         end
 
         function acquireBuildLock(lockDir, pidVal)
-            thisHost = batch_sim.RapidAccel.currentHost();
+            thisHost = batch_sim.Util.currentHost();
             tWait = tic;
             while true
-                [ok, ~, msgId] = mkdir(lockDir);
-                if ok && isempty(msgId)
-                    owner = struct('pid', double(pidVal), 'host', thisHost, ...
-                        'acquiredAt', char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')));
-                    batch_sim.RapidAccel.writeJsonSafe(fullfile(lockDir, 'owner.json'), owner);
+                [ok, ~] = batch_sim.Util.tryAcquireDirLock(lockDir, pidVal, thisHost);
+                if ok
                     return;
-                end
-                owner = batch_sim.RapidAccel.readJsonSafe(fullfile(lockDir, 'owner.json'));
-                if ~isempty(owner) && isfield(owner, 'pid') && isfield(owner, 'host')
-                    if strcmpi(char(owner.host), thisHost) && ~batch_sim.WorkerCache.isPidAlive(owner.pid)
-                        batch_sim.RapidAccel.releaseDirSafe(lockDir);
-                        continue;
-                    end
                 end
                 if toc(tWait) > 3600
                     error('sm_car_batch_sim:RapidBuildLockTimeout', ...
@@ -1172,7 +1162,7 @@ classdef RapidAccel
                 if ~isempty(tok)
                     pidNum = str2double(tok{1});
                     if ~batch_sim.WorkerCache.isPidAlive(pidNum)
-                        batch_sim.RapidAccel.releaseDirSafe(fullfile(cacheRoot, nm));
+                        batch_sim.Util.releaseDirSafe(fullfile(cacheRoot, nm));
                     end
                 end
             end
@@ -1186,7 +1176,7 @@ classdef RapidAccel
                 if ~isempty(tok)
                     pidNum = str2double(tok{1});
                     if ~batch_sim.WorkerCache.isPidAlive(pidNum)
-                        batch_sim.RapidAccel.releaseDirSafe(fullfile(tempdir, tmpEntries(k).name));
+                        batch_sim.Util.releaseDirSafe(fullfile(tempdir, tmpEntries(k).name));
                     end
                 end
             end
@@ -1205,24 +1195,6 @@ classdef RapidAccel
                 depth = depth + 1;
             end
             msg = strtrim(regexprep(char(cur.message), '\s+', ' '));
-        end
-
-        function releaseDirSafe(dirPath)
-            try
-                if exist(dirPath, 'dir') == 7
-                    rmdir(dirPath, 's');
-                end
-            catch
-            end
-        end
-
-        function restoreFileGenControl(origFgc)
-            try
-                Simulink.fileGenControl('set', ...
-                    'CacheFolder', origFgc.CacheFolder, ...
-                    'CodeGenFolder', origFgc.CodeGenFolder);
-            catch
-            end
         end
 
         function hex10 = shortSha256(strIn)
@@ -1250,56 +1222,6 @@ classdef RapidAccel
             s = regexprep(char(str), '[^a-zA-Z0-9]+', '_');
             s = regexprep(s, '^_+|_+$', '');
             if isempty(s), s = 'x'; end
-        end
-
-        function pid = currentPid()
-            pid = 0;
-            try
-                if exist('matlabProcessID', 'builtin') || exist('matlabProcessID', 'file')
-                    pid = matlabProcessID();
-                else
-                    pid = feature('getpid'); %#ok<FEATGPID>
-                end
-            catch
-            end
-        end
-
-        function h = currentHost()
-            h = 'unknown';
-            try
-                if ispc
-                    v = getenv('COMPUTERNAME');
-                    if ~isempty(v), h = v; end
-                else
-                    [~, v] = system('hostname');
-                    v = strtrim(v);
-                    if ~isempty(v), h = v; end
-                end
-            catch
-            end
-        end
-
-        function s = readJsonSafe(filePath)
-            s = [];
-            try
-                if exist(filePath, 'file') == 2
-                    s = jsondecode(fileread(filePath));
-                end
-            catch
-                s = [];
-            end
-        end
-
-        function writeJsonSafe(filePath, data)
-            try
-                txt = jsonencode(data, 'PrettyPrint', true);
-                fid = fopen(filePath, 'w');
-                if fid ~= -1
-                    fwrite(fid, txt, 'char');
-                    fclose(fid);
-                end
-            catch
-            end
         end
     end
 end

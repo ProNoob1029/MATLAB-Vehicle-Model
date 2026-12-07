@@ -6,27 +6,19 @@
 
 ---
 
-## 1. First Steps When Resuming in the New `D:\Formula` Thread
+## 1. Current State on `D:\Formula`
 
-1. **Verify repo is synced on `D:`:**
-   ```powershell
-   git status -s
-   git log -n 5 --oneline
-   ```
-   *(If behind `origin/main`, run `git pull --ff-only origin main`.)*
-2. **Optional cleanup of old `C:` copy** (once you confirm this new thread is running inside `D:\Formula\...`):
-   ```powershell
-   Remove-Item -Recurse -Force "C:\Users\Dragos\Documents\Formula"
-   ```
-3. **Optional one-time worker cache reset on `D:`:**
-   If Simulink complains about old `C:` paths inside `work/par_worker_slot_1..3` on the first run from `D:`, pass `--clean-cache` once (this clears worker slots while preserving `work/rapid_targets/`!).
-4. **Immediate Next Task — Run the `CRG Balkans` Rapid Accelerator E2E Test:**
-   - With `dd6f514` (`%TEMP%\smr_<pid>` short temp staging) + `c7ffc63` (`MFMbody` OutBus/SignalLogging shim), **`CRG Balkans` (`MFMbody` + 3D OpenCRG) is now proven to build cleanly in Rapid Accelerator mode** (`161 .c` files -> `Successfully built the rapid accelerator target`).
-   - Run an E2E `CRG Balkans` Rapid Accelerator test (`simulationMode = 'rapid-accelerator'`, `numWorkers = 3`, e.g., 3–6 runs of `CRG Balkans` `stopTime = 15` s) to:
-     1. Build & cache `work/rapid_targets/CRG_Balkans_MFMbody_Default_<hash>/` via the isolated 1-worker builder pool (now using short temp staging — no 260-char `MAX_PATH` error!).
-     2. Verify `runRapidSim(..., useSignalLogging=true)` collects `out.logsout_sm_car` cleanly across 3 workers and matches our Normal+FR `CRG Balkans` baseline (`t_end = 14.99–15.00 s`, `maxVx = 14.5976 m/s`, `maxGy = 21.5847 m/s^2`, `endXY = (131.8, -30.9) m`).
-     3. Measure 3w cached Rapid Accelerator speed & RAM on `CRG Balkans` vs Normal+FR (`~32.5 min/run` warm FR on 3w, `8.45 GB/w` -> Rapid should cut RAM by `~1.7–2 GB/w` and avoid pagefile pressure!).
-   - *(Optional `D:` SSD optimization)*: Consider placing Rapid Accelerator's short staging dir on `D:` (e.g. `D:\Formula\.tmp_smr_<pid>` or `fullfile(projectRoot, 'work', 'rt_b_<pid>')` — now 22 chars shorter on `D:\Formula`) so C-codegen/MSVC `.obj` writes also stay off the Windows `C:` SSD!
+- **Both flagship Rapid Accelerator targets are compiled & cached on `D:`** under `work/rapid_targets/`:
+  1. `WOT_Braking_MFEval_Default_6eb1ba9eb2/` (`138 MB`, `MFEval`, `mu=545:552`)
+  2. `CRG_Balkans_MFMbody_Default_18fc838536/` (`129.4 MB`, `MFMbody` + 3D OpenCRG, `mu=560:567`, `useSignalLogging=true`)
+- **Live TUI Build & Simulation Progress is active:**
+  - Isolated `[RB]` Rapid builds stream live phases (`Model update` -> `Codegen: N .c` -> `[####...] XX% | Compiling C -> OBJ` -> `Linking & RTP`) by polling the short staging dir from the idle client.
+  - Normal / FastRestart runs stream exact `[####...] XX% | t=x/T | elapsed | ETA` via a lightweight 15 s worker `timer` polling `SimulationStatus` + `SimulationTime` (excluding compile time from ETA).
+  - Rapid Accelerator runs stream 30 s heartbeats and automatically display `[####...] ~XX% | Rapid est | ETA` once any run of the same maneuver completes.
+- **Optional cleanup of old `C:` copy** (if still present):
+  ```powershell
+  Remove-Item -Recurse -Force "C:\Users\Dragos\Documents\Formula"
+  ```
 
 ---
 
@@ -67,15 +59,16 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 | `+batch_sim/Workspace.m` | 260 | Full & lightweight `evalc`-collapsed project bootstrap (`~isfile(Custom_lib.slx)` -> ~14.5 s boot), baseline capture/restore (all 8 `mu*_in`/`mu*_out`, `SimulationMode`, `StartFcn`, `Rate Transition/Commented`, `SaveOutput`, `SignalLogging`, `SignalLoggingName`), `prepareModel`, `disableFastRestart`. |
 | `+batch_sim/Maneuvers.m` | 400 | Native maneuver configuration, aliases, automatic `MFEval`/`MFMbody` tire class switching (CRG tracks), in-memory `MFMbody` `OutBus`/`SignalLogging` compatibility shim (`Rate Transition` commented + `logsout_sm_car`), and ISO3888 / Low Speed Steer / Mallory Park fallbacks. |
 | `+batch_sim/Tweaks.m` | 215 | Per-run hooks (`muScale` across all 8 `mu*_in`/`mu*_out`, mass, controller/TV + Achilles `TireA1`/`TireA2` shim, `stopTime`, `customHook`/`customHookExpr`) and Fast Restart tunable reset. |
-| `+batch_sim/Execution.m` | 660 | Worker sizing, Fast Restart & Rapid Accelerator structural grouping with balanced proportional chunking (`6->[2,2,2]`, `12->[4,4,4]`), cold/warm `[FR]` loop with `ResourceGate` compile gate, and dedicated `[RA]` Rapid Accelerator RTP loop (`runRapidSim` supporting `SaveOutput='off'`/`SignalLogging='on'` for `MFMbody`) with automatic Normal fallback. |
+| `+batch_sim/Execution.m` | 739 | Worker sizing, Fast Restart & Rapid Accelerator structural grouping with balanced proportional chunking (`6->[2,2,2]`, `12->[4,4,4]`), cold/warm `[FR]` & `[RA]` loops, unified output/failure post-processing, and worker `timer` live sim progress monitor. |
 | `+batch_sim/Parallel.m` | 128 | Client `WorkerCache.prepareClient` + `ResourceGate.prepareClient`, `captureWorkerEnv`, `parpool('Processes')` lifecycle, `DataQueue` streaming, `parfeval` dispatch, crash handling, clean pool teardown (`releaseAllOnPool` -> `delete(pool)`). |
-| `+batch_sim/WorkerCache.m` | 636 | `handle` lease class for persistent `work/par_worker_slot_1..N` caches: atomic `mkdir` `.slot_lock`, `<1 ms` live-PID staleness checks (`.NET Process.GetProcessById` / `/proc`), release/arch mismatch reset, donor-slot seeding, legacy `par_worker_<PID>` pruning, `cleanAll(root)`. |
-| `+batch_sim/ResourceGate.m` | 310 | Cross-worker RAM protection: auto/explicit `staggerLoadSec` (`0/5/8 s`), `minFreeCommitGB` headroom guard, and atomic PID-safe `compile_gate.lock` automatically released via Simulink `StartFcn` the instant compilation ends. |
-| `+batch_sim/RapidAccel.m` | 720 | Persistent Rapid Accelerator target cache (`work/rapid_targets/<key>/` with real `sm_car.slx` SHA-256 `b7f8dd96bd9dbb54`), isolated 1-worker cold builds staged in short `%TEMP%\smr_<pid>` dirs (avoids Windows 260-char `MAX_PATH`), dynamic `<mdl>_targ_data_map.m` RTP parser & baseline verifier, short per-slot `r/<hash10>` runtime sync (`~138 MB`), `build_rtp.mat` patching, nested-cause error reporting, and mixed-batch Normal fallback. |
+| `+batch_sim/Util.m` | 176 | Shared process (`currentPid`, `currentHost`), safe JSON I/O (`readJsonSafe`, `writeJsonSafe`), filesystem (`releaseDirSafe`, `restoreFileGenControlSafe`), and atomic PID-validated directory lock helpers used across `WorkerCache`, `ResourceGate`, `RapidAccel`, and `Execution`. |
+| `+batch_sim/WorkerCache.m` | 505 | `handle` lease class for persistent `work/par_worker_slot_1..N` caches: atomic `mkdir` `.slot_lock`, `<1 ms` live-PID staleness checks (`.NET Process.GetProcessById` / `/proc`), release/arch mismatch reset, donor-slot seeding, legacy `par_worker_<PID>` pruning, `cleanAll(root)`. |
+| `+batch_sim/ResourceGate.m` | 259 | Cross-worker RAM protection: auto/explicit `staggerLoadSec` (`0/5/8 s`), `minFreeCommitGB` headroom guard, and atomic PID-safe `compile_gate.lock` automatically released via Simulink `StartFcn` the instant compilation ends. |
+| `+batch_sim/RapidAccel.m` | 1,227 | Persistent Rapid Accelerator target cache (`work/rapid_targets/<key>/` with real `sm_car.slx` SHA-256 `b7f8dd96bd9dbb54`), isolated 1-worker cold builds staged in short `%TEMP%\smr_<pid>_<k>` dirs with live client-side build phase/`.obj` progress polling, dynamic `<mdl>_targ_data_map.m` RTP parser & baseline verifier, short per-slot `r/<hash10>` runtime sync, `build_rtp.mat` patching, nested-cause error reporting, and mixed-batch Normal fallback. |
 | `+batch_sim/workerRunGroup.m` | 123 | Standalone `@batch_sim.workerRunGroup` `parfeval` worker entry point; maintains persistent slot lease, staggered `load_system`, stable `[W1]/[W2]` labels, and `__release_cache__` teardown hook. |
-| `+batch_sim/workerBuildRapidTarget.m` | 30 | Standalone `@batch_sim.workerBuildRapidTarget` isolated 1-worker cold build entry point (keeps ~10 GB build heap off client and frees it to OS before N-worker sweep). |
-| `+batch_sim/Progress.m` | 415 | Live TUI queue preview banner (`[RA group]`/`[FR group]`), real-time `[W1]/[W2]` timestamped events via `DataQueue` (`[RA]`/`[FR]`/`[RAM]`/`BUILD`/`READY`), progress bar + ETA, smart ANSI color detection, aligned summary table (`Mode` column). |
-| `+batch_sim/BatchLog.m` | 487 | Crash-resilient line-flushed overnight logging into `<outputDir>`: `batch.log` (host/git/live `proc`/`free`/`commitFree` RAM + `RAMGuard` header), `batch_events.jsonl`, `batch_config_snapshot.json`, atomic `batch_manifest.csv` checkpoints, and `errors/run_<idx>_<tag>_error.txt`. |
+| `+batch_sim/workerBuildRapidTarget.m` | 32 | Standalone `@batch_sim.workerBuildRapidTarget` isolated 1-worker cold build entry point (keeps ~10 GB build heap off client and frees it to OS before N-worker sweep). |
+| `+batch_sim/Progress.m` | 509 | Live TUI queue preview banner (`[RA group]`/`[FR group]`), real-time `[W1]/[W2]` timestamped events via `DataQueue` (`[RA]`/`[FR]`/`[RAM]`/`BUILD`/`READY`/`PROG` bars + ETA), progress bar + ETA, smart ANSI color detection, aligned summary table (`Mode` column). |
+| `+batch_sim/BatchLog.m` | 506 | Crash-resilient line-flushed overnight logging into `<outputDir>`: `batch.log` (host/git/live `proc`/`free`/`commitFree` RAM + `RAMGuard` header + `BUILD_PROG`/`RUN_PROG`), `batch_events.jsonl`, `batch_config_snapshot.json`, atomic `batch_manifest.csv` checkpoints, and `errors/run_<idx>_<tag>_error.txt`. |
 | `+batch_sim/Logging.m` | 333 | Prefers typed root outport `out.yout` (`OutBus`) with legacy/MFMbody `out.logsout_sm_car` fallback; OutBus-aware `logBuses`/`logElements`/`logSignalPaths` (`*` wildcards) preserving `sm_car_plot_data(data)` compatibility; `extractEndTime`. |
 | `+batch_sim/IO.m` | 108 | `-v7` (auto-upgrading to `-v7.3` >2 GB) MAT export, filename slugging, manifest CSV, ZIP (bundling `batch.log`, `batch_events.jsonl`, `batch_config_snapshot.json`), SDI cleanup. |
 | `run_batch_headless.bat` / `.sh` | 302 / 314 | Headless `-batch` launchers with colorized pre-flight host/RAM/JSON dashboard and CLI flags (`--default`, `--workers N`, `--rapid`, `--rebuild-rapid`, `--no-zip`, `--clean-cache`, `--log <file>`, `--no-color`, `--no-pause`, `-h`). |
@@ -87,8 +80,13 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 
 ## 5. Recent Completed Commits & Verified Results (`DESKTOP-DRAGOS`)
 
-- **`dd6f514`** — Fix Windows 260-char `MAX_PATH` failure in Rapid Accelerator builds (`%TEMP%\smr_<pid>` staging, `slotDir/r/<hash10>` worker slot paths, `extractDeepestCause`).
-- **`c7ffc63`** — Fix `MFMbody` CRG `OutBus` mismatch via in-memory `Rate Transition` comment + `SignalLogging` (`logsout_sm_car`) shim; verified with 3-worker `CRG Balkans` 6 × 15 s stress test (**6/6 OK**, `8.41–8.47 GB/w` on 16 GB RAM with zero OOMs, `60 s` RAM headroom pause freed `+1.2 GB` before `[W3]` compile, `31.37 MB` 10-file ZIP) + confirmed `CRG Balkans` Rapid build succeeds (`161 .c` files -> `sm_car.dll`).
+- **Shared `Util.m` + `Execution.m` Refactor:** Extracted `+batch_sim/Util.m` (PID/host/JSON/atomic dir-lock/fileGen helpers) and unified `finalizeRunOutput`/`recordRunFailure` in `Execution.m`, removing `~407` duplicated lines (`net -244` lines) with zero behavior change.
+- **`cd77271`** — Add live Rapid build (`[RB] BUILD` phases + `.obj/.c` %) and simulation (`[W#] PROG` exact Normal/FR `simTime %` + Rapid learned-rate `~XX%` ETA) progress updates to TUI and `batch.log`. Verified E2E:
+  - **2w Mixed Rapid + Normal Progress Test (`WOT Braking`, 3 × 6 s):** 3/3 OK (`8m 43s`, exit code `0`), live `PROG` bars confirmed on both `[W1]` Rapid (`~26%` -> `~52%` -> `~78%` ETA) and `[W2]` Normal (`Compiling / initializing...` -> `1%` -> `79%`).
+- **`cf64557` / `dd6f514` / `c7ffc63`** — `CRG Balkans` Rapid Accelerator E2E verified on `D:\Formula`:
+  - **3w Rapid Accel Cold Build + 6-Run Sweep (`CRG Balkans`, 3 × 15 s + 3 × 5 s):** **6/6 OK** (exit code `0`, `19.45 MB` ZIP, zero fallbacks). Cold build `1127.7 s` (`18m 48s`) -> permanently cached at `work/rapid_targets/CRG_Balkans_MFMbody_Default_18fc838536/` (`129.4 MB`, `mu=560:567`, `useSignalLogging=true`).
+  - **Physics parity:** Bit-exact across all 3 workers (`dW1 = 0.00e+00`, `23` elements via `logsout_sm_car`, `maxVx = 16.206059 m/s`, `maxGy = 21.333606 m/s^2`, `endXY = (131.6933, -30.7654) m`), closely matching Normal+FR baseline (`maxVx = 16.197820 m/s` `+0.05%`, `endXY = (131.7558, -30.9484) m` `0.19 m`).
+  - **Speed & RAM vs 3w Normal+FR:** `15 s` wall `35m38s–37m25s` (C++ Simscape/OpenCRG-bound, comparable to `32m17s–32m51s` warm FR), while cutting per-worker `proc` RAM from `8.45 GB` -> **`6.04–6.34 GB`** (`~0.18 GB` active MATLAB WS + `0.07 GB` `matlab_sim_host` WS), keeping `commitFree >= 1.37 GB` and `free = 5.4–7.8 GB` with **zero RAM-guard stalls**.
 - **`023d244`** — Add Rapid Accelerator mode (`RapidAccel.m`, `workerBuildRapidTarget.m`), RAM staggering & `StartFcn`-released compile gate (`ResourceGate.m`), balanced proportional chunking (`6->[2,2,2]`, `12->[4,4,4]`), `~isfile(Custom_lib.slx)` lightweight boot fix (`14.5 s` boot), `--rapid`/`--rebuild-rapid` CLI flags, Web UI sync, and Word doc updates. Verified E2E:
   - **2w Normal+FR + Compile Gate (`WOT Braking`, 4 × 6 s):** 4/4 OK (`10m 59s`), `[W1]` released compile gate at `77.5 s` via `StartFcn`, `commitFree >= 2.86 GB`, exact physics parity (`mu100`: `15.893953 m/s`, `mu055`: `15.887435 m/s`, `split_lr`: `+0.0020535 rad`, `split_rl`: `-0.0020318 rad`).
   - **3w Rapid Accel Cold Build + Sweep (`WOT Braking`, 6 × 6 s):** 6/6 OK (build `1258.5 s` once -> cached `work/rapid_targets/WOT_Braking_MFEval_Default_6eb1ba9eb2/`, 6-run sweep `6m 48s`, `mu=545:552` dynamically mapped, `commitFree >= 1.68 GB`, exact `~1e-6` parity).
@@ -101,15 +99,18 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 - **`MFMbody` (`CRG Balkans`, `CRG Balkans End`, `CRG Germania`) vs `MFEval`:**
   - `MFMbody` emits a different tire bus schema than `sm_car/OutBus` (`MFEval`-only), so `Maneuvers.configure` switches to `logsout_sm_car` automatically in memory and `Workspace.restoreBaseline` restores `OutBus` afterward.
   - **`muScale` applies to `MFEval` maneuvers only:** `MFMbody` tires do not consume `sm_car/Road/Mu Scaling by Position`; friction scaling on `MFMbody` CRG tracks would require scaling `.tir` / `Vehicle.Chassis.Tire` `LMUX`/`LMUY` (good future feature if needed).
-- **Pre-cached Rapid Accelerator target already on `D:`:** `work/rapid_targets/WOT_Braking_MFEval_Default_6eb1ba9eb2/` (`138 MB`, real `sm_car.slx` SHA-256 `b7f8dd96bd9dbb54`) is ready for instant reuse.
-- **R2026b serial `-batch` exit hang:** Parallel mode (`numWorkers >= 2` + `lowMemoryMode = true` + `delete(gcp)`) exits cleanly with code `0`.
+- **Pre-cached Rapid Accelerator targets already on `D:`:**
+  - `work/rapid_targets/WOT_Braking_MFEval_Default_6eb1ba9eb2/` (`138 MB`, `MFEval`, `sm_car.slx` SHA-256 `b7f8dd96bd9dbb54`)
+  - `work/rapid_targets/CRG_Balkans_MFMbody_Default_18fc838536/` (`129.4 MB`, `MFMbody`, `useSignalLogging=true`, `mu=560:567`)
+- **R2026b serial `-batch` exit hang:** Parallel mode (`numWorkers >= 2` + `lowMemoryMode = true` + `delete(gcp)`) exits cleanly with code `0`; for future serial exit guard, `java.lang.Runtime.getRuntime().halt(0)` bypasses the JVM shutdown hang cleanly (whereas `System.exit(0)` still hangs in R2026b).
 
 ---
 
-## 7. Prioritized Next Steps (New Thread on `D:\Formula`)
+## 7. Prioritized Next Steps
 
-1. **Test `CRG Balkans` Rapid Accelerator E2E on `D:\Formula`** (`dd6f514` + `c7ffc63`): Verify isolated cold build (`%TEMP%\smr_<pid>`), `useSignalLogging = true` (`logsout_sm_car`) collection in `runRapidSim`, 3w cached speed/RAM vs Normal+FR (`~32.5 min/run` FR), and exact physics match (`maxVx = 14.5976 m/s`, `maxGy = 21.5847 m/s^2`, `endXY = (131.8, -30.9) m`).
-2. *(Optional)* Move Rapid staging dir onto `D:` (or make `rapidStageDir` configurable / short on `projectRoot` drive when path length allows) so MSVC `.obj` build I/O also stays off `C:`.
-3. *(Optional)* Add `MFMbody` tire friction scaling (`LMUX`/`LMUY`) so `muScale` works on CRG tracks too.
-4. **Dynamic Per-Run Work-Stealing** for Rapid Accelerator heterogeneous-duration sweeps.
-5. **Serial Headless R2026b Exit Guard** for `numWorkers == 1` `-batch` runs.
+1. *(Optional)* **Serialize `load_system('sm_car')` (`load_gate.lock`)** as an opt-in config (`serializeLoad` / `staggerLoadSec = 'serial'`) to further smooth startup physical RAM dips on heavily loaded 16 GB machines.
+2. *(Optional)* **Move Rapid build staging dir onto `D:`** (e.g. `D:\Formula\.smr_<pid>_<k>` when shorter than 260-char budget) so MSVC `.obj` build I/O also stays off the Windows `C:` SSD.
+3. *(Optional)* **Add `MFMbody` tire friction scaling (`LMUX`/`LMUY`)** so `muScale` affects CRG track tire grip as well as `MFEval` maneuvers.
+4. **Dynamic Per-Run Work-Stealing** for Rapid Accelerator heterogeneous-duration sweeps (so shorter/longer runs balance dynamically across workers instead of static contiguous chunks).
+5. **Serial Headless R2026b Exit Guard** for `numWorkers == 1` `-batch` runs (`java.lang.Runtime.getRuntime().halt(0)` after flushing logs/ZIP).
+6. **Sync Word `.docx` guides** (`Batch_Simulation_User_Guide.docx` & `Batch_Simulation_Technical_Reference.docx`) with the `CRG Balkans` Rapid benchmark, live TUI progress bars, and `+batch_sim/Util.m`.
