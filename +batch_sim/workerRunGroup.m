@@ -1,9 +1,9 @@
-function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns, workerEnv, progressQueue)
+function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns, workerEnv, progressQueue, effWorkers)
 %BATCH_SIM.WORKERRUNGROUP parfeval entry point executing one run group on a parpool worker.
 %   Kept as a standalone package function so @batch_sim.workerRunGroup serializes
 %   cleanly across Process-based parpool workers with persistent lock-protected
-%   Simulink cache slots, zero openProject/ssc_build contention, and live DataQueue
-%   progress streaming.
+%   Simulink cache slots, staggered model loading/compilation, Rapid Accelerator
+%   runtime slot seeding, and live DataQueue progress streaming.
     persistent workerInitialized workerCacheLease
 
     % Special control call used before parpool teardown to release slot locks cleanly
@@ -19,6 +19,9 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
 
     if nargin < 8
         progressQueue = [];
+    end
+    if nargin < 9 || isempty(effWorkers)
+        effWorkers = 2;
     end
 
     taskObj = getCurrentTask();
@@ -81,12 +84,14 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
         end
     end
 
-    % Ensure model is loaded & configured for this group (emit live load timing)
+    % Ensure model is loaded & configured for this group (with RAM-safe stagger on cold load)
     wasLoaded = bdIsLoaded(mdl);
     if ~wasLoaded
+        batch_sim.ResourceGate.waitForLoadSlot(wNum, effWorkers, cfg, workerLabel, progressQueue);
         batch_sim.Progress.emit(progressQueue, struct( ...
             'type', 'worker_boot', 'workerLabel', workerLabel, 'workerPid', pidVal, ...
-            'message', sprintf('Loading %s.slx...', mdl)));
+            'message', sprintf('Loading %s.slx...', mdl), ...
+            'mem', batch_sim.BatchLog.sampleMemory()));
     end
     tPrep = tic;
     batch_sim.Workspace.prepareModel(mdl, cfg);
@@ -97,7 +102,11 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
             'mem', batch_sim.BatchLog.sampleMemory()));
     end
 
-    grpRes = batch_sim.Execution.runGroup(mdl, grp, baseline, cfg, totalRuns, workerPrefix, progressQueue);
+    execCtx = struct( ...
+        'projectRoot',  projectRoot, ...
+        'baseCacheDir', workerCacheLease.CacheDir, ...
+        'isParallel',   true);
+    grpRes = batch_sim.Execution.runGroup(mdl, grp, baseline, cfg, totalRuns, workerPrefix, progressQueue, execCtx);
 
     batch_sim.Progress.emit(progressQueue, struct( ...
         'type', 'group_done', 'workerLabel', workerLabel, 'workerPid', pidVal, ...

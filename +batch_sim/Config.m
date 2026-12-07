@@ -32,8 +32,15 @@ classdef Config
             cfg.suppressSimWarnings     = true;      % Silences high-frequency tire model warnings during sim()
             cfg.enableFallbackManeuvers = true;      % Enables fallbacks for missing SSVT_FSAE scenes/data
             cfg.continueOnError         = true;      % Log failure and continue remaining runs
-            cfg.numWorkers              = 1;         % 1 = serial; 2 = parpool('Processes',2) (recommended max on 16 GB RAM)
+            cfg.numWorkers              = 1;         % 1 = serial; 2 = parpool('Processes',2) (recommended max on 16 GB RAM for Normal; 3w ok for Rapid)
+            cfg.simulationMode          = 'normal';  % 'normal' (Normal + FastRestart) or 'rapid-accelerator' ('rapid')
+            cfg.rapidTargetCacheDir     = fullfile(projectRoot, 'work', 'rapid_targets'); % Persistent Rapid Accel compiled targets
+            cfg.rebuildRapidTarget      = false;     % Set true to force rebuilding cached Rapid Accel target(s)
+            cfg.rapidFallbackToNormal   = true;      % Fall back to Normal+FR for runs incompatible with Rapid Accel (mass/customHook/unmapped param/no compiler)
             cfg.useFastRestart          = true;      % Groups same-maneuver tunable sweeps (muScale/tvParams/stopTime) to skip recompiles
+            cfg.staggerLoadSec          = [];        % Empty = auto (0s for 1w, 5s for 2w, 8s for 3+w); numeric >= 0 overrides per-worker load stagger
+            cfg.staggerCompile          = true;      % Serialize concurrent Normal/FR model compiles across parallel workers to cap RAM spikes
+            cfg.minFreeCommitGB         = 1.5;       % RAM guardrail (Windows commitFree / Linux MemAvailable GB) before load/compile (0 = disable)
             cfg.shutDownPoolAfterBatch  = false;     % Set true to delete(gcp) after batch to immediately free worker RAM
             cfg.lowMemoryMode           = true;      % Skips loading sm_car on parallel client (saves ~2.5 GB RAM & ~90 s) & avoids R2026b close_system hangs
             cfg.enableBatchLog          = true;      % Crash-resilient batch.log, batch_events.jsonl, error dumps & incremental manifest
@@ -133,13 +140,14 @@ classdef Config
                 if ~isfield(cfg, fn)
                     warning('sm_car_batch_sim:UnknownConfigField', ...
                         'Ignoring unknown configuration field "%s".', fn);
-                elseif strcmp(fn, 'outputDir') && isempty(userCfg.(fn))
-                    % Keep default timestamped outputDir when JSON leaves it blank
+                elseif (strcmp(fn, 'outputDir') || strcmp(fn, 'rapidTargetCacheDir')) && isempty(userCfg.(fn))
+                    % Keep default directory when JSON leaves it blank
                     continue;
                 else
                     cfg.(fn) = userCfg.(fn);
                 end
             end
+            cfg.simulationMode = batch_sim.Config.normalizeSimulationMode(cfg.simulationMode);
             cfg.logBuses       = batch_sim.Config.ensureCellstr(cfg.logBuses);
             cfg.logElements    = batch_sim.Config.ensureCellstr(cfg.logElements);
             cfg.logSignalPaths = batch_sim.Config.ensureCellstr(cfg.logSignalPaths);
@@ -188,6 +196,7 @@ classdef Config
                 'maneuver',        '', ...
                 'tag',             '', ...
                 'configMode',      '', ...
+                'simMode',         '', ...
                 'fastRestartUsed', false, ...
                 'tweaksDesc',      '', ...
                 'status',          '', ...
@@ -201,6 +210,24 @@ classdef Config
     end
 
     methods (Static, Access = private)
+        function mode = normalizeSimulationMode(rawMode)
+            if isempty(rawMode)
+                mode = 'normal';
+                return;
+            end
+            k = lower(strtrim(char(rawMode)));
+            switch k
+                case {'normal', 'norm'}
+                    mode = 'normal';
+                case {'rapid', 'rapid-accelerator', 'rapid_accelerator', 'rapidaccelerator', 'raccel'}
+                    mode = 'rapid-accelerator';
+                otherwise
+                    error('sm_car_batch_sim:InvalidSimulationMode', ...
+                        'Unknown simulationMode "%s". Supported values: ''normal'', ''rapid-accelerator'' (or ''rapid'').', ...
+                        char(rawMode));
+            end
+        end
+
         function c = ensureCellstr(val)
             if isempty(val)
                 c = {};

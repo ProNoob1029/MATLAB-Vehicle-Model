@@ -35,6 +35,7 @@ classdef Progress < handle
         end
 
         function printBanner(obj, cfg, execGroups)
+            obj.TotalGroups = numel(execGroups);
             rule = repmat('=', 1, 76);
             fprintf('\n%s\n', obj.c('dim', rule));
             fprintf(' %s  %s\n', ...
@@ -42,9 +43,15 @@ classdef Progress < handle
                 obj.c('dim', sprintf('| %s', char(datetime('now', 'Format', 'yyyy-MM-dd HH:mm:ss')))));
             fprintf('%s\n', obj.c('dim', repmat('-', 1, 76)));
 
+            simModeStr = 'normal';
+            if isfield(cfg, 'simulationMode') && ~isempty(cfg.simulationMode)
+                simModeStr = char(cfg.simulationMode);
+            end
             frTxt  = batch_sim.Progress.onOff(cfg.useFastRestart);
             lmTxt  = batch_sim.Progress.onOff(cfg.lowMemoryMode);
             zipTxt = batch_sim.Progress.onOff(cfg.createZip);
+            stgLoadSec = batch_sim.ResourceGate.resolveLoadStaggerSec(cfg, obj.NumWorkers);
+            stgCmpTxt  = batch_sim.Progress.onOff(~isfield(cfg, 'staggerCompile') || logical(cfg.staggerCompile));
             cacheTxt = 'pid';
             if ~isfield(cfg, 'persistentWorkerCache') || logical(cfg.persistentWorkerCache)
                 if isfield(cfg, 'cleanWorkerCache') && logical(cfg.cleanWorkerCache)
@@ -53,11 +60,12 @@ classdef Progress < handle
                     cacheTxt = 'slots';
                 end
             end
-            fprintf('  Runs     : %s across %d group(s) | Workers: %s | FastRestart: %s\n', ...
+            fprintf('  Runs     : %s across %d group(s) | Workers: %s | Mode: %s | FR: %s\n', ...
                 obj.c('bold', sprintf('%d', obj.TotalRuns)), obj.TotalGroups, ...
-                obj.c('bold_cyan', sprintf('%d', obj.NumWorkers)), frTxt);
-            fprintf('  Settings : lowMem=%s | cache=%s | mat=%s | zip=%s | simscapeLog=%s\n', ...
-                lmTxt, cacheTxt, cfg.matVersion, zipTxt, batch_sim.Progress.onOff(~cfg.disableSimscapeLog));
+                obj.c('bold_cyan', sprintf('%d', obj.NumWorkers)), ...
+                obj.c('bold', simModeStr), frTxt);
+            fprintf('  Settings : lowMem=%s | cache=%s | loadStagger=%ds | compileGate=%s | mat=%s | zip=%s\n', ...
+                lmTxt, cacheTxt, round(stgLoadSec), stgCmpTxt, cfg.matVersion, zipTxt);
             fprintf('  Output   : %s\n', cfg.outputDir);
 
             % Compact queue preview (cap at 20 lines to avoid flooding huge sweeps)
@@ -66,9 +74,11 @@ classdef Progress < handle
             shown = 0;
             for g = 1:numel(execGroups)
                 grp = execGroups{g};
-                frFlag = '';
-                if cfg.useFastRestart && grp.allowFastRestart && numel(grp.indices) > 1
-                    frFlag = ' [FR group]';
+                grpModeFlag = '';
+                if isfield(grp, 'useRapidAccel') && logical(grp.useRapidAccel)
+                    grpModeFlag = ' [RA group]';
+                elseif cfg.useFastRestart && grp.allowFastRestart && numel(grp.indices) > 1
+                    grpModeFlag = ' [FR group]';
                 end
                 for k = 1:numel(grp.indices)
                     shown = shown + 1;
@@ -79,8 +89,8 @@ classdef Progress < handle
                             tweakHint = [' | ' tweakHint];
                         end
                         grpTag = sprintf('G%d', g);
-                        if k == 1 && ~isempty(frFlag)
-                            grpTag = [grpTag frFlag]; %#ok<AGROW>
+                        if k == 1 && ~isempty(grpModeFlag)
+                            grpTag = [grpTag grpModeFlag]; %#ok<AGROW>
                         end
                         fprintf('    #%02d  %-26s  %-16s  %s%s\n', ...
                             grp.indices(k), r.maneuver, r.tag, obj.c('dim', grpTag), tweakHint);
@@ -107,6 +117,15 @@ classdef Progress < handle
             switch ev.type
                 case 'worker_boot'
                     fprintf('%s %s %s\n', ts, wTag, obj.c('dim', ev.message));
+
+                case 'ram_wait'
+                    fprintf('%s %s %s %s\n', ts, wTag, obj.c('yellow', '[RAM]'), ev.message);
+
+                case 'rapid_build_start'
+                    fprintf('%s %s %s %s\n', ts, wTag, obj.c('bold_cyan', 'BUILD'), ev.message);
+
+                case 'rapid_build_done'
+                    fprintf('%s %s %s %s\n', ts, wTag, obj.c('bold_green', 'READY'), ev.message);
 
                 case 'worker_ready'
                     fprintf('%s %s %s\n', ts, wTag, obj.c('cyan', ev.message));
@@ -137,13 +156,15 @@ classdef Progress < handle
                     if isfield(ev, 'fileSizeMB') && ~isnan(ev.fileSizeMB)
                         obj.TotalSizeMB = obj.TotalSizeMB + ev.fileSizeMB;
                     end
-                    frBadge = '';
-                    if isfield(ev, 'fastRestartUsed') && ev.fastRestartUsed
-                        frBadge = [' ' obj.c('yellow', '[FR]')];
+                    modeBadge = '';
+                    if isfield(ev, 'simMode') && strcmpi(char(ev.simMode), 'rapid-accelerator')
+                        modeBadge = [' ' obj.c('bold_cyan', '[RA]')];
+                    elseif isfield(ev, 'fastRestartUsed') && ev.fastRestartUsed
+                        modeBadge = [' ' obj.c('yellow', '[FR]')];
                     end
                     fprintf('%s %s %s [%02d/%02d] %s (%s)%s | t_end=%.2fs | wall=%s | %.2f MB\n', ...
                         ts, wTag, obj.c('bold_green', 'OK   '), ...
-                        ev.index, obj.TotalRuns, ev.maneuver, ev.tag, frBadge, ...
+                        ev.index, obj.TotalRuns, ev.maneuver, ev.tag, modeBadge, ...
                         ev.simEndTime_s, batch_sim.Progress.fmtDuration(ev.wallTime_s), ev.fileSizeMB);
                     obj.printProgressBar();
 
@@ -183,7 +204,7 @@ classdef Progress < handle
             fprintf(' %s\n', obj.c('bold_cyan', 'Batch Run Summary'));
             fprintf('%s\n', obj.c('dim', repmat('-', 1, 76)));
             fprintf('  %-4s %-24s %-16s %-7s %-4s %8s %8s %7s\n', ...
-                '#', 'Maneuver', 'Tag', 'Status', 'FR', 't_end', 'Wall', 'Size');
+                '#', 'Maneuver', 'Tag', 'Status', 'Mode', 't_end', 'Wall', 'Size');
             fprintf('  %s\n', obj.c('dim', repmat('-', 1, 72)));
             for k = 1:numel(results)
                 r = results(k);
@@ -195,9 +216,13 @@ classdef Progress < handle
                 else
                     stTxt = obj.c('yellow', stTxt);
                 end
-                frStr = '-';
-                if r.fastRestartUsed
-                    frStr = 'yes';
+                modeStr = 'Norm';
+                if isfield(r, 'simMode') && strcmpi(char(r.simMode), 'rapid-accelerator')
+                    modeStr = 'RA';
+                elseif r.fastRestartUsed
+                    modeStr = 'FR';
+                elseif strcmp(r.status, 'SKIPPED')
+                    modeStr = '-';
                 end
                 tStr = '-';
                 if ~isnan(r.simEndTime_s)
@@ -214,7 +239,7 @@ classdef Progress < handle
                 manTrunc = batch_sim.Progress.truncate(r.maneuver, 24);
                 tagTrunc = batch_sim.Progress.truncate(r.tag, 16);
                 fprintf('  %02d   %-24s %-16s %s %-4s %8s %8s %7s\n', ...
-                    r.index, manTrunc, tagTrunc, stTxt, frStr, tStr, wStr, szStr);
+                    r.index, manTrunc, tagTrunc, stTxt, modeStr, tStr, wStr, szStr);
             end
             fprintf('%s\n', obj.c('dim', repmat('-', 1, 76)));
 

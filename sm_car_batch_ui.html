@@ -403,11 +403,18 @@
       <div class="panel-body">
         <div class="grid-3">
           <label class="field">
+            Simulation Mode
+            <select id="cfgSimulationMode">
+              <option value="normal">Normal + FastRestart (general / mixed sweeps)</option>
+              <option value="rapid-accelerator">Rapid Accelerator (cached DLL, best for large sweeps)</option>
+            </select>
+          </label>
+          <label class="field">
             Parallel Workers (parpool)
             <select id="cfgNumWorkers">
               <option value="1">1 — Serial (~5 GB RAM)</option>
-              <option value="2">2 — parpool (~10–12 GB, max on 16 GB)</option>
-              <option value="3">3 — parpool (24+ GB RAM)</option>
+              <option value="2">2 — parpool (recommended Normal on 16 GB)</option>
+              <option value="3">3 — parpool (Rapid Accel on 16 GB desktop)</option>
               <option value="4">4 — parpool (32+ GB RAM)</option>
             </select>
           </label>
@@ -418,6 +425,16 @@
               <option value="-v7.3">-v7.3 (HDF5, &gt;2 GB / Python h5py)</option>
             </select>
           </label>
+        </div>
+        <div class="grid-3" style="margin-top:8px;">
+          <label class="field" title="Blank = auto (0s for 1w, 5s for 2w, 8s for 3+w). Delays parallel worker load_system() bursts to smooth RAM peaks.">
+            Model Load Stagger (s)
+            <input type="number" id="cfgStaggerLoadSec" min="0" step="1" placeholder="Auto (5s 2w / 8s 3+w)" />
+          </label>
+          <label class="field" title="Windows commitFree / Linux MemAvailable floor before load or compile (0 = disable).">
+            Min Free Commit Guard (GB)
+            <input type="number" id="cfgMinFreeCommitGB" min="0" step="0.5" value="1.5" />
+          </label>
           <label class="field">
             Custom Output Dir (optional)
             <input type="text" id="cfgOutputDir" placeholder="Default: work/batch_exports/batch_<timestamp>" />
@@ -425,7 +442,13 @@
         </div>
         <div class="check-grid">
           <label class="check" title="Groups same-maneuver tunable sweeps (muScale, tvParams, stopTime) to skip recompiles"><input type="checkbox" id="cfgFastRestart" checked /> Fast Restart (compatible sweeps)</label>
+          <label class="check" title="Serializes concurrent Normal/FR model compiles across workers (auto-releases at StartFcn) to prevent RAM spikes"><input type="checkbox" id="cfgStaggerCompile" checked /> Staggered compile gate (RAM guard)</label>
+          <label class="check" title="Fall back automatically to Normal+FR for runs incompatible with Rapid Accel (mass/customHook/unmapped param)"><input type="checkbox" id="cfgRapidFallback" checked /> Rapid Accel fallback to Normal</label>
+          <label class="check" title="Force rebuild of cached Rapid Accelerator master target(s) in work/rapid_targets"><input type="checkbox" id="cfgRebuildRapid" /> Rebuild cached Rapid target(s)</label>
           <label class="check" title="Skips loading sm_car on the parallel client (lightweight bootstrap), saving ~2.5 GB RAM and ~90 s startup"><input type="checkbox" id="cfgLowMemory" checked /> Low-memory mode (lightweight parallel client)</label>
+          <label class="check" title="Reuse lock-protected work/par_worker_slot_1..N cache folders across batches"><input type="checkbox" id="cfgPersistCache" checked /> Persistent worker cache slots</label>
+          <label class="check" title="Wipe unlocked persistent worker cache slots before starting this batch"><input type="checkbox" id="cfgCleanCache" /> Clean worker cache before run</label>
+          <label class="check" title="Crash-resilient batch.log, batch_events.jsonl, error dumps &amp; incremental manifest"><input type="checkbox" id="cfgEnableBatchLog" checked /> Crash-safe overnight batch log</label>
           <label class="check" title="Deletes parpool after batch completes to free worker RAM"><input type="checkbox" id="cfgShutdownPool" /> Shut down parpool after batch</label>
           <label class="check"><input type="checkbox" id="cfgCreateZip" checked /> Create .zip archive</label>
           <label class="check"><input type="checkbox" id="cfgSuppressWarn" checked /> Suppress tire warnings</label>
@@ -501,6 +524,7 @@
     { id: 'DrvBus',  desc: 'Driver steer/pedals' },
     { id: 'CtrlBus', desc: 'Controller / TV outputs' },
     { id: 'RdBus',   desc: 'Road & mu scaling' },
+    { id: 'PostBus', desc: 'Post-processing metrics (OutBus)' },
     { id: 'TrlBus',  desc: 'Trailer (unused in FSAE)' }
   ];
 
@@ -582,7 +606,7 @@
 
   const state = {
     runs: [],
-    logBuses: ['VehBus', 'DrvBus', 'CtrlBus', 'RdBus', 'TrlBus'],
+    logBuses: ['VehBus', 'DrvBus', 'CtrlBus', 'RdBus', 'PostBus', 'TrlBus'],
     sigMode: 'all',
     logElements: [...LOGGED_ELEMENTS],
     logSignalPaths: [
@@ -607,9 +631,18 @@
     ],
     customPaths: '',
     settings: {
+      simulationMode: 'normal',
       numWorkers: 1,
       useFastRestart: true,
+      staggerLoadSec: '',
+      staggerCompile: true,
+      minFreeCommitGB: 1.5,
+      rapidFallbackToNormal: true,
+      rebuildRapidTarget: false,
       lowMemoryMode: true,
+      persistentWorkerCache: true,
+      cleanWorkerCache: false,
+      enableBatchLog: true,
       shutDownPoolAfterBatch: false,
       matVersion: '-v7',
       outputDir: '',
@@ -657,9 +690,17 @@
 
   function buildConfigObject() {
     const cfg = {
+      simulationMode: state.settings.simulationMode || 'normal',
       numWorkers: Number(state.settings.numWorkers) || 1,
       useFastRestart: state.settings.useFastRestart,
+      staggerCompile: state.settings.staggerCompile,
+      minFreeCommitGB: state.settings.minFreeCommitGB === '' ? 1.5 : Number(state.settings.minFreeCommitGB),
+      rapidFallbackToNormal: state.settings.rapidFallbackToNormal,
+      rebuildRapidTarget: state.settings.rebuildRapidTarget,
       lowMemoryMode: state.settings.lowMemoryMode,
+      persistentWorkerCache: state.settings.persistentWorkerCache,
+      cleanWorkerCache: state.settings.cleanWorkerCache,
+      enableBatchLog: state.settings.enableBatchLog,
       shutDownPoolAfterBatch: state.settings.shutDownPoolAfterBatch,
       createZip: state.settings.createZip,
       matVersion: state.settings.matVersion,
@@ -670,6 +711,9 @@
       enableFallbackManeuvers: state.settings.enableFallbackManeuvers,
       continueOnError: state.settings.continueOnError
     };
+    if (state.settings.staggerLoadSec !== '' && state.settings.staggerLoadSec !== null && !Number.isNaN(Number(state.settings.staggerLoadSec))) {
+      cfg.staggerLoadSec = Number(state.settings.staggerLoadSec);
+    }
     if (state.settings.outputDir.trim()) {
       cfg.outputDir = state.settings.outputDir.trim();
     }
@@ -758,9 +802,17 @@
     const lines = [
       '% Auto-generated by sm_car_batch_ui.html',
       'cfg = struct();',
+      `cfg.simulationMode          = ${mStr(cfg.simulationMode)};`,
       `cfg.numWorkers              = ${cfg.numWorkers};`,
       `cfg.useFastRestart          = ${cfg.useFastRestart};`,
+      `cfg.staggerCompile          = ${cfg.staggerCompile};`,
+      `cfg.minFreeCommitGB         = ${cfg.minFreeCommitGB};`,
+      `cfg.rapidFallbackToNormal   = ${cfg.rapidFallbackToNormal};`,
+      `cfg.rebuildRapidTarget      = ${cfg.rebuildRapidTarget};`,
       `cfg.lowMemoryMode           = ${cfg.lowMemoryMode};`,
+      `cfg.persistentWorkerCache   = ${cfg.persistentWorkerCache};`,
+      `cfg.cleanWorkerCache        = ${cfg.cleanWorkerCache};`,
+      `cfg.enableBatchLog          = ${cfg.enableBatchLog};`,
       `cfg.shutDownPoolAfterBatch  = ${cfg.shutDownPoolAfterBatch};`,
       `cfg.createZip               = ${cfg.createZip};`,
       `cfg.matVersion              = ${mStr(cfg.matVersion)};`,
@@ -771,6 +823,9 @@
       `cfg.enableFallbackManeuvers = ${cfg.enableFallbackManeuvers};`,
       `cfg.continueOnError         = ${cfg.continueOnError};`
     ];
+    if (cfg.staggerLoadSec !== undefined) {
+      lines.push(`cfg.staggerLoadSec          = ${cfg.staggerLoadSec};`);
+    }
     if (cfg.outputDir) {
       lines.push(`cfg.outputDir               = ${mStr(cfg.outputDir)};`);
     }
@@ -1200,9 +1255,18 @@
   }
 
   function renderSettings() {
+    document.getElementById('cfgSimulationMode').value = state.settings.simulationMode || 'normal';
     document.getElementById('cfgNumWorkers').value = String(state.settings.numWorkers);
     document.getElementById('cfgFastRestart').checked = state.settings.useFastRestart;
+    document.getElementById('cfgStaggerLoadSec').value = state.settings.staggerLoadSec === null || state.settings.staggerLoadSec === undefined ? '' : String(state.settings.staggerLoadSec);
+    document.getElementById('cfgStaggerCompile').checked = state.settings.staggerCompile;
+    document.getElementById('cfgMinFreeCommitGB').value = String(state.settings.minFreeCommitGB ?? 1.5);
+    document.getElementById('cfgRapidFallback').checked = state.settings.rapidFallbackToNormal;
+    document.getElementById('cfgRebuildRapid').checked = state.settings.rebuildRapidTarget;
     document.getElementById('cfgLowMemory').checked = state.settings.lowMemoryMode;
+    document.getElementById('cfgPersistCache').checked = state.settings.persistentWorkerCache;
+    document.getElementById('cfgCleanCache').checked = state.settings.cleanWorkerCache;
+    document.getElementById('cfgEnableBatchLog').checked = state.settings.enableBatchLog;
     document.getElementById('cfgShutdownPool').checked = state.settings.shutDownPoolAfterBatch;
     document.getElementById('cfgMatVersion').value = state.settings.matVersion;
     document.getElementById('cfgOutputDir').value = state.settings.outputDir;
@@ -1216,18 +1280,27 @@
   }
 
   function generateHeadlessCmd() {
+    const isRapid = state.settings.simulationMode === 'rapid-accelerator';
+    const rapidFlag = isRapid ? ' --rapid' : '';
+    const wFlag = ` --workers ${Number(state.settings.numWorkers) || 1}`;
     return [
       '# 1) Windows — Drag & drop batch_config.json onto run_batch_headless.bat',
-      '#    (or double-click run_batch_headless.bat, or run in PowerShell/CMD):',
+      '#    (or run in PowerShell/CMD with optional CLI overrides):',
       '.\\run_batch_headless.bat batch_config.json',
+      `#    Override example: .\\run_batch_headless.bat batch_config.json${wFlag}${rapidFlag} --no-pause`,
       '',
       '# 2) Linux — Make executable once (chmod +x run_batch_headless.sh), then run:',
       './run_batch_headless.sh batch_config.json',
+      `#    Override example: ./run_batch_headless.sh batch_config.json${wFlag}${rapidFlag} --log overnight.log`,
       '',
       '# 3) Direct MATLAB CLI (Windows / Linux, from project root):',
       'matlab -batch "sm_car_batch_sim(\'batch_config.json\')"',
       '',
-      '# Tip: Close the MATLAB Desktop UI before running headless with 2 workers on 16 GB RAM.'
+      '# Available launcher flags:',
+      '#   --default | --workers N | --rapid | --rebuild-rapid | --no-zip',
+      '#   --clean-cache | --log <file> | --no-color | --no-pause (Windows)',
+      '',
+      '# Tip: On 16 GB RAM, use 2w for Normal+FR or 3w for cached Rapid Accelerator.'
     ].join('\n');
   }
 
@@ -1356,12 +1429,21 @@
       updatePreviewOnly();
     });
   };
+  bindSetting('cfgSimulationMode', 'simulationMode', false);
   document.getElementById('cfgNumWorkers').addEventListener('change', (e) => {
     state.settings.numWorkers = Number(e.target.value) || 1;
     updatePreviewOnly();
   });
   bindSetting('cfgFastRestart', 'useFastRestart', true);
+  bindSetting('cfgStaggerLoadSec', 'staggerLoadSec', false);
+  bindSetting('cfgStaggerCompile', 'staggerCompile', true);
+  bindSetting('cfgMinFreeCommitGB', 'minFreeCommitGB', false);
+  bindSetting('cfgRapidFallback', 'rapidFallbackToNormal', true);
+  bindSetting('cfgRebuildRapid', 'rebuildRapidTarget', true);
   bindSetting('cfgLowMemory', 'lowMemoryMode', true);
+  bindSetting('cfgPersistCache', 'persistentWorkerCache', true);
+  bindSetting('cfgCleanCache', 'cleanWorkerCache', true);
+  bindSetting('cfgEnableBatchLog', 'enableBatchLog', true);
   bindSetting('cfgShutdownPool', 'shutDownPoolAfterBatch', true);
   bindSetting('cfgMatVersion', 'matVersion', false);
   bindSetting('cfgOutputDir', 'outputDir', false);

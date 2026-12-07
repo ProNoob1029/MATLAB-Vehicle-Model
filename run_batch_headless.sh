@@ -7,7 +7,9 @@
 #
 # Options:
 #   --default         Run default sm_car_batch_sim() batch without prompting
-#   --workers N       Override cfg.numWorkers (e.g. --workers 2)
+#   --workers N       Override cfg.numWorkers (e.g. --workers 2 or 3 for rapid)
+#   --rapid           Override cfg.simulationMode = 'rapid-accelerator'
+#   --rebuild-rapid   Override cfg.rebuildRapidTarget = true
 #   --no-zip          Override cfg.createZip = false
 #   --clean-cache     Wipe unlocked persistent worker cache slots before launch
 #   --log <file>      Tee live output to <file> as well as the terminal
@@ -25,6 +27,8 @@ RUN_DEFAULT=0
 WORKERS_OVR=""
 NO_ZIP=0
 CLEAN_CACHE=0
+RAPID_OVR=0
+REBUILD_RAPID=0
 NO_COLOR_FLAG=0
 LOG_FILE=""
 
@@ -35,7 +39,9 @@ Usage: ./run_batch_headless.sh [path/to/batch_config.json | --default] [options]
 
 Options:
   --default         Run default sm_car_batch_sim() batch without prompting
-  --workers N       Override cfg.numWorkers (1=serial, 2=recommended on 16 GB)
+  --workers N       Override cfg.numWorkers (1=serial, 2=Normal 16 GB, 3=Rapid 16 GB)
+  --rapid           Enable Rapid Accelerator mode (cached compiled target)
+  --rebuild-rapid   Force rebuild of cached Rapid Accelerator target(s)
   --no-zip          Skip creating the final .zip archive
   --clean-cache     Wipe unlocked persistent worker cache slots before launch
   --log <file>      Tee live output to <file> as well as the terminal
@@ -56,6 +62,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --clean-cache)
             CLEAN_CACHE=1
+            shift
+            ;;
+        --rapid)
+            RAPID_OVR=1
+            shift
+            ;;
+        --rebuild-rapid)
+            REBUILD_RAPID=1
             shift
             ;;
         --no-color)
@@ -187,23 +201,28 @@ fi
 
 BATCH_LINE=""
 EFF_W="${WORKERS_OVR:-1}"
+EFF_MODE="normal"
+[[ "$RAPID_OVR" -eq 1 ]] && EFF_MODE="rapid-accelerator"
 if [[ -n "$CONFIG_PATH" ]] && command -v python3 >/dev/null 2>&1; then
-    BATCH_META="$(python3 - "$CONFIG_PATH" "${WORKERS_OVR}" "$NO_ZIP" <<'PY' 2>/dev/null || true
+    BATCH_META="$(python3 - "$CONFIG_PATH" "${WORKERS_OVR}" "$NO_ZIP" "$RAPID_OVR" <<'PY' 2>/dev/null || true
 import json, sys
 cfg = json.load(open(sys.argv[1]))
 runs = cfg.get('runs') or cfg.get('maneuvers') or [None]*13
 n_runs = len(runs) if isinstance(runs, list) else 1
 w = int(sys.argv[2]) if sys.argv[2] else int(cfg.get('numWorkers', 1))
+sm = 'rapid-accelerator' if sys.argv[4] == '1' else str(cfg.get('simulationMode', 'normal'))
 fr = cfg.get('useFastRestart', True)
 lm = cfg.get('lowMemoryMode', True)
 zp = False if sys.argv[3] == '1' else cfg.get('createZip', True)
 mv = cfg.get('matVersion', '-v7')
-print(f"{w}|{n_runs} run(s) | workers={w} | fastRestart={fr} | lowMem={lm} | mat={mv} | zip={zp}")
+print(f"{w}|{sm}|{n_runs} run(s) | workers={w} | mode={sm} | fastRestart={fr} | lowMem={lm} | mat={mv} | zip={zp}")
 PY
 )"
     if [[ -n "$BATCH_META" ]]; then
         EFF_W="${BATCH_META%%|*}"
-        BATCH_LINE="${BATCH_META#*|}"
+        REST_META="${BATCH_META#*|}"
+        EFF_MODE="${REST_META%%|*}"
+        BATCH_LINE="${REST_META#*|}"
     fi
 fi
 
@@ -225,35 +244,41 @@ if [[ -n "$CONFIG_PATH" ]]; then
     echo "  Config  : $CONFIG_PATH"
     [[ -n "$BATCH_LINE" ]] && echo "  ${C_CYAN}Batch   : $BATCH_LINE${C_RST}"
 else
-    echo "  ${C_CYAN}Config  : default_config (13 maneuvers) | workers=$EFF_W${C_RST}"
+    echo "  ${C_CYAN}Config  : default_config (13 maneuvers) | workers=$EFF_W | mode=$EFF_MODE${C_RST}"
 fi
-if awk -v f="$FREE_GB" -v w="$EFF_W" 'BEGIN {exit !(f < (1.5 + w * 4.5))}'; then
-    NEED_GB="$(awk -v w="$EFF_W" 'BEGIN {printf "%.1f", 1.5 + w * 4.5}')"
-    echo "  ${C_YEL}[WARN]  : Available RAM (${FREE_GB} GB) is below typical peak (~${NEED_GB} GB for ${EFF_W}w).${C_RST}"
+PER_W_GB="4.5"
+[[ "$EFF_MODE" == *rapid* ]] && PER_W_GB="3.5"
+if awk -v f="$FREE_GB" -v w="$EFF_W" -v pw="$PER_W_GB" 'BEGIN {exit !(f < (1.5 + w * pw))}'; then
+    NEED_GB="$(awk -v w="$EFF_W" -v pw="$PER_W_GB" 'BEGIN {printf "%.1f", 1.5 + w * pw}')"
+    echo "  ${C_YEL}[WARN]  : Available RAM (${FREE_GB} GB) is below typical peak (~${NEED_GB} GB for ${EFF_W}w ${EFF_MODE}). Staggering/guards active.${C_RST}"
 else
     echo "  ${C_GRN}Memory  : OK (sufficient available RAM headroom for launch)${C_RST}"
 fi
 echo "${C_DIM}============================================================================${C_RST}"
 echo ""
 
-# Build MATLAB command with optional --workers / --no-zip / --clean-cache overrides
+# Build MATLAB command with optional CLI overrides
 if [[ -n "$CONFIG_PATH" ]]; then
     MATLAB_CFG="${CONFIG_PATH//\'/\'\'}"
-    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 || "$CLEAN_CACHE" -eq 1 ]]; then
+    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 || "$CLEAN_CACHE" -eq 1 || "$RAPID_OVR" -eq 1 || "$REBUILD_RAPID" -eq 1 ]]; then
         MATLAB_CMD="cfg = jsondecode(fileread('${MATLAB_CFG}'));"
         [[ -n "$WORKERS_OVR" ]] && MATLAB_CMD="${MATLAB_CMD} cfg.numWorkers = ${WORKERS_OVR};"
         [[ "$NO_ZIP" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.createZip = false;"
         [[ "$CLEAN_CACHE" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.cleanWorkerCache = true;"
+        [[ "$RAPID_OVR" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.simulationMode = 'rapid-accelerator';"
+        [[ "$REBUILD_RAPID" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.rebuildRapidTarget = true;"
         MATLAB_CMD="${MATLAB_CMD} sm_car_batch_sim(cfg);"
     else
         MATLAB_CMD="sm_car_batch_sim('${MATLAB_CFG}');"
     fi
 else
-    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 || "$CLEAN_CACHE" -eq 1 ]]; then
+    if [[ -n "$WORKERS_OVR" || "$NO_ZIP" -eq 1 || "$CLEAN_CACHE" -eq 1 || "$RAPID_OVR" -eq 1 || "$REBUILD_RAPID" -eq 1 ]]; then
         MATLAB_CMD="cfg = struct();"
         [[ -n "$WORKERS_OVR" ]] && MATLAB_CMD="${MATLAB_CMD} cfg.numWorkers = ${WORKERS_OVR};"
         [[ "$NO_ZIP" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.createZip = false;"
         [[ "$CLEAN_CACHE" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.cleanWorkerCache = true;"
+        [[ "$RAPID_OVR" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.simulationMode = 'rapid-accelerator';"
+        [[ "$REBUILD_RAPID" -eq 1 ]] && MATLAB_CMD="${MATLAB_CMD} cfg.rebuildRapidTarget = true;"
         MATLAB_CMD="${MATLAB_CMD} sm_car_batch_sim(cfg);"
     else
         MATLAB_CMD="sm_car_batch_sim();"

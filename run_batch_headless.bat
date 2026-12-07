@@ -12,7 +12,9 @@ REM      run_batch_headless.bat [batch_config.json | --default] [options]
 REM
 REM Options:
 REM   --default         Run default sm_car_batch_sim() batch without prompt
-REM   --workers N       Override cfg.numWorkers (e.g. --workers 2)
+REM   --workers N       Override cfg.numWorkers (e.g. --workers 2 or 3 for rapid)
+REM   --rapid           Override cfg.simulationMode = 'rapid-accelerator'
+REM   --rebuild-rapid   Override cfg.rebuildRapidTarget = true
 REM   --no-zip          Override cfg.createZip = false
 REM   --clean-cache     Wipe unlocked persistent worker cache slots before launch
 REM   --log <file>      Tee console output to a log file
@@ -31,6 +33,8 @@ set "NO_PAUSE=0"
 set "NO_COLOR_FLAG=0"
 set "NO_ZIP=0"
 set "CLEAN_CACHE=0"
+set "RAPID_OVR=0"
+set "REBUILD_RAPID=0"
 set "WORKERS_OVR="
 set "LOG_FILE="
 
@@ -60,6 +64,16 @@ if /I "%~1"=="--no-zip" (
 )
 if /I "%~1"=="--clean-cache" (
     set "CLEAN_CACHE=1"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--rapid" (
+    set "RAPID_OVR=1"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--rebuild-rapid" (
+    set "REBUILD_RAPID=1"
     shift
     goto parse_args
 )
@@ -96,7 +110,9 @@ echo Usage: run_batch_headless.bat [batch_config.json ^| --default] [options]
 echo.
 echo Options:
 echo   --default         Run default sm_car_batch_sim^(^) batch without prompting
-echo   --workers N       Override cfg.numWorkers ^(1=serial, 2=recommended on 16 GB^)
+echo   --workers N       Override cfg.numWorkers ^(1=serial, 2=Normal 16 GB, 3=Rapid 16 GB^)
+echo   --rapid           Enable Rapid Accelerator mode ^(cached compiled target^)
+echo   --rebuild-rapid   Force rebuild of cached Rapid Accelerator target^(s^)
 echo   --no-zip          Skip creating the final .zip archive
 echo   --clean-cache     Wipe unlocked persistent worker cache slots before launch
 echo   --log ^<file^>      Tee live output to ^<file^> as well as the terminal
@@ -180,6 +196,7 @@ REM Pre-flight system & JSON dashboard (instant, colorized when BATCH_TUI_COLOR=
 set "PS_CFG=!CONFIG_PATH!"
 set "PS_WOVR=!WORKERS_OVR!"
 set "PS_NOZIP=!NO_ZIP!"
+set "PS_RAPID=!RAPID_OVR!"
 set "PS_MATLAB=!MATLAB_EXE!"
 set "PS_ROOT=!ROOT_DIR!"
 powershell -NoProfile -Command ^
@@ -193,36 +210,41 @@ powershell -NoProfile -Command ^
     "Out ('  Host    : {0} | CPU: {1}c/{2}t | RAM: {3} / {4} GB free' -f $env:COMPUTERNAME, $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors, $freeGB, $totGB) 'Gray'; " ^
     "Out ('  Project : {0}' -f $env:PS_ROOT) 'DarkGray'; " ^
     "Out ('  MATLAB  : {0}' -f $env:PS_MATLAB) 'DarkGray'; " ^
-    "$effW = 1; " ^
+    "$effW = 1; $simM = 'normal'; " ^
     "if ($env:PS_CFG) { " ^
     "  Out ('  Config  : {0}' -f $env:PS_CFG) 'White'; " ^
     "  try { " ^
     "    $j = Get-Content -Raw -Path $env:PS_CFG | ConvertFrom-Json; " ^
     "    $nRuns = if ($j.runs) { @($j.runs).Count } elseif ($j.maneuvers) { @($j.maneuvers).Count } else { 13 }; " ^
     "    $effW = if ($env:PS_WOVR) { [int]$env:PS_WOVR } elseif ($j.numWorkers) { [int]$j.numWorkers } else { 1 }; " ^
+    "    $simM = if ($env:PS_RAPID -eq '1') { 'rapid-accelerator' } elseif ($j.simulationMode) { [string]$j.simulationMode } else { 'normal' }; " ^
     "    $fr = if ($null -ne $j.useFastRestart) { $j.useFastRestart } else { $true }; " ^
     "    $lm = if ($null -ne $j.lowMemoryMode) { $j.lowMemoryMode } else { $true }; " ^
     "    $zp = if ($env:PS_NOZIP -eq '1') { $false } elseif ($null -ne $j.createZip) { $j.createZip } else { $true }; " ^
     "    $mv = if ($j.matVersion) { $j.matVersion } else { '-v7' }; " ^
-    "    Out ('  Batch   : {0} run(s) | workers={1} | fastRestart={2} | lowMem={3} | mat={4} | zip={5}' -f $nRuns, $effW, $fr, $lm, $mv, $zp) 'Cyan'; " ^
+    "    Out ('  Batch   : {0} run(s) | workers={1} | mode={2} | fastRestart={3} | lowMem={4} | mat={5} | zip={6}' -f $nRuns, $effW, $simM, $fr, $lm, $mv, $zp) 'Cyan'; " ^
     "  } catch { Out '  Batch   : (could not pre-parse JSON; MATLAB will validate)' 'Yellow' } " ^
     "} else { " ^
     "  if ($env:PS_WOVR) { $effW = [int]$env:PS_WOVR }; " ^
-    "  Out ('  Config  : default_config (13 maneuvers) | workers={0}' -f $effW) 'Cyan'; " ^
+    "  if ($env:PS_RAPID -eq '1') { $simM = 'rapid-accelerator' }; " ^
+    "  Out ('  Config  : default_config (13 maneuvers) | workers={0} | mode={1}' -f $effW, $simM) 'Cyan'; " ^
     "} " ^
-    "$needGB = 1.5 + ($effW * 4.5); " ^
+    "$perW = if ($simM -match 'rapid') { 3.5 } else { 4.5 }; " ^
+    "$needGB = 1.5 + ($effW * $perW); " ^
     "if ($freeGB -lt $needGB) { " ^
-    "  Out ('  [WARN]  : Free RAM ({0} GB) is below typical peak (~{1:N1} GB for {2}w). Close browsers/MATLAB UI for best stability.' -f $freeGB, $needGB, $effW) 'Yellow'; " ^
+    "  Out ('  [WARN]  : Free RAM ({0} GB) is below typical peak (~{1:N1} GB for {2}w {3}). Staggering/guards active; close heavy apps.' -f $freeGB, $needGB, $effW, $simM) 'Yellow'; " ^
     "} else { " ^
     "  Out '  Memory  : OK (sufficient free RAM headroom for launch)' 'Green'; " ^
     "} " ^
     "Out '============================================================================' 'DarkGray'; Write-Host ''"
 
-REM Build MATLAB invocation (applying optional --workers / --no-zip / --clean-cache overrides)
+REM Build MATLAB invocation (applying optional CLI overrides)
 set "HAS_OVR=0"
 if defined WORKERS_OVR set "HAS_OVR=1"
 if "%NO_ZIP%"=="1" set "HAS_OVR=1"
 if "%CLEAN_CACHE%"=="1" set "HAS_OVR=1"
+if "%RAPID_OVR%"=="1" set "HAS_OVR=1"
+if "%REBUILD_RAPID%"=="1" set "HAS_OVR=1"
 
 if defined CONFIG_PATH (
     set "MATLAB_CFG=!CONFIG_PATH:'=''!"
@@ -231,6 +253,8 @@ if defined CONFIG_PATH (
         if defined WORKERS_OVR set "MATLAB_CMD=!MATLAB_CMD! cfg.numWorkers = !WORKERS_OVR!;"
         if "%NO_ZIP%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.createZip = false;"
         if "%CLEAN_CACHE%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.cleanWorkerCache = true;"
+        if "%RAPID_OVR%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.simulationMode = 'rapid-accelerator';"
+        if "%REBUILD_RAPID%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.rebuildRapidTarget = true;"
         set "MATLAB_CMD=!MATLAB_CMD! sm_car_batch_sim(cfg);"
     ) else (
         set "MATLAB_CMD=sm_car_batch_sim('!MATLAB_CFG!');"
@@ -241,6 +265,8 @@ if defined CONFIG_PATH (
         if defined WORKERS_OVR set "MATLAB_CMD=!MATLAB_CMD! cfg.numWorkers = !WORKERS_OVR!;"
         if "%NO_ZIP%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.createZip = false;"
         if "%CLEAN_CACHE%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.cleanWorkerCache = true;"
+        if "%RAPID_OVR%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.simulationMode = 'rapid-accelerator';"
+        if "%REBUILD_RAPID%"=="1" set "MATLAB_CMD=!MATLAB_CMD! cfg.rebuildRapidTarget = true;"
         set "MATLAB_CMD=!MATLAB_CMD! sm_car_batch_sim(cfg);"
     ) else (
         set "MATLAB_CMD=sm_car_batch_sim();"

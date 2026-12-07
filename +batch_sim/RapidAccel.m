@@ -1,0 +1,1180 @@
+classdef RapidAccel
+%BATCH_SIM.RAPIDACCEL Rapid Accelerator target cache, RTP mapping & zero-rebuild patching.
+%   Manages persistent compiled Rapid Accelerator targets under
+%   work/rapid_targets/<key>/ keyed by structural model state (maneuver, tire
+%   class, controller mode, trajectory args, vehicle preset, MATLAB release,
+%   compiler, and sm_car.slx fingerprint).
+%
+%   Key capabilities:
+%     - Isolated 1-worker process-pool cold builds on cache miss (zero client
+%       RAM bloat and avoids R2026b client model-close shutdown hangs).
+%     - Dynamic parsing of <mdl>_targ_data_map.m + baseline cross-checks against
+%       build_rtp.mat (zero hardcoded RTP indices; supports muScale across all 8
+%       MuScalingbyPosition_*_in/*_out params and mapped Control.TrqVec tvParams).
+%     - Runtime-only master cache (~138 MB/target) & fast per-slot worker sync
+%       into work/par_worker_slot_<id>/rapid/<key>/ (~0.25 s, non-destructive to
+%       Normal-mode worker caches).
+%     - Safe automatic fallback to Normal + FastRestart for structurally
+%       incompatible runs (mass tweaks, custom hooks, unmapped tvParams, or
+%       missing C compiler when cfg.rapidFallbackToNormal == true).
+
+    methods (Static)
+        function tf = isRapidMode(cfg)
+            tf = isstruct(cfg) && isfield(cfg, 'simulationMode') && ...
+                strcmpi(strtrim(char(cfg.simulationMode)), 'rapid-accelerator');
+        end
+
+        function [ok, shortName, fullName] = checkCompiler()
+            ok = false;
+            shortName = 'unknown';
+            fullName  = '';
+            try
+                cc = mex.getCompilerConfigurations('C', 'Selected');
+                if isempty(cc)
+                    cc = mex.getCompilerConfigurations('C', 'Installed');
+                end
+                if ~isempty(cc)
+                    c1 = cc(1);
+                    ok = true;
+                    if isprop(c1, 'ShortName') && ~isempty(c1.ShortName)
+                        shortName = char(c1.ShortName);
+                    end
+                    if isprop(c1, 'Name') && ~isempty(c1.Name)
+                        fullName = char(c1.Name);
+                    else
+                        fullName = shortName;
+                    end
+                end
+            catch
+                ok = false;
+            end
+        end
+
+        function cacheRoot = resolveCacheRoot(projectRoot, cfg)
+            if isfield(cfg, 'rapidTargetCacheDir') && ~isempty(strtrim(char(cfg.rapidTargetCacheDir)))
+                cacheRoot = char(cfg.rapidTargetCacheDir);
+            else
+                cacheRoot = fullfile(projectRoot, 'work', 'rapid_targets');
+            end
+        end
+
+        function [execGroups, rapidSummary] = ensureMasterTargets( ...
+                projectRoot, mdl, execGroups, baseline, cfg, effWorkers, workerEnv, tracker)
+            % Inspect Rapid-eligible groups, reuse cached targets, build missing
+            % targets in an isolated 1-worker process pool (for effWorkers > 1),
+            % and attach verified rapidTarget metadata to each Rapid-eligible group.
+            rapidSummary = struct( ...
+                'enabled', false, 'uniqueTargets', 0, 'cacheHits', 0, ...
+                'builtTargets', 0, 'fallbackGroups', 0, 'compiler', '');
+
+            if ~batch_sim.RapidAccel.isRapidMode(cfg)
+                return;
+            end
+
+            [hasComp, compShort, compFull] = batch_sim.RapidAccel.checkCompiler();
+            rapidSummary.compiler = compFull;
+            if ~hasComp
+                msg = ['No C compiler configured for MATLAB mex (required for Rapid Accelerator). ' ...
+                       'Run "mex -setup C" to configure MSVC/GCC/MinGW.'];
+                if cfg.rapidFallbackToNormal
+                    fprintf('[rapid] WARN: %s Falling back to Normal + FastRestart.\n', msg);
+                    for g = 1:numel(execGroups)
+                        execGroups{g}.useRapidAccel = false;
+                        execGroups{g}.rapidTarget   = [];
+                    end
+                    rapidSummary.fallbackGroups = numel(execGroups);
+                    return;
+                else
+                    error('sm_car_batch_sim:NoCCompiler', '%s', msg);
+                end
+            end
+
+            cacheRoot = batch_sim.RapidAccel.resolveCacheRoot(projectRoot, cfg);
+            if exist(cacheRoot, 'dir') ~= 7
+                mkdir(cacheRoot);
+            end
+            batch_sim.RapidAccel.cleanupStaleStaging(cacheRoot);
+
+            rapidSummary.enabled = true;
+            slxFingerprint = batch_sim.RapidAccel.computeModelFingerprint(projectRoot, mdl);
+            forceRebuild   = isfield(cfg, 'rebuildRapidTarget') && logical(cfg.rebuildRapidTarget);
+
+            % Map unique structural keys -> target descriptors
+            targetMap   = containers.Map('KeyType', 'char', 'ValueType', 'any');
+            orderedKeys = {};
+            groupKeyMap = cell(numel(execGroups), 1);
+
+            for g = 1:numel(execGroups)
+                grp = execGroups{g};
+                grp.useRapidAccel = false;
+                grp.rapidTarget   = [];
+
+                if ~isfield(grp, 'allowRapidAccel') || ~grp.allowRapidAccel
+                    rapidSummary.fallbackGroups = rapidSummary.fallbackGroups + 1;
+                    execGroups{g} = grp;
+                    continue;
+                end
+
+                sampleRun = grp.runs{1};
+                [tKey, fpStruct] = batch_sim.RapidAccel.computeTargetKey( ...
+                    mdl, sampleRun, baseline, cfg, compShort, slxFingerprint);
+                groupKeyMap{g} = tKey;
+
+                if ~isKey(targetMap, tKey)
+                    [isHit, cachedMeta] = batch_sim.RapidAccel.inspectCachedTarget( ...
+                        cacheRoot, tKey, mdl, forceRebuild);
+                    entry = struct( ...
+                        'targetKey',   tKey, ...
+                        'fingerprint', fpStruct, ...
+                        'sampleRun',   sampleRun, ...
+                        'isCacheHit',  isHit, ...
+                        'meta',        cachedMeta);
+                    targetMap(tKey) = entry;
+                    orderedKeys{end+1} = tKey; %#ok<AGROW>
+                end
+                execGroups{g} = grp;
+            end
+
+            nUnique = numel(orderedKeys);
+            rapidSummary.uniqueTargets = nUnique;
+            if nUnique == 0
+                fprintf('[rapid] No structurally Rapid-eligible groups (all runs use mass/custom hooks -> Normal mode).\n');
+                return;
+            end
+
+            missingKeys = {};
+            for k = 1:nUnique
+                e = targetMap(orderedKeys{k});
+                if e.isCacheHit
+                    rapidSummary.cacheHits = rapidSummary.cacheHits + 1;
+                else
+                    missingKeys{end+1} = orderedKeys{k}; %#ok<AGROW>
+                end
+            end
+
+            fprintf('[rapid] Compiler: %s | Targets: %d unique (%d cached, %d to build)\n', ...
+                compFull, nUnique, rapidSummary.cacheHits, numel(missingKeys));
+
+            % Build missing targets (isolated 1-worker pool when parallel to avoid client RAM bloat!)
+            if ~isempty(missingKeys)
+                builtMetas = batch_sim.RapidAccel.buildMissingTargets( ...
+                    projectRoot, mdl, cacheRoot, targetMap, missingKeys, ...
+                    baseline, cfg, effWorkers, workerEnv, tracker);
+                for k = 1:numel(missingKeys)
+                    mk = missingKeys{k};
+                    e = targetMap(mk);
+                    if isstruct(builtMetas{k}) && isfield(builtMetas{k}, 'valid') && builtMetas{k}.valid
+                        e.meta = builtMetas{k};
+                        e.isCacheHit = false;
+                        targetMap(mk) = e;
+                        rapidSummary.builtTargets = rapidSummary.builtTargets + 1;
+                    else
+                        e.meta = [];
+                        targetMap(mk) = e;
+                    end
+                end
+            end
+
+            % Attach verified target metadata to groups & validate per-run RTP parameter coverage
+            newGroups = {};
+            for g = 1:numel(execGroups)
+                grp = execGroups{g};
+                tKey = groupKeyMap{g};
+                if isempty(tKey) || ~isKey(targetMap, tKey)
+                    newGroups{end+1} = grp; %#ok<AGROW>
+                    continue;
+                end
+
+                entry = targetMap(tKey);
+                if isempty(entry.meta)
+                    if cfg.rapidFallbackToNormal
+                        fprintf('[rapid] WARN: Target "%s" unavailable -- falling back group G%d to Normal+FR.\n', tKey, g);
+                        grp.useRapidAccel = false;
+                        grp.rapidTarget   = [];
+                        rapidSummary.fallbackGroups = rapidSummary.fallbackGroups + 1;
+                        newGroups{end+1} = grp; %#ok<AGROW>
+                        continue;
+                    else
+                        error('sm_car_batch_sim:RapidTargetBuildFailed', ...
+                            'Failed to prepare Rapid Accelerator target "%s".', tKey);
+                    end
+                end
+
+                % Partition runs in this group by RTP parameter compatibility
+                compatMask = true(1, numel(grp.runs));
+                incompatReasons = cell(1, numel(grp.runs));
+                for rIdx = 1:numel(grp.runs)
+                    [okRun, reason] = batch_sim.RapidAccel.canRunSpecUseRapid(grp.runs{rIdx}, entry.meta);
+                    compatMask(rIdx) = okRun;
+                    incompatReasons{rIdx} = reason;
+                end
+
+                if all(compatMask)
+                    grp.useRapidAccel = true;
+                    grp.rapidTarget   = entry.meta;
+                    newGroups{end+1}  = grp; %#ok<AGROW>
+                elseif ~cfg.rapidFallbackToNormal
+                    badIdx = find(~compatMask, 1);
+                    error('sm_car_batch_sim:RapidUnmappedParam', ...
+                        'Run #%d (%s) cannot use Rapid Accelerator: %s', ...
+                        grp.indices(badIdx), grp.runs{badIdx}.tag, incompatReasons{badIdx});
+                else
+                    % Split compatible runs (Rapid) from incompatible runs (Normal+FR fallback)
+                    if any(compatMask)
+                        gRapid = grp;
+                        gRapid.indices       = grp.indices(compatMask);
+                        gRapid.runs          = grp.runs(compatMask);
+                        gRapid.useRapidAccel = true;
+                        gRapid.rapidTarget   = entry.meta;
+                        newGroups{end+1}     = gRapid; %#ok<AGROW>
+                    end
+                    badIdxList = find(~compatMask);
+                    fprintf('[rapid] WARN: %d run(s) in group G%d require Normal+FR fallback (%s).\n', ...
+                        numel(badIdxList), g, incompatReasons{badIdxList(1)});
+                    gNorm = grp;
+                    gNorm.indices          = grp.indices(~compatMask);
+                    gNorm.runs             = grp.runs(~compatMask);
+                    gNorm.allowFastRestart = numel(gNorm.indices) > 1;
+                    gNorm.allowRapidAccel  = false;
+                    gNorm.useRapidAccel    = false;
+                    gNorm.rapidTarget      = [];
+                    rapidSummary.fallbackGroups = rapidSummary.fallbackGroups + 1;
+                    newGroups{end+1}       = gNorm; %#ok<AGROW>
+                end
+            end
+            execGroups = newGroups(:);
+        end
+
+        function meta = buildTargetInCurrentProcess( ...
+                projectRoot, mdl, cacheRoot, targetKey, fpStruct, sampleRunSpec, baseline, cfg, progressSink, workerLabel)
+            % Builds a Rapid Accelerator master target cleanly inside the current
+            % MATLAB process (called either directly in serial mode or inside an
+            % isolated 1-worker parpool process).
+            if nargin < 9,  progressSink = [];    end
+            if nargin < 10, workerLabel  = '[RB]'; end
+
+            tAll = tic;
+            pidVal = batch_sim.RapidAccel.currentPid();
+            stageDir  = fullfile(cacheRoot, sprintf('%s.building_%d', targetKey, round(pidVal)));
+            targetDir = fullfile(cacheRoot, targetKey);
+            lockDir   = fullfile(cacheRoot, [targetKey '.build_lock']);
+
+            if exist(cacheRoot, 'dir') ~= 7
+                mkdir(cacheRoot);
+            end
+
+            % Acquire per-target build lock so concurrent sessions never collide
+            batch_sim.RapidAccel.acquireBuildLock(lockDir, pidVal);
+            lockGuard = onCleanup(@() batch_sim.RapidAccel.releaseDirSafe(lockDir)); %#ok<NASGU>
+
+            % Re-check cache after acquiring lock (another session may have just finished it)
+            forceRebuild = isfield(cfg, 'rebuildRapidTarget') && logical(cfg.rebuildRapidTarget);
+            [isHit, cachedMeta] = batch_sim.RapidAccel.inspectCachedTarget(cacheRoot, targetKey, mdl, forceRebuild);
+            if isHit
+                meta = cachedMeta;
+                return;
+            end
+
+            if exist(stageDir, 'dir') == 7
+                rmdir(stageDir, 's');
+            end
+            mkdir(stageDir);
+            stageGuard = onCleanup(@() batch_sim.RapidAccel.releaseDirSafe(stageDir)); %#ok<NASGU>
+
+            origFgc = Simulink.fileGenControl('getConfig');
+            fgcGuard = onCleanup(@() batch_sim.RapidAccel.restoreFileGenControl(origFgc)); %#ok<NASGU>
+            Simulink.fileGenControl('set', ...
+                'CacheFolder', stageDir, ...
+                'CodeGenFolder', stageDir, ...
+                'createDir', true);
+
+            batch_sim.Progress.emit(progressSink, struct( ...
+                'type', 'rapid_build_start', 'workerLabel', workerLabel, ...
+                'targetKey', targetKey, ...
+                'message', sprintf('Building Rapid Accelerator target "%s" (%s | %s | %s)...', ...
+                    targetKey, fpStruct.maneuver, fpStruct.tireClass, fpStruct.controllerMode), ...
+                'mem', batch_sim.BatchLog.sampleMemory()));
+
+            % Load model and configure clean structural-only baseline state
+            batch_sim.Workspace.prepareModel(mdl, cfg);
+            batch_sim.Workspace.disableFastRestart(mdl);
+            batch_sim.Workspace.restoreBaseline(mdl, baseline);
+
+            buildSpec = batch_sim.RapidAccel.makeStructuralBuildSpec(sampleRunSpec);
+            [cfgMode, cfgNote] = batch_sim.Maneuvers.configure(mdl, buildSpec, cfg.enableFallbackManeuvers);
+            if strcmp(cfgMode, 'skipped')
+                error('sm_car_batch_sim:RapidManeuverSkipped', ...
+                    'Cannot build Rapid Accelerator target for skipped maneuver "%s": %s', ...
+                    sampleRunSpec.maneuver, cfgNote);
+            end
+            defaultStopTime = char(get_param(mdl, 'StopTime'));
+            batch_sim.Tweaks.applyAll(mdl, buildSpec, baseline);
+
+            % Capture numeric baseline MuScaling values from the configured model
+            baseMuVals = ones(1, 8);
+            muBlk = batch_sim.Tweaks.findMuScalingBlock(mdl);
+            if ~isempty(muBlk)
+                muNames = {'muFL_in','muFL_out','muFR_in','muFR_out','muRL_in','muRL_out','muRR_in','muRR_out'};
+                for k = 1:8
+                    v = str2double(get_param(muBlk, muNames{k}));
+                    if ~isnan(v)
+                        baseMuVals(k) = v;
+                    end
+                end
+            end
+
+            % Suppress high-frequency build warnings cleanly
+            if cfg.suppressSimWarnings
+                prevWarn = warning('off', 'all');
+                warnGuard = onCleanup(@() warning(prevWarn)); %#ok<NASGU>
+            end
+
+            tBuild = tic;
+            Simulink.BlockDiagram.buildRapidAcceleratorTarget(mdl);
+            buildWall = toc(tBuild);
+
+            raccelDir  = fullfile(stageDir, 'slprj', 'raccel', mdl);
+            rtpMatPath = fullfile(raccelDir, 'build_rtp.mat');
+            if exist(rtpMatPath, 'file') ~= 2
+                error('sm_car_batch_sim:RapidMissingRtp', ...
+                    'Rapid Accelerator build did not produce build_rtp.mat in %s.', raccelDir);
+            end
+            rtpBakPath = fullfile(raccelDir, 'build_rtp_bak.mat');
+            copyfile(rtpMatPath, rtpBakPath);
+
+            % Dynamically extract & verify RTP parameter indices (muScale + tvParams)
+            rtpMap = batch_sim.RapidAccel.extractRtpMap(raccelDir, mdl, baseline, baseMuVals);
+
+            % Copy runtime-only subset (~138 MB) into clean temp target dir & atomically swap
+            publishTmp = fullfile(cacheRoot, sprintf('%s.publish_%d', targetKey, round(pidVal)));
+            if exist(publishTmp, 'dir') == 7
+                rmdir(publishTmp, 's');
+            end
+            pubGuard = onCleanup(@() batch_sim.RapidAccel.releaseDirSafe(publishTmp)); %#ok<NASGU>
+
+            runtimeBytes = batch_sim.RapidAccel.copyRuntimeSubset(stageDir, publishTmp, mdl);
+            buildId = sprintf('%s_%d', char(datetime('now', 'Format', 'yyyyMMdd_HHmmss')), round(pidVal));
+
+            meta = struct();
+            meta.valid           = true;
+            meta.targetKey       = targetKey;
+            meta.buildId         = buildId;
+            meta.targetDir       = targetDir;
+            meta.modelName       = char(mdl);
+            meta.matlabRelease   = ['R' version('-release')];
+            meta.arch            = computer;
+            meta.builtAt         = char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss'));
+            meta.buildWall_s     = round(buildWall, 2);
+            meta.totalWall_s     = round(toc(tAll), 2);
+            meta.runtimeSizeMB   = round(runtimeBytes / (1024^2), 2);
+            meta.defaultStopTime = defaultStopTime;
+            meta.configMode      = cfgMode;
+            meta.configNote      = cfgNote;
+            meta.fingerprint     = fpStruct;
+            meta.rtpMap          = rtpMap;
+
+            batch_sim.RapidAccel.writeJsonSafe(fullfile(publishTmp, 'rapid_meta.json'), meta);
+
+            % Atomic replacement of targetDir
+            if exist(targetDir, 'dir') == 7
+                rmdir(targetDir, 's');
+            end
+            movefile(publishTmp, targetDir);
+
+            muStatus = 'not-mapped';
+            if rtpMap.muScaling.valid
+                muStatus = sprintf('mu=%d:%d', rtpMap.muScaling.valIndices(1), rtpMap.muScaling.valIndices(end));
+            end
+            tvCount = numel(fieldnames(rtpMap.tvParams));
+            batch_sim.Progress.emit(progressSink, struct( ...
+                'type', 'rapid_build_done', 'workerLabel', workerLabel, ...
+                'targetKey', targetKey, 'buildWall_s', buildWall, ...
+                'runtimeSizeMB', meta.runtimeSizeMB, ...
+                'message', sprintf('Rapid target "%s" ready in %.1f s (%.1f MB runtime | %s | tvParams=%d)', ...
+                    targetKey, buildWall, meta.runtimeSizeMB, muStatus, tvCount), ...
+                'mem', batch_sim.BatchLog.sampleMemory()));
+        end
+
+        function rapidSlotDir = seedWorkerRapidSlot(baseCacheDir, mdl, rapidMeta)
+            % Syncs the master Rapid Accelerator runtime subset into an isolated
+            % subfolder under the worker's exclusive cache dir (never colliding
+            % with Normal-mode slxc/slprj caches).
+            rapidSlotDir = fullfile(baseCacheDir, 'rapid', rapidMeta.targetKey);
+            stampPath    = fullfile(rapidSlotDir, 'synced_build_id.txt');
+            raccelDir    = fullfile(rapidSlotDir, 'slprj', 'raccel', mdl);
+            rtpBakPath   = fullfile(raccelDir, 'build_rtp_bak.mat');
+
+            alreadySynced = false;
+            if exist(stampPath, 'file') == 2 && exist(rtpBakPath, 'file') == 2 && ...
+                    batch_sim.RapidAccel.hasCompiledBinary(raccelDir, mdl)
+                try
+                    curId = strtrim(fileread(stampPath));
+                    alreadySynced = strcmp(curId, char(rapidMeta.buildId));
+                catch
+                    alreadySynced = false;
+                end
+            end
+
+            if alreadySynced
+                return;
+            end
+
+            if exist(rapidSlotDir, 'dir') == 7
+                rmdir(rapidSlotDir, 's');
+            end
+            batch_sim.RapidAccel.copyRuntimeSubset(rapidMeta.targetDir, rapidSlotDir, mdl);
+
+            fid = fopen(stampPath, 'w');
+            if fid ~= -1
+                fprintf(fid, '%s\n', char(rapidMeta.buildId));
+                fclose(fid);
+            end
+        end
+
+        function tweaksDesc = patchBuildRtp(rapidSlotDir, mdl, rapidMeta, runSpec)
+            % Patches the worker's isolated build_rtp.mat from pristine build_rtp_bak.mat
+            % for runSpec.muScale and runSpec.tvParams.
+            raccelDir   = fullfile(rapidSlotDir, 'slprj', 'raccel', mdl);
+            rtpBakPath  = fullfile(raccelDir, 'build_rtp_bak.mat');
+            rtpLivePath = fullfile(raccelDir, 'build_rtp.mat');
+
+            if exist(rtpBakPath, 'file') ~= 2
+                error('sm_car_batch_sim:RapidMissingBackupRtp', ...
+                    'Missing pristine backup RTP file: %s', rtpBakPath);
+            end
+
+            S = load(rtpBakPath, '-mat');
+            rtpMap = rapidMeta.rtpMap;
+            isNested = isfield(rtpMap, 'rootField') && strcmp(char(rtpMap.rootField), 'rtp.parameters');
+            if isNested
+                params = S.rtp.parameters;
+            else
+                params = S.parameters;
+            end
+
+            parts = {};
+
+            % 1) Patch muScale across all 8 MuScalingbyPosition *_in / *_out params
+            if ~isempty(runSpec.muScale)
+                muVec = double(runSpec.muScale);
+                if isscalar(muVec)
+                    muVec = repmat(muVec, 1, 4);
+                elseif numel(muVec) ~= 4
+                    error('sm_car_batch_sim:InvalidMuScale', ...
+                        'muScale must be a scalar or 4-element [FL FR RL RR] vector.');
+                end
+                if ~isfield(rtpMap, 'muScaling') || ~logical(rtpMap.muScaling.valid)
+                    error('sm_car_batch_sim:RapidUnmappedParam', ...
+                        'MuScalingbyPosition indices were not mapped in Rapid target "%s".', rapidMeta.targetKey);
+                end
+                pIdx = double(rtpMap.muScaling.paramIdx);
+                vIdx = double(rtpMap.muScaling.valIndices(:)');
+                % Order matches extractRtpMap: [FL_in, FL_out, FR_in, FR_out, RL_in, RL_out, RR_in, RR_out]
+                mu8 = [muVec(1), muVec(1), muVec(2), muVec(2), muVec(3), muVec(3), muVec(4), muVec(4)];
+                params(pIdx).values(vIdx) = mu8;
+
+                if all(muVec == muVec(1))
+                    parts{end+1} = sprintf('mu=%.3g', muVec(1)); %#ok<AGROW>
+                else
+                    parts{end+1} = sprintf('mu=[%.2g,%.2g,%.2g,%.2g]', muVec); %#ok<AGROW>
+                end
+            end
+
+            % 2) Patch mapped Control.TrqVec tvParams
+            if isstruct(runSpec.tvParams) && ~isempty(fieldnames(runSpec.tvParams))
+                tvFields = fieldnames(runSpec.tvParams);
+                for k = 1:numel(tvFields)
+                    fn = tvFields{k};
+                    if ~isfield(rtpMap, 'tvParams') || ~isstruct(rtpMap.tvParams) || ~isfield(rtpMap.tvParams, fn)
+                        error('sm_car_batch_sim:RapidUnmappedParam', ...
+                            'tvParams.%s is not mapped in Rapid target "%s".', fn, rapidMeta.targetKey);
+                    end
+                    spec = rtpMap.tvParams.(fn);
+                    newVal = double(runSpec.tvParams.(fn));
+                    if isstruct(spec) && isfield(spec, 'entries')
+                        entries = spec.entries;
+                    else
+                        entries = spec;
+                    end
+                    for e = 1:numel(entries)
+                        ent = entries(e);
+                        pIdx = double(ent.paramIdx);
+                        vIdx = double(ent.valIndices(:)');
+                        if numel(newVal) ~= numel(vIdx)
+                            error('sm_car_batch_sim:RapidParamSizeMismatch', ...
+                                'tvParams.%s size (%d) does not match compiled RTP size (%d).', ...
+                                fn, numel(newVal), numel(vIdx));
+                        end
+                        params(pIdx).values(vIdx) = newVal(:)';
+                    end
+                end
+                parts{end+1} = sprintf('tvParams(%s)', strjoin(tvFields, ',')); %#ok<AGROW>
+            end
+
+            if ~isempty(runSpec.stopTime)
+                parts{end+1} = sprintf('stopTime=%.3gs', runSpec.stopTime); %#ok<AGROW>
+            end
+
+            if isNested
+                S.rtp.parameters = params;
+            else
+                S.parameters = params;
+            end
+            save(rtpLivePath, '-struct', 'S', '-mat');
+            tweaksDesc = strjoin(parts, '; ');
+        end
+
+        function [ok, reason] = canRunSpecUseRapid(runSpec, rapidMeta)
+            ok = true;
+            reason = '';
+            hasMass = ~isempty(runSpec.massKg) || ~isempty(runSpec.massDeltaKg) || ~isempty(runSpec.massScale);
+            if hasMass
+                ok = false;
+                reason = 'mass tweak requires compile-time Simscape update';
+                return;
+            end
+            hasCustom = ~isempty(runSpec.customHook) || ~isempty(strtrim(char(runSpec.customHookExpr)));
+            if hasCustom
+                ok = false;
+                reason = 'customHook/customHookExpr may alter compile-time parameters';
+                return;
+            end
+            if ~isempty(runSpec.muScale)
+                if ~isfield(rapidMeta, 'rtpMap') || ~isfield(rapidMeta.rtpMap, 'muScaling') || ...
+                        ~logical(rapidMeta.rtpMap.muScaling.valid)
+                    ok = false;
+                    reason = 'MuScalingbyPosition not present/mapped in Rapid RTP';
+                    return;
+                end
+            end
+            if isstruct(runSpec.tvParams) && ~isempty(fieldnames(runSpec.tvParams))
+                tvFields = fieldnames(runSpec.tvParams);
+                for k = 1:numel(tvFields)
+                    fn = tvFields{k};
+                    if ~isfield(rapidMeta, 'rtpMap') || ~isfield(rapidMeta.rtpMap, 'tvParams') || ...
+                            ~isstruct(rapidMeta.rtpMap.tvParams) || ~isfield(rapidMeta.rtpMap.tvParams, fn)
+                        ok = false;
+                        reason = sprintf('tvParams.%s was inlined or unmapped in Rapid RTP', fn);
+                        return;
+                    end
+                end
+            end
+        end
+
+        function nRemoved = cleanAll(projectRoot, cfg)
+            % Utility to wipe all cached master Rapid Accelerator targets.
+            if nargin < 2
+                cfg = struct();
+            end
+            nRemoved = 0;
+            cacheRoot = batch_sim.RapidAccel.resolveCacheRoot(projectRoot, cfg);
+            if exist(cacheRoot, 'dir') ~= 7
+                return;
+            end
+            entries = dir(cacheRoot);
+            for k = 1:numel(entries)
+                nm = entries(k).name;
+                if ~entries(k).isdir || strcmp(nm, '.') || strcmp(nm, '..')
+                    continue;
+                end
+                try
+                    rmdir(fullfile(cacheRoot, nm), 's');
+                    nRemoved = nRemoved + 1;
+                catch
+                end
+            end
+        end
+    end
+
+    methods (Static, Access = private)
+        function builtMetas = buildMissingTargets( ...
+                projectRoot, mdl, cacheRoot, targetMap, missingKeys, ...
+                baseline, cfg, effWorkers, workerEnv, tracker)
+            nMiss = numel(missingKeys);
+            builtMetas = cell(nMiss, 1);
+
+            if effWorkers <= 1
+                % Serial mode: client already has sm_car loaded
+                for k = 1:nMiss
+                    e = targetMap(missingKeys{k});
+                    try
+                        builtMetas{k} = batch_sim.RapidAccel.buildTargetInCurrentProcess( ...
+                            projectRoot, mdl, cacheRoot, e.targetKey, e.fingerprint, ...
+                            e.sampleRun, baseline, cfg, tracker, '[S1]');
+                    catch ME
+                        if ~cfg.rapidFallbackToNormal
+                            rethrow(ME);
+                        end
+                        fprintf(2, '[rapid] Build failed for "%s": %s\n', e.targetKey, ME.message);
+                    end
+                end
+                return;
+            end
+
+            % Parallel mode: isolate cold Rapid build inside a 1-worker process pool
+            % (unless a pool is already active), then delete that temporary pool so
+            % 100% of the ~10.9 GB build heap is returned to the OS before the
+            % N-worker sweep pool launches.
+            existingPool = gcp('nocreate');
+            createdTempPool = false;
+            if isempty(existingPool)
+                tP = tic;
+                fprintf('[rapid] Launching isolated 1-worker build process (protects client & sweep RAM)...\n');
+                buildPool = parpool('Processes', 1);
+                createdTempPool = true;
+                fprintf('[rapid] Build worker ready in %.1f s.\n', toc(tP));
+            else
+                buildPool = existingPool;
+                fprintf('[rapid] Reusing active pool for Rapid target build...\n');
+            end
+
+            if createdTempPool
+                poolGuard = onCleanup(@() batch_sim.RapidAccel.deleteBuildPoolSafe(buildPool)); %#ok<NASGU>
+            end
+
+            buildQueue = parallel.pool.DataQueue;
+            if ~isempty(tracker) && isa(tracker, 'batch_sim.Progress')
+                afterEach(buildQueue, @(ev) tracker.handleEvent(ev));
+            end
+
+            for k = 1:nMiss
+                e = targetMap(missingKeys{k});
+                try
+                    f = parfeval(buildPool, @batch_sim.workerBuildRapidTarget, 1, ...
+                        projectRoot, mdl, cacheRoot, e.targetKey, e.fingerprint, ...
+                        e.sampleRun, baseline, cfg, workerEnv, buildQueue);
+                    builtMetas{k} = fetchOutputs(f);
+                catch ME
+                    if ~cfg.rapidFallbackToNormal
+                        rethrow(ME);
+                    end
+                    fprintf(2, '[rapid] Isolated build failed for "%s": %s\n', e.targetKey, ME.message);
+                end
+            end
+        end
+
+        function deleteBuildPoolSafe(pool)
+            try
+                if ~isempty(pool) && isvalid(pool)
+                    fprintf('[rapid] Shutting down isolated build worker to free ~10 GB build RAM...\n');
+                    delete(pool);
+                end
+            catch
+            end
+        end
+
+        function [isHit, meta] = inspectCachedTarget(cacheRoot, targetKey, mdl, forceRebuild)
+            isHit = false;
+            meta  = [];
+            if forceRebuild
+                return;
+            end
+            targetDir = fullfile(cacheRoot, targetKey);
+            metaPath  = fullfile(targetDir, 'rapid_meta.json');
+            raccelDir = fullfile(targetDir, 'slprj', 'raccel', mdl);
+            if exist(targetDir, 'dir') ~= 7 || exist(metaPath, 'file') ~= 2
+                return;
+            end
+            if exist(fullfile(raccelDir, 'build_rtp_bak.mat'), 'file') ~= 2
+                return;
+            end
+            if ~batch_sim.RapidAccel.hasCompiledBinary(raccelDir, mdl)
+                return;
+            end
+            m = batch_sim.RapidAccel.readJsonSafe(metaPath);
+            if isempty(m) || ~isfield(m, 'valid') || ~logical(m.valid)
+                return;
+            end
+            if ~isfield(m, 'matlabRelease') || ~strcmpi(char(m.matlabRelease), ['R' version('-release')])
+                return;
+            end
+            if ~isfield(m, 'arch') || ~strcmpi(char(m.arch), computer)
+                return;
+            end
+            m.targetDir = targetDir;
+            meta  = m;
+            isHit = true;
+        end
+
+        function tf = hasCompiledBinary(raccelDir, mdl)
+            candidates = { ...
+                fullfile(raccelDir, [char(mdl) '.dll']), ...
+                fullfile(raccelDir, [char(mdl) '.exe']), ...
+                fullfile(raccelDir, [char(mdl) '.so']), ...
+                fullfile(raccelDir, char(mdl))};
+            tf = false;
+            for k = 1:numel(candidates)
+                if exist(candidates{k}, 'file') == 2
+                    tf = true;
+                    return;
+                end
+            end
+        end
+
+        function [tKey, fp] = computeTargetKey(mdl, sampleRunSpec, baseline, cfg, compShort, slxFingerprint)
+            manName  = batch_sim.Maneuvers.canonicalize(sampleRunSpec.maneuver);
+            mKey     = lower(strtrim(manName));
+            tireCls  = batch_sim.Maneuvers.resolveTireClass(mKey, sampleRunSpec.tireClass);
+            if isempty(tireCls), tireCls = 'default'; end
+            ctrlMode = batch_sim.Tweaks.resolveTargetController(sampleRunSpec);
+            if isempty(ctrlMode)
+                if isfield(baseline, 'popup_control') && ~isempty(baseline.popup_control)
+                    ctrlMode = char(baseline.popup_control);
+                else
+                    ctrlMode = 'Default';
+                end
+            end
+
+            vehCfg = '';
+            vehMass = NaN;
+            try vehCfg = char(baseline.Vehicle.config); catch, end
+            try vehMass = double(baseline.Vehicle.Chassis.Body.m.Value); catch, end
+
+            fp = struct();
+            fp.modelName               = char(mdl);
+            fp.maneuver                = manName;
+            fp.tireClass               = tireCls;
+            fp.controllerMode          = ctrlMode;
+            fp.targetSpeedKph          = sampleRunSpec.targetSpeedKph;
+            fp.rampSteerArgs           = sampleRunSpec.rampSteerArgs;
+            fp.enableFallbackManeuvers = logical(cfg.enableFallbackManeuvers);
+            fp.disableSimscapeLog      = logical(cfg.disableSimscapeLog);
+            fp.vehicleConfig           = vehCfg;
+            fp.vehicleMass             = vehMass;
+            fp.matlabRelease           = ['R' version('-release')];
+            fp.arch                    = computer;
+            fp.compiler                = char(compShort);
+            fp.slxFingerprint          = slxFingerprint;
+            fp.schemaVersion           = 1;
+
+            shortHash = batch_sim.RapidAccel.shortSha256(jsonencode(fp));
+            manSlug   = batch_sim.RapidAccel.slug(manName);
+            tireSlug  = batch_sim.RapidAccel.slug(tireCls);
+            ctrlSlug  = batch_sim.RapidAccel.slug(ctrlMode);
+            tKey      = sprintf('%s_%s_%s_%s', manSlug, tireSlug, ctrlSlug, shortHash);
+        end
+
+        function fpStr = computeModelFingerprint(projectRoot, mdl)
+            % Note: exist(path, 'file') returns 4 for .slx Simulink models, so use isfile().
+            slxPath = fullfile(projectRoot, [char(mdl) '.slx']);
+            if ~isfile(slxPath)
+                slxPath = which([char(mdl) '.slx']);
+            end
+            if isempty(slxPath) || ~isfile(slxPath)
+                fpStr = 'missing';
+                return;
+            end
+            d = dir(slxPath);
+            fpStr = sprintf('%d_%.6f', d(1).bytes, d(1).datenum);
+            try
+                if usejava('jvm') && d(1).bytes < 50 * 1024 * 1024
+                    md = java.security.MessageDigest.getInstance('SHA-256');
+                    jPath = java.io.File(slxPath).toPath();
+                    bytes = java.nio.file.Files.readAllBytes(jPath);
+                    digest = typecast(md.digest(bytes), 'uint8');
+                    fpStr = lower(reshape(dec2hex(digest, 2).', 1, []));
+                    fpStr = fpStr(1:16);
+                end
+            catch
+            end
+        end
+
+        function buildSpec = makeStructuralBuildSpec(runSpec)
+            % Keep structural attributes; clear tunable per-run tweaks so
+            % build_rtp_bak.mat always captures pure baseline parameter values.
+            buildSpec = runSpec;
+            buildSpec.tag            = 'rapid_master_build';
+            buildSpec.muScale        = [];
+            buildSpec.tvParams       = struct();
+            buildSpec.stopTime       = [];
+            buildSpec.customHook     = [];
+            buildSpec.customHookExpr = '';
+        end
+
+        function rtpMap = extractRtpMap(raccelDir, mdl, baseline, baseMuVals)
+            rtpMap = struct();
+            rtpMap.rootField      = 'parameters';
+            rtpMap.nParsedEntries = 0;
+            rtpMap.muScaling      = struct('valid', false, 'paramIdx', 0, 'valIndices', [], 'baselineVals', baseMuVals);
+            rtpMap.tvParams       = struct();
+
+            rtpBakPath = fullfile(raccelDir, 'build_rtp_bak.mat');
+            S = load(rtpBakPath, '-mat');
+            if isfield(S, 'parameters')
+                params = S.parameters;
+                rtpMap.rootField = 'parameters';
+            elseif isfield(S, 'rtp') && isfield(S.rtp, 'parameters')
+                params = S.rtp.parameters;
+                rtpMap.rootField = 'rtp.parameters';
+            else
+                return;
+            end
+
+            tdmPath = fullfile(raccelDir, [char(mdl) '_targ_data_map.m']);
+            entries = batch_sim.RapidAccel.parseTargDataMap(tdmPath, params);
+            rtpMap.nParsedEntries = numel(entries);
+            if isempty(entries)
+                return;
+            end
+
+            % 1) Map all 8 MuScalingbyPosition parameters (in exact order)
+            muSuffixes = { ...
+                'MuScalingbyPosition_muFL_in',  ...
+                'MuScalingbyPosition_muFL_out', ...
+                'MuScalingbyPosition_muFR_in',  ...
+                'MuScalingbyPosition_muFR_out', ...
+                'MuScalingbyPosition_muRL_in',  ...
+                'MuScalingbyPosition_muRL_out', ...
+                'MuScalingbyPosition_muRR_in',  ...
+                'MuScalingbyPosition_muRR_out'};
+
+            muSecIdx = zeros(1, 8);
+            muOffsets = zeros(1, 8);
+            allFound = true;
+            for k = 1:8
+                suf = muSuffixes{k};
+                hit = find(endsWith({entries.name}, suf) & ...
+                    (strcmp({entries.name}, suf) | endsWith({entries.name}, ['.' suf]) | endsWith({entries.name}, ['_' suf])), 1);
+                if isempty(hit)
+                    allFound = false;
+                    break;
+                end
+                muSecIdx(k)  = entries(hit).sectionIdx;
+                muOffsets(k) = entries(hit).offset1;
+            end
+
+            if allFound && all(muSecIdx == muSecIdx(1))
+                pIdx = batch_sim.RapidAccel.resolveParamSection(params, muSecIdx(1), muOffsets, baseMuVals);
+                if pIdx > 0
+                    rtpMap.muScaling.valid        = true;
+                    rtpMap.muScaling.paramIdx     = pIdx;
+                    rtpMap.muScaling.valIndices   = muOffsets;
+                    rtpMap.muScaling.baselineVals = double(params(pIdx).values(muOffsets));
+                end
+            end
+
+            % 2) Map numeric scalar/vector fields of baseline.Control.TrqVec
+            if isfield(baseline, 'Control') && isfield(baseline.Control, 'TrqVec') && ...
+                    isstruct(baseline.Control.TrqVec)
+                tvBase = baseline.Control.TrqVec;
+                tvFns  = fieldnames(tvBase);
+                entryNames = {entries.name};
+                for k = 1:numel(tvFns)
+                    fn = tvFns{k};
+                    val = tvBase.(fn);
+                    if ~isnumeric(val) || isempty(val) || isstruct(val)
+                        continue;
+                    end
+                    valVec = double(val(:)');
+                    % Exact token suffix match: rtP.<Block>_<fn> or rtP.<fn>
+                    hits = find(strcmp(entryNames, fn) | endsWith(entryNames, ['_' fn]));
+                    matched = struct('paramIdx', {}, 'valIndices', {}, 'rtPName', {});
+                    for h = reshape(hits, 1, [])
+                        ent = entries(h);
+                        idxVec = ent.offset1 : (ent.offset1 + numel(valVec) - 1);
+                        if ~isnan(ent.elemLen) && ent.elemLen ~= numel(valVec)
+                            continue;
+                        end
+                        pIdx = batch_sim.RapidAccel.resolveParamSection(params, ent.sectionIdx, idxVec, valVec);
+                        if pIdx > 0
+                            matched(end+1) = struct( ...
+                                'paramIdx',   pIdx, ...
+                                'valIndices', idxVec, ...
+                                'rtPName',    ent.name); %#ok<AGROW>
+                        end
+                    end
+                    if ~isempty(matched)
+                        rtpMap.tvParams.(fn) = struct('entries', matched, 'baselineVal', valVec);
+                    end
+                end
+            end
+        end
+
+        function entries = parseTargDataMap(tdmPath, params)
+            % Parses the paramMap section of <mdl>_targ_data_map.m cleanly.
+            entries = struct('name', {}, 'sectionIdx', {}, 'offset1', {}, 'elemLen', {});
+            if exist(tdmPath, 'file') ~= 2
+                return;
+            end
+            txt = fileread(tdmPath);
+            lines = regexp(txt, '\r\n|\n|\r', 'split');
+
+            inParamMap = false;
+            curEntries = struct('name', {}, 'offset0', {});
+            pendingName = '';
+
+            for i = 1:numel(lines)
+                ln = strtrim(lines{i});
+                if isempty(ln)
+                    continue;
+                end
+                if ~inParamMap
+                    if contains(ln, 'Create paramMap') || startsWith(ln, 'paramMap.nSections')
+                        inParamMap = true;
+                    end
+                    continue;
+                end
+                if startsWith(ln, 'targMap.paramMap')
+                    break;
+                end
+
+                % Comment line naming the parameter: ;% rtP.<ParamName>
+                if startsWith(ln, ';%')
+                    tok = regexp(ln, 'rtP\.([A-Za-z0-9_\.]+)', 'tokens', 'once');
+                    if ~isempty(tok)
+                        pendingName = tok{1};
+                    end
+                    continue;
+                end
+
+                % Offset line: section.data(k).dtTransOffset = <N>;
+                if contains(ln, '.dtTransOffset')
+                    tok = regexp(ln, '\.dtTransOffset\s*=\s*(\d+)', 'tokens', 'once');
+                    if ~isempty(tok) && ~isempty(pendingName)
+                        curEntries(end+1) = struct('name', pendingName, 'offset0', str2double(tok{1})); %#ok<AGROW>
+                        pendingName = '';
+                    end
+                    continue;
+                end
+
+                % End of section: paramMap.sections(S) = section;
+                if startsWith(ln, 'paramMap.sections(')
+                    tok = regexp(ln, '^paramMap\.sections\((\d+)\)\s*=\s*section', 'tokens', 'once');
+                    if ~isempty(tok) && ~isempty(curEntries)
+                        secIdx = str2double(tok{1});
+                        nCur = numel(curEntries);
+                        secTotalLen = NaN;
+                        if secIdx >= 1 && secIdx <= numel(params) && isnumeric(params(secIdx).values)
+                            secTotalLen = numel(params(secIdx).values);
+                        end
+                        for c = 1:nCur
+                            off0 = curEntries(c).offset0;
+                            if c < nCur
+                                eLen = curEntries(c+1).offset0 - off0;
+                            elseif ~isnan(secTotalLen)
+                                eLen = secTotalLen - off0;
+                            else
+                                eLen = NaN;
+                            end
+                            entries(end+1) = struct( ...
+                                'name',       curEntries(c).name, ...
+                                'sectionIdx', secIdx, ...
+                                'offset1',    off0 + 1, ...
+                                'elemLen',    eLen); %#ok<AGROW>
+                        end
+                    end
+                    curEntries = struct('name', {}, 'offset0', {});
+                    pendingName = '';
+                end
+            end
+        end
+
+        function pIdx = resolveParamSection(params, hintSecIdx, valIndices, expectedVals)
+            % Verifies hintSecIdx against build_rtp.mat values; searches other
+            % numeric sections if needed.
+            pIdx = 0;
+            maxIdx = max(valIndices);
+            candOrder = hintSecIdx;
+            if hintSecIdx < 1 || hintSecIdx > numel(params)
+                candOrder = 1:numel(params);
+            else
+                others = setdiff(1:numel(params), hintSecIdx);
+                candOrder = [hintSecIdx, others];
+            end
+
+            for p = candOrder
+                vals = params(p).values;
+                if ~isnumeric(vals) || numel(vals) < maxIdx
+                    continue;
+                end
+                actual = double(vals(valIndices));
+                tol = 1e-6 * max(1, max(abs(expectedVals)));
+                if all(abs(actual(:)' - expectedVals(:)') <= tol)
+                    pIdx = p;
+                    return;
+                end
+            end
+        end
+
+        function totalBytes = copyRuntimeSubset(srcRoot, dstRoot, mdl)
+            % Copies only runtime files needed for RapidAcceleratorUpToDateCheck='off'
+            % (~138 MB for sm_car: skips .c, .h, .obj, .o, .rsp, .mk, .bat, tlc/).
+            totalBytes = 0;
+            srcRaccel = fullfile(srcRoot, 'slprj', 'raccel', mdl);
+            dstRaccel = fullfile(dstRoot, 'slprj', 'raccel', mdl);
+            if exist(dstRaccel, 'dir') ~= 7
+                mkdir(dstRaccel);
+            end
+
+            slxcName = [char(mdl) '.slxc'];
+            srcSlxc  = fullfile(srcRoot, slxcName);
+            if exist(srcSlxc, 'file') == 2
+                copyfile(srcSlxc, fullfile(dstRoot, slxcName));
+                d0 = dir(srcSlxc);
+                totalBytes = totalBytes + d0(1).bytes;
+            end
+
+            skipExts = {'.c', '.h', '.obj', '.o', '.rsp', '.mk', '.bat', '.pdb', '.ilk'};
+            items = dir(srcRaccel);
+            for k = 1:numel(items)
+                nm = items(k).name;
+                if strcmp(nm, '.') || strcmp(nm, '..')
+                    continue;
+                end
+                srcPath = fullfile(srcRaccel, nm);
+                dstPath = fullfile(dstRaccel, nm);
+                if items(k).isdir
+                    if any(strcmpi(nm, {'tlc', 'html'}))
+                        continue;
+                    end
+                    copyfile(srcPath, dstPath);
+                else
+                    [~, ~, ext] = fileparts(nm);
+                    if any(strcmpi(ext, skipExts))
+                        continue;
+                    end
+                    copyfile(srcPath, dstPath);
+                    totalBytes = totalBytes + items(k).bytes;
+                end
+            end
+        end
+
+        function acquireBuildLock(lockDir, pidVal)
+            thisHost = batch_sim.RapidAccel.currentHost();
+            tWait = tic;
+            while true
+                [ok, ~, msgId] = mkdir(lockDir);
+                if ok && isempty(msgId)
+                    owner = struct('pid', double(pidVal), 'host', thisHost, ...
+                        'acquiredAt', char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')));
+                    batch_sim.RapidAccel.writeJsonSafe(fullfile(lockDir, 'owner.json'), owner);
+                    return;
+                end
+                owner = batch_sim.RapidAccel.readJsonSafe(fullfile(lockDir, 'owner.json'));
+                if ~isempty(owner) && isfield(owner, 'pid') && isfield(owner, 'host')
+                    if strcmpi(char(owner.host), thisHost) && ~batch_sim.WorkerCache.isPidAlive(owner.pid)
+                        batch_sim.RapidAccel.releaseDirSafe(lockDir);
+                        continue;
+                    end
+                end
+                if toc(tWait) > 3600
+                    error('sm_car_batch_sim:RapidBuildLockTimeout', ...
+                        'Timed out waiting for Rapid Accelerator build lock: %s', lockDir);
+                end
+                pause(2.0);
+            end
+        end
+
+        function cleanupStaleStaging(cacheRoot)
+            entries = dir(cacheRoot);
+            for k = 1:numel(entries)
+                if ~entries(k).isdir
+                    continue;
+                end
+                nm = entries(k).name;
+                tok = regexp(nm, '\.(?:building|publish)_(\d+)$', 'tokens', 'once');
+                if ~isempty(tok)
+                    pidNum = str2double(tok{1});
+                    if ~batch_sim.WorkerCache.isPidAlive(pidNum)
+                        batch_sim.RapidAccel.releaseDirSafe(fullfile(cacheRoot, nm));
+                    end
+                end
+            end
+        end
+
+        function releaseDirSafe(dirPath)
+            try
+                if exist(dirPath, 'dir') == 7
+                    rmdir(dirPath, 's');
+                end
+            catch
+            end
+        end
+
+        function restoreFileGenControl(origFgc)
+            try
+                Simulink.fileGenControl('set', ...
+                    'CacheFolder', origFgc.CacheFolder, ...
+                    'CodeGenFolder', origFgc.CodeGenFolder);
+            catch
+            end
+        end
+
+        function hex10 = shortSha256(strIn)
+            try
+                if usejava('jvm')
+                    md = java.security.MessageDigest.getInstance('SHA-256');
+                    digest = typecast(md.digest(uint8(char(strIn))), 'uint8');
+                    hexFull = lower(reshape(dec2hex(digest, 2).', 1, []));
+                    hex10 = hexFull(1:10);
+                    return;
+                end
+            catch
+            end
+            % Pure-MATLAB FNV-1a 64-bit fallback if JVM unavailable
+            b = double(uint8(char(strIn)));
+            h = uint64(14695981039346656037);
+            for k = 1:numel(b)
+                h = bitxor(h, uint64(b(k)));
+                h = uint64(mod(double(h) * 1099511628211, 2^52));
+            end
+            hex10 = lower(sprintf('%010x', bitand(h, uint64(hex2dec('ffffffffff')))));
+        end
+
+        function s = slug(str)
+            s = regexprep(char(str), '[^a-zA-Z0-9]+', '_');
+            s = regexprep(s, '^_+|_+$', '');
+            if isempty(s), s = 'x'; end
+        end
+
+        function pid = currentPid()
+            pid = 0;
+            try
+                if exist('matlabProcessID', 'builtin') || exist('matlabProcessID', 'file')
+                    pid = matlabProcessID();
+                else
+                    pid = feature('getpid'); %#ok<FEATGPID>
+                end
+            catch
+            end
+        end
+
+        function h = currentHost()
+            h = 'unknown';
+            try
+                if ispc
+                    v = getenv('COMPUTERNAME');
+                    if ~isempty(v), h = v; end
+                else
+                    [~, v] = system('hostname');
+                    v = strtrim(v);
+                    if ~isempty(v), h = v; end
+                end
+            catch
+            end
+        end
+
+        function s = readJsonSafe(filePath)
+            s = [];
+            try
+                if exist(filePath, 'file') == 2
+                    s = jsondecode(fileread(filePath));
+                end
+            catch
+                s = [];
+            end
+        end
+
+        function writeJsonSafe(filePath, data)
+            try
+                txt = jsonencode(data, 'PrettyPrint', true);
+                fid = fopen(filePath, 'w');
+                if fid ~= -1
+                    fwrite(fid, txt, 'char');
+                    fclose(fid);
+                end
+            catch
+            end
+        end
+    end
+end

@@ -41,9 +41,10 @@ classdef Workspace
                     addpath(mfMbodyDir);
                 end
 
-                % Build Custom_lib only if missing (mirrors startup_sm_car.m)
+                % Build Custom_lib only if missing (mirrors startup_sm_car.m;
+                % use isfile() because exist() returns 4 for .slx files)
                 customLibPath = fullfile(projectRoot, 'Libraries', 'Vehicle', 'Utilities', 'Custom_lib.slx');
-                if exist(customLibPath, 'file') ~= 2
+                if ~isfile(customLibPath)
                     customCode = dir(fullfile(projectRoot, '**', 'custom_abs.ssc'));
                     if ~isempty(customCode)
                         cd(customCode(1).folder);
@@ -124,6 +125,8 @@ classdef Workspace
                 baseline.simMechanicsOpenEditor = get_param(mdl, 'SimMechanicsOpenEditorOnUpdate');
                 baseline.simscapeLogType        = get_param(mdl, 'SimscapeLogType');
                 baseline.fastRestart            = get_param(mdl, 'FastRestart');
+                baseline.simulationMode         = get_param(mdl, 'SimulationMode');
+                baseline.startFcn               = get_param(mdl, 'StartFcn');
                 baseline.wasModelShown          = strcmpi(get_param(mdl, 'Shown'), 'on');
             else
                 % Defaults when client skipped loading sm_car in lowMemoryMode
@@ -132,6 +135,8 @@ classdef Workspace
                 baseline.simMechanicsOpenEditor = 'on';
                 baseline.simscapeLogType        = 'all';
                 baseline.fastRestart            = 'off';
+                baseline.simulationMode         = 'normal';
+                baseline.startFcn               = '';
                 baseline.wasModelShown          = false;
             end
         end
@@ -184,6 +189,12 @@ classdef Workspace
                 end
                 set_param(mdl, 'SimMechanicsOpenEditorOnUpdate', baseline.simMechanicsOpenEditor);
                 set_param(mdl, 'SimscapeLogType', baseline.simscapeLogType);
+                if isfield(baseline, 'simulationMode') && ~isempty(baseline.simulationMode)
+                    set_param(mdl, 'SimulationMode', baseline.simulationMode);
+                end
+                if isfield(baseline, 'startFcn')
+                    set_param(mdl, 'StartFcn', baseline.startFcn);
+                end
                 set_param(mdl, 'FastRestart', baseline.fastRestart);
             catch ME
                 warning('sm_car_batch_sim:RestoreFailed', ...

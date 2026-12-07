@@ -2,18 +2,19 @@ classdef Parallel
 %BATCH_SIM.PARALLEL Process-based parpool lifecycle, DataQueue streaming & parfeval dispatch.
 
     methods (Static)
-        function results = executeGroups(projectRoot, mdl, execGroups, baseline, cfg, totalRuns, effWorkers, results, tracker)
+        function results = executeGroups(projectRoot, mdl, execGroups, baseline, cfg, totalRuns, effWorkers, results, tracker, workerEnv)
             if nargin < 9
                 tracker = [];
             end
+            if nargin < 10 || isempty(workerEnv)
+                % Capture base-workspace databases & project path ONCE on the client so
+                % workers never race on openProject(), Excel imports, or ssc_build().
+                workerEnv = batch_sim.Parallel.captureWorkerEnv(projectRoot);
+            end
 
-            % Capture base-workspace databases & project path ONCE on the client so
-            % workers never race on openProject(), Excel imports, or ssc_build().
-            workerEnv = batch_sim.Parallel.captureWorkerEnv(projectRoot);
-
-            % Prepare persistent worker cache slots (prune dead legacy PID folders,
-            % reclaim stale crash locks, honor cleanWorkerCache, and seed cold slots).
+            % Prepare persistent worker cache slots & clear stale cross-worker gate locks
             batch_sim.WorkerCache.prepareClient(projectRoot, mdl, effWorkers, cfg);
+            batch_sim.ResourceGate.prepareClient(projectRoot);
 
             % Start or reuse a Process-based parpool
             pool = gcp('nocreate');
@@ -41,7 +42,7 @@ classdef Parallel
             futures(1, nGroups) = parallel.FevalFuture;
             for g = 1:nGroups
                 futures(g) = parfeval(pool, @batch_sim.workerRunGroup, 1, ...
-                    projectRoot, mdl, execGroups{g}, baseline, cfg, totalRuns, workerEnv, progressQueue);
+                    projectRoot, mdl, execGroups{g}, baseline, cfg, totalRuns, workerEnv, progressQueue, effWorkers);
             end
             cancelGuard = onCleanup(@() batch_sim.Parallel.cancelPendingFutures(futures)); %#ok<NASGU>
 
@@ -83,9 +84,6 @@ classdef Parallel
                 end
             end
         end
-    end
-
-    methods (Static, Access = private)
         function workerEnv = captureWorkerEnv(projectRoot)
             workerEnv = struct();
             % Collect only paths inside projectRoot so workers mirror project path cleanly
@@ -102,7 +100,9 @@ classdef Parallel
                 end
             end
         end
+    end
 
+    methods (Static, Access = private)
         function deletePoolSafe(pool)
             try
                 if ~isempty(pool) && isvalid(pool)

@@ -48,22 +48,25 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 | File | Lines | Responsibility |
 |---|---:|---|
 | `sm_car_batch_sim.m` | 188 | Public entry point: config load, lightweight/full bootstrap, baseline snapshot & `onCleanup` restore, serial/parallel dispatch, manifest/ZIP, summary return. |
-| `+batch_sim/Config.m` | 218 | Defaults (`enableBatchLog`, `persistentWorkerCache`, `seedWorkerCache`, `cleanWorkerCache`, etc.), `makeRun`, JSON merge, run normalization, result schema. |
-| `+batch_sim/Workspace.m` | 221 | Full & lightweight `evalc`-collapsed project bootstrap, baseline capture/restore (including all 8 `mu*_in`/`mu*_out` params), `prepareModel`, `disableFastRestart`. |
+| `+batch_sim/Config.m` | 245 | Defaults (`simulationMode`, `rapidTargetCacheDir`, `rebuildRapidTarget`, `rapidFallbackToNormal`, `staggerLoadSec`, `staggerCompile`, `minFreeCommitGB`, `enableBatchLog`, `persistentWorkerCache`, etc.), `makeRun`, JSON merge, mode normalization, run normalization, result schema (`simMode`). |
+| `+batch_sim/Workspace.m` | 232 | Full & lightweight `evalc`-collapsed project bootstrap (using `~isfile(Custom_lib.slx)` so `Custom_lib.slx` is never spuriously rebuilt -> ~14.5 s boot), baseline capture/restore (including all 8 `mu*_in`/`mu*_out` params, `SimulationMode`, `StartFcn`), `prepareModel`, `disableFastRestart`. |
 | `+batch_sim/Maneuvers.m` | 382 | Native maneuver configuration, aliases, automatic `MFEval`/`MFMbody` tire class switching (CRG tracks), and ISO3888 / Low Speed Steer / Mallory Park fallbacks. |
 | `+batch_sim/Tweaks.m` | 215 | Per-run hooks (`muScale` across all 8 `mu*_in`/`mu*_out`, mass, controller/TV + Achilles `TireA1`/`TireA2` shim, `stopTime`, `customHook`/`customHookExpr`) and Fast Restart tunable reset. |
-| `+batch_sim/Execution.m` | 356 | Worker sizing, Fast Restart structural grouping & parallel chunk splitting, cold/warm `[FR]` run loop with automatic fallback to full recompile. |
-| `+batch_sim/Parallel.m` | 128 | Client `WorkerCache.prepareClient`, `parpool('Processes')` lifecycle, `DataQueue` streaming, `parfeval` dispatch, crash handling, clean pool teardown (`releaseAllOnPool` → `delete(pool)`). |
+| `+batch_sim/Execution.m` | 651 | Worker sizing, Fast Restart & Rapid Accelerator structural grouping with balanced proportional chunking (`6->[2,2,2]`, `12->[4,4,4]`), cold/warm `[FR]` loop with `ResourceGate` compile gate, and dedicated `[RA]` Rapid Accelerator RTP loop with automatic Normal fallback. |
+| `+batch_sim/Parallel.m` | 128 | Client `WorkerCache.prepareClient` + `ResourceGate.prepareClient`, `captureWorkerEnv`, `parpool('Processes')` lifecycle, `DataQueue` streaming, `parfeval` dispatch, crash handling, clean pool teardown (`releaseAllOnPool` -> `delete(pool)`). |
 | `+batch_sim/WorkerCache.m` | 636 | `handle` lease class for persistent `work/par_worker_slot_1..N` caches: atomic `mkdir` `.slot_lock`, `<1 ms` live-PID staleness checks (`.NET Process.GetProcessById` / `/proc`), release/arch mismatch reset, donor-slot seeding, legacy `par_worker_<PID>` pruning, `cleanAll(root)`. |
-| `+batch_sim/workerRunGroup.m` | 114 | Standalone `@batch_sim.workerRunGroup` `parfeval` worker entry point; maintains persistent slot lease, stable `[W1]/[W2]` labels, and `__release_cache__` teardown hook. |
-| `+batch_sim/Progress.m` | 390 | Live TUI queue preview banner, real-time `[W1]/[W2]` timestamped events via `DataQueue`, progress bar + ETA, smart ANSI color detection, aligned summary table. |
-| `+batch_sim/BatchLog.m` | 469 | Crash-resilient line-flushed overnight logging into `<outputDir>`: `batch.log` (host/git/live `proc`/`free`/`commitFree` RAM), `batch_events.jsonl`, `batch_config_snapshot.json`, atomic `batch_manifest.csv` checkpoints (`PENDING`→`RUNNING`→`OK`/`SKIPPED`/`FAILED`), and `errors/run_<idx>_<tag>_error.txt` (with explicit nested `ME.cause` identifiers). |
+| `+batch_sim/ResourceGate.m` | 310 | Cross-worker RAM protection: auto/explicit `staggerLoadSec` (`0/5/8 s`), `minFreeCommitGB` headroom guard, and atomic PID-safe `compile_gate.lock` automatically released via Simulink `StartFcn` the instant compilation ends. |
+| `+batch_sim/RapidAccel.m` | 675 | Persistent Rapid Accelerator target cache (`work/rapid_targets/<key>/` with real `sm_car.slx` SHA-256 fingerprint), isolated 1-worker cold builds, dynamic `<mdl>_targ_data_map.m` RTP parser & baseline verifier, runtime-only slot sync (`~138 MB`), `build_rtp.mat` patching, and mixed-batch Normal fallback. |
+| `+batch_sim/workerRunGroup.m` | 123 | Standalone `@batch_sim.workerRunGroup` `parfeval` worker entry point; maintains persistent slot lease, staggered `load_system`, stable `[W1]/[W2]` labels, and `__release_cache__` teardown hook. |
+| `+batch_sim/workerBuildRapidTarget.m` | 30 | Standalone `@batch_sim.workerBuildRapidTarget` isolated 1-worker cold build entry point (keeps ~10 GB build heap off client and frees it to OS before N-worker sweep). |
+| `+batch_sim/Progress.m` | 415 | Live TUI queue preview banner (`[RA group]`/`[FR group]`), real-time `[W1]/[W2]` timestamped events via `DataQueue` (`[RA]`/`[FR]`/`[RAM]`/`BUILD`/`READY`), progress bar + ETA, smart ANSI color detection, aligned summary table (`Mode` column). |
+| `+batch_sim/BatchLog.m` | 487 | Crash-resilient line-flushed overnight logging into `<outputDir>`: `batch.log` (host/git/live `proc`/`free`/`commitFree` RAM + `RAMGuard` header), `batch_events.jsonl`, `batch_config_snapshot.json`, atomic `batch_manifest.csv` checkpoints (`PENDING`->`RUNNING`->`OK`/`SKIPPED`/`FAILED`), and `errors/run_<idx>_<tag>_error.txt`. |
 | `+batch_sim/Logging.m` | 333 | Prefers typed root outport `out.yout` (`OutBus`) with legacy `out.logsout_sm_car` fallback; OutBus-aware `logBuses`/`logElements`/`logSignalPaths` (`*` wildcards) preserving `sm_car_plot_data(data)` compatibility; `extractEndTime`. |
 | `+batch_sim/IO.m` | 108 | `-v7` (auto-upgrading to `-v7.3` >2 GB) MAT export, filename slugging, manifest CSV, ZIP (bundling `batch.log`, `batch_events.jsonl`, `batch_config_snapshot.json`), SDI cleanup. |
-| `run_batch_headless.bat` / `.sh` | 276 / 289 | Headless `-batch` launchers with colorized pre-flight host/RAM/JSON dashboard and CLI flags (`--default`, `--workers N`, `--no-zip`, `--clean-cache`, `--log <file>`, `--no-color`, `--no-pause`, `-h`). |
-| `sm_car_batch_ui.html` | 1,497 | Standalone zero-dependency browser config builder (imports/exports `batch_config.json`, `.m`, and headless commands). |
-| `Batch_Simulation_User_Guide.docx` | 9 pp | Team usage tutorial (up to date through `43df0d0`). |
-| `Batch_Simulation_Technical_Reference.docx` | 15 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator research & desktop/laptop benchmarks, Phases 1–10 timeline, quirks, TODO roadmap (up to date through `43df0d0`). |
+| `run_batch_headless.bat` / `.sh` | 302 / 314 | Headless `-batch` launchers with colorized pre-flight host/RAM/JSON dashboard and CLI flags (`--default`, `--workers N`, `--rapid`, `--rebuild-rapid`, `--no-zip`, `--clean-cache`, `--log <file>`, `--no-color`, `--no-pause`, `-h`). |
+| `sm_car_batch_ui.html` | 1,580 | Standalone zero-dependency browser config builder (synced with Rapid Accel, RAM stagger/guard, `enableBatchLog`, `persistentWorkerCache`, `cleanWorkerCache`, `PostBus`, and all CLI flags). |
+| `Batch_Simulation_User_Guide.docx` | 10 pp | Team usage tutorial (updated for Phase 11 Rapid Accelerator & RAM staggering). |
+| `Batch_Simulation_Technical_Reference.docx` | 16 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator research & production engine, Phases 1–11 timeline, quirks, TODO roadmap (updated for Phase 11). |
 
 ---
 
@@ -120,16 +123,9 @@ Apples-to-apples **12-run 6 s `WOT Braking` (`MFEval`, `Default`, `-v7` MAT expo
 
 ## 8. Prioritized Next Steps (Roadmap)
 
-1. **Optional Rapid Accelerator Mode (`cfg.simulationMode = 'rapid-accelerator'`)** — *Highest throughput payoff on `DESKTOP-DRAGOS` for 50+ run or repeated single-maneuver sweeps:*
-   - Persistent per-`(Maneuver, TireClass, Controller)` master build cache under `work/rapid_targets/<key>/`.
-   - Lightweight runtime worker seeding into `work/par_worker_slot_1..N` (`~138 MB/slot`).
-   - Automatic `sm_car_targ_data_map.m` / `sm_car_rtp_registry.xml` index lookup + `build_rtp.mat` patching for `muScale`, `tvParams`, pedal/brake params, and `StopTime`, with automatic fallback to `Normal + FastRestart` for structural sweeps (e.g., mass or custom hooks).
-   - Staggered worker `load_system` (`0 / 8 / 16 s`) so 3 workers stay safely inside 16 GB RAM.
-2. **Dynamic Work-Stealing / Fast Restart Load Balancing:** Replace coarse static group chunking so workers don't sit idle during the end-of-batch tail on long overnight runs.
-3. **Staggered Serial Compilation (`cfg.staggerCompile = true`):** Gate simultaneous `Normal`-mode compile spikes (e.g., file-lock semaphore across workers) so 16 GB machines avoid RAM/commit spikes.
-4. **Serial Headless R2026b Exit Guard:** Avoid the shutdown deadlock when `numWorkers == 1` in `matlab -batch` (e.g., `bdclose('all')` / `Simulink.sdi.clear` testing or single-worker `parpool(1)` option).
-5. **Web UI Sync (`sm_car_batch_ui.html`):** Expose `enableBatchLog`, `persistentWorkerCache`, `cleanWorkerCache`, `PostBus` in `TOP_BUSES`, and new headless CLI flags (`--workers`, `--no-zip`, `--clean-cache`, `--log`, `--no-color`, `--no-pause`) in the Headless CMD tab.
-6. *(Optional quick verification)* After `git pull` on `DESKTOP-DRAGOS`, run a 4-run 6 s `WOT Braking` check (`mu100`, `mu055`, `split_lr`, `split_rl`) to confirm `923d1ee` Normal+FR matches Bench B's Rapid Accel physics (`15.887434 m/s`, `±0.00205 rad` yaw).
+1. **[DONE — Phase 11]** Optional Rapid Accelerator Mode (`cfg.simulationMode = 'rapid-accelerator'`), `ResourceGate` RAM staggering (`staggerLoadSec`, `minFreeCommitGB`, `StartFcn`-released `staggerCompile`), balanced proportional group chunking (`6->[2,2,2]`, `12->[4,4,4]`), Web UI sync (`sm_car_batch_ui.html`), `~isfile(Custom_lib.slx)` lightweight boot fix, and `923d1ee` 4-run verification on `DESKTOP-DRAGOS`.
+2. **Dynamic Per-Run Work-Stealing:** Dispatch individual runs dynamically to idle workers (in Rapid Accelerator) so heterogeneous run durations (e.g., long wet-wheelspin integration) don't leave workers idle during the end-of-batch tail.
+3. **Serial Headless R2026b Exit Guard:** Avoid the shutdown deadlock when `numWorkers == 1` in `matlab -batch` (e.g., `bdclose('all')` / `Simulink.sdi.clear` testing or single-worker `parpool(1)` option).
 
 ---
 

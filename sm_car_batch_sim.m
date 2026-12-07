@@ -23,7 +23,10 @@ function summary = sm_car_batch_sim(userCfg)
 %     +batch_sim/Execution.m       Worker sizing, Fast Restart grouping & group execution loop
 %     +batch_sim/Parallel.m        parpool lifecycle, DataQueue streaming & parfeval dispatch
 %     +batch_sim/WorkerCache.m     Persistent lock-protected worker cache slots & seeding
+%     +batch_sim/ResourceGate.m    Cross-worker RAM stagger, commit guard & compile gate
+%     +batch_sim/RapidAccel.m      Rapid Accelerator target cache, RTP mapping & patching
 %     +batch_sim/workerRunGroup.m  parfeval worker entry point (slot-backed cache dir)
+%     +batch_sim/workerBuildRapidTarget.m  Isolated 1-worker Rapid target builder
 %     +batch_sim/Progress.m        Live TUI banner, progress bar, ETA & summary table
 %     +batch_sim/BatchLog.m        Crash-resilient batch.log, JSONL, error dumps & checkpoints
 %     +batch_sim/Logging.m         OutBus/yout & logsout extraction, bus/path filtering, t_end
@@ -81,7 +84,7 @@ function summary = sm_car_batch_sim(userCfg)
     mdl          = cfg.modelName;
     nRunsPreview = numel(cfg.runs);
     reqWorkers   = max(1, round(double(cfg.numWorkers)));
-    effWorkers   = batch_sim.Execution.resolveWorkers(reqWorkers, max(1, nRunsPreview));
+    effWorkers   = batch_sim.Execution.resolveWorkers(reqWorkers, max(1, nRunsPreview), cfg);
     isHeadless   = detect_headless_session();
 
     skipClientModelLoad = cfg.lowMemoryMode && (effWorkers > 1) && ~bdIsLoaded(mdl);
@@ -130,30 +133,49 @@ function summary = sm_car_batch_sim(userCfg)
 
     normRuns   = batch_sim.Config.normalizeRuns(cfg.runs);
     nRuns      = numel(normRuns);
-    effWorkers = batch_sim.Execution.resolveWorkers(reqWorkers, nRuns);
-    execGroups = batch_sim.Execution.buildGroups(normRuns, cfg.useFastRestart, effWorkers);
+    effWorkers = batch_sim.Execution.resolveWorkers(reqWorkers, nRuns, cfg);
+    isRapid    = batch_sim.RapidAccel.isRapidMode(cfg);
+    execGroups = batch_sim.Execution.buildGroups(normRuns, cfg.useFastRestart, effWorkers, isRapid);
 
     batchLog = batch_sim.BatchLog(cfg, normRuns, execGroups, effWorkers);
     tracker  = batch_sim.Progress(nRuns, numel(execGroups), effWorkers, batchLog);
+    batchTic = tic;
+
+    % Capture worker environment once on client (shared by isolated Rapid builder & sweep pool)
+    workerEnv = [];
+    if effWorkers > 1
+        workerEnv = batch_sim.Parallel.captureWorkerEnv(projectRoot);
+    end
+
+    % Prepare / cache-verify / build Rapid Accelerator master targets before sweep dispatch
+    if isRapid
+        [execGroups, ~] = batch_sim.RapidAccel.ensureMasterTargets( ...
+            projectRoot, mdl, execGroups, baseline, cfg, effWorkers, workerEnv, tracker);
+    end
+
     tracker.printBanner(cfg, execGroups);
 
     results  = repmat(batch_sim.Config.emptyResult(), nRuns, 1);
-    batchTic = tic;
 
     % ---------------------------------------------------------------------
     % 4. Execute groups serially or in parallel via parpool + DataQueue
     % ---------------------------------------------------------------------
     if effWorkers <= 1
+        serialCtx = struct( ...
+            'projectRoot',  projectRoot, ...
+            'baseCacheDir', fullfile(projectRoot, 'work', 'par_worker_serial'), ...
+            'isParallel',   false);
         for iGrp = 1:numel(execGroups)
             batch_sim.Workspace.prepareModel(mdl, cfg);
-            grpRes = batch_sim.Execution.runGroup(mdl, execGroups{iGrp}, baseline, cfg, nRuns, '[S1] ', tracker);
+            grpRes = batch_sim.Execution.runGroup( ...
+                mdl, execGroups{iGrp}, baseline, cfg, nRuns, '[S1] ', tracker, serialCtx);
             for k = 1:numel(grpRes)
                 results(grpRes(k).index) = grpRes(k);
             end
         end
     else
         results = batch_sim.Parallel.executeGroups( ...
-            projectRoot, mdl, execGroups, baseline, cfg, nRuns, effWorkers, results, tracker);
+            projectRoot, mdl, execGroups, baseline, cfg, nRuns, effWorkers, results, tracker, workerEnv);
     end
 
     % ---------------------------------------------------------------------
