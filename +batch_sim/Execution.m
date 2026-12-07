@@ -242,7 +242,10 @@ classdef Execution
                                 'message', sprintf('[config:%s] %s', configMode, configNote)));
                         end
 
+                        progGuard = batch_sim.Execution.startSimProgressMonitor( ...
+                            mdl, runSpec, stopTimeStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
                         out = batch_sim.Execution.runSimWithGate(mdl, cfg.suppressSimWarnings, stopTimeStr, compileGate);
+                        clear progGuard;
                         if ~isempty(out.ErrorMessage)
                             error('sm_car_batch_sim:SimFailed', '%s', out.ErrorMessage);
                         end
@@ -263,13 +266,17 @@ classdef Execution
                                 'simMode', sprintf('FR warm, t=%ss', stopTimeStr), ...
                                 'mem', batch_sim.BatchLog.sampleMemory()));
 
+                            progGuard = batch_sim.Execution.startSimProgressMonitor( ...
+                                mdl, runSpec, stopTimeStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
                             out = batch_sim.Execution.runSim(mdl, cfg.suppressSimWarnings, stopTimeStr);
+                            clear progGuard;
                             if ~isempty(out.ErrorMessage)
                                 error('sm_car_batch_sim:FastRestartSimFailed', '%s', out.ErrorMessage);
                             end
                             res.fastRestartUsed = true;
                             res.simMode         = 'fast-restart';
                         catch ME_fr
+                            clear progGuard;
                             % Safe automatic fallback to full non-Fast-Restart simulation
                             batch_sim.Progress.emit(progressSink, struct( ...
                                 'type', 'run_warn', 'workerLabel', workerLabel, ...
@@ -301,7 +308,10 @@ classdef Execution
                                 startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
                                 frCleanup = onCleanup(@() batch_sim.Execution.cleanupGroupState(mdl, startHook)); %#ok<NASGU>
                             end
+                            progGuard = batch_sim.Execution.startSimProgressMonitor( ...
+                                mdl, runSpec, stopTimeStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
                             out = batch_sim.Execution.runSimWithGate(mdl, cfg.suppressSimWarnings, stopTimeStr, compileGate);
+                            clear progGuard;
                             if ~isempty(out.ErrorMessage)
                                 error('sm_car_batch_sim:SimFailed', '%s', out.ErrorMessage);
                             end
@@ -486,11 +496,15 @@ classdef Execution
 
                     usedRapid = true;
                     try
+                        progGuard = batch_sim.Execution.startSimProgressMonitor( ...
+                            mdl, runSpec, stopTimeStr, iRun, true, workerLabel, progressSink); %#ok<NASGU>
                         out = batch_sim.Execution.runRapidSim(mdl, cfg.suppressSimWarnings, stopTimeStr, useSigLog);
+                        clear progGuard;
                         if ~isempty(out.ErrorMessage)
                             error('sm_car_batch_sim:RapidSimFailed', '%s', out.ErrorMessage);
                         end
                     catch ME_ra
+                        clear progGuard;
                         if ~cfg.rapidFallbackToNormal
                             rethrow(ME_ra);
                         end
@@ -520,7 +534,10 @@ classdef Execution
                             startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
                         end
                         fbCleanup = onCleanup(@() batch_sim.ResourceGate.restoreStartFcn(startHook)); %#ok<NASGU>
+                        progGuard = batch_sim.Execution.startSimProgressMonitor( ...
+                            mdl, runSpec, fbStopStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
                         out = batch_sim.Execution.runSimWithGate(mdl, cfg.suppressSimWarnings, fbStopStr, compileGate);
+                        clear progGuard;
                         clear fbCleanup;
                         if ~isempty(out.ErrorMessage)
                             error('sm_car_batch_sim:SimFailed', '%s', out.ErrorMessage);
@@ -598,6 +615,101 @@ classdef Execution
 
                 grpResults(k) = res;
                 batch_sim.IO.cleanupNewSdiRuns(sdiIdsBefore, cfg.clearSdiAfterRun);
+            end
+        end
+
+        function guard = startSimProgressMonitor(mdl, runSpec, stopTimeStr, iRun, isRapid, workerLabel, progressSink)
+            % Lightweight worker-side timer that emits live progress events to the TUI:
+            %   - Normal / FR: exact SimulationStatus + SimulationTime / StopTime (%)
+            %   - Rapid Accel: periodic elapsed heartbeat (Progress.m adds ETA once rated)
+            guard = [];
+            if isempty(progressSink)
+                return;
+            end
+            stopVal = str2double(char(stopTimeStr));
+            if isnan(stopVal) || stopVal <= 0
+                stopVal = NaN;
+            end
+            tRun    = tic;
+            manName = char(runSpec.maneuver);
+            periodS = 15.0;
+            if isRapid
+                periodS = 30.0;
+            end
+            stateRef = containers.Map('KeyType', 'char', 'ValueType', 'double');
+            stateRef('simStartElapsed') = NaN;
+            try
+                tmr = timer( ...
+                    'ExecutionMode', 'fixedSpacing', ...
+                    'BusyMode',      'drop', ...
+                    'Period',        periodS, ...
+                    'StartDelay',    periodS, ...
+                    'TimerFcn',      @(~,~) batch_sim.Execution.emitSimProgressTick( ...
+                        mdl, manName, stopVal, iRun, isRapid, tRun, stateRef, workerLabel, progressSink));
+                start(tmr);
+                guard = onCleanup(@() batch_sim.Execution.stopProgressTimerSafe(tmr));
+            catch
+                guard = [];
+            end
+        end
+
+        function emitSimProgressTick(mdl, manName, stopVal, iRun, isRapid, tRun, stateRef, workerLabel, progressSink)
+            try
+                elapsed = toc(tRun);
+                ev = struct( ...
+                    'type',          'run_progress', ...
+                    'workerLabel',   workerLabel, ...
+                    'index',         iRun, ...
+                    'maneuver',      manName, ...
+                    'isRapid',       logical(isRapid), ...
+                    'stopTime',      stopVal, ...
+                    'simTime',       NaN, ...
+                    'pct',           NaN, ...
+                    'elapsed_s',     elapsed, ...
+                    'simElapsed_s',  NaN, ...
+                    'phase',         '');
+
+                if isRapid
+                    if ~isnan(stopVal)
+                        ev.phase = sprintf('Rapid simulating (t_stop=%gs)...', stopVal);
+                    else
+                        ev.phase = 'Rapid simulating...';
+                    end
+                else
+                    st = '';
+                    try st = lower(char(get_param(mdl, 'SimulationStatus'))); catch, end
+                    if strcmp(st, 'running')
+                        if isnan(stateRef('simStartElapsed'))
+                            stateRef('simStartElapsed') = elapsed;
+                        end
+                        curT = NaN;
+                        try curT = double(get_param(mdl, 'SimulationTime')); catch, end
+                        ev.simTime = curT;
+                        ev.simElapsed_s = max(0, elapsed - stateRef('simStartElapsed'));
+                        if ~isnan(curT) && ~isnan(stopVal) && stopVal > 0
+                            ev.pct = min(99, max(0, 100 * curT / stopVal));
+                            ev.phase = 'Simulating';
+                        else
+                            ev.phase = 'Simulating...';
+                        end
+                    elseif strcmp(st, 'initializing') || strcmp(st, 'compiling')
+                        ev.phase = 'Compiling / initializing...';
+                    else
+                        return; % Don't emit spurious tick once stopped
+                    end
+                end
+                batch_sim.Progress.emit(progressSink, ev);
+            catch
+            end
+        end
+
+        function stopProgressTimerSafe(tmr)
+            try
+                if ~isempty(tmr) && isvalid(tmr)
+                    stop(tmr);
+                    delete(tmr);
+                end
+            catch
             end
         end
 

@@ -16,15 +16,17 @@ classdef Progress < handle
         StartTic       uint64
         UseColor       (1,1) logical = false
         LogSink        = []
+        ManeuverRates  = []
     end
 
     methods
         function obj = Progress(totalRuns, totalGroups, numWorkers, batchLog)
-            obj.TotalRuns   = max(1, double(totalRuns));
-            obj.TotalGroups = max(1, double(totalGroups));
-            obj.NumWorkers  = max(1, double(numWorkers));
-            obj.StartTic    = tic;
-            obj.UseColor    = batch_sim.Progress.detectColorSupport();
+            obj.TotalRuns     = max(1, double(totalRuns));
+            obj.TotalGroups   = max(1, double(totalGroups));
+            obj.NumWorkers    = max(1, double(numWorkers));
+            obj.StartTic      = tic;
+            obj.UseColor      = batch_sim.Progress.detectColorSupport();
+            obj.ManeuverRates = containers.Map('KeyType', 'char', 'ValueType', 'double');
             if nargin >= 4 && ~isempty(batchLog)
                 obj.LogSink = batchLog;
             end
@@ -124,6 +126,18 @@ classdef Progress < handle
                 case 'rapid_build_start'
                     fprintf('%s %s %s %s\n', ts, wTag, obj.c('bold_cyan', 'BUILD'), ev.message);
 
+                case 'rapid_build_progress'
+                    elStr = batch_sim.Progress.fmtDuration(ev.elapsed_s);
+                    if isfield(ev, 'pct') && ~isnan(ev.pct)
+                        barStr = batch_sim.Progress.miniBar(ev.pct, 20);
+                        fprintf('%s %s %s [%s] %3d%% | %s | elapsed %s\n', ...
+                            ts, wTag, obj.c('cyan', 'BUILD'), obj.c('cyan', barStr), ...
+                            round(ev.pct), ev.message, elStr);
+                    else
+                        fprintf('%s %s %s %s | elapsed %s\n', ...
+                            ts, wTag, obj.c('cyan', 'BUILD'), ev.message, elStr);
+                    end
+
                 case 'rapid_build_done'
                     fprintf('%s %s %s %s\n', ts, wTag, obj.c('bold_green', 'READY'), ev.message);
 
@@ -146,6 +160,9 @@ classdef Progress < handle
                 case 'run_info'
                     fprintf('%s %s       %s\n', ts, wTag, obj.c('dim', ev.message));
 
+                case 'run_progress'
+                    obj.printRunProgress(ts, wTag, ev);
+
                 case 'run_warn'
                     fprintf('%s %s %s  [%02d/%02d] %s\n', ...
                         ts, wTag, obj.c('yellow', 'WARN'), ev.index, obj.TotalRuns, ev.message);
@@ -155,6 +172,22 @@ classdef Progress < handle
                     obj.OkRuns        = obj.OkRuns + 1;
                     if isfield(ev, 'fileSizeMB') && ~isnan(ev.fileSizeMB)
                         obj.TotalSizeMB = obj.TotalSizeMB + ev.fileSizeMB;
+                    end
+                    % Cache measured wall-sec per sim-sec so subsequent Rapid runs show ETA
+                    if isfield(ev, 'maneuver') && isfield(ev, 'simEndTime_s') && isfield(ev, 'wallTime_s') && ...
+                            ~isnan(ev.simEndTime_s) && ev.simEndTime_s > 0.5 && ev.wallTime_s > 0
+                        mKey = lower(strtrim(char(ev.maneuver)));
+                        if isfield(ev, 'simMode') && strcmpi(char(ev.simMode), 'rapid-accelerator')
+                            mKey = [mKey '|rapid'];
+                        else
+                            mKey = [mKey '|normal'];
+                        end
+                        rate = ev.wallTime_s / ev.simEndTime_s;
+                        if isKey(obj.ManeuverRates, mKey)
+                            obj.ManeuverRates(mKey) = 0.5 * obj.ManeuverRates(mKey) + 0.5 * rate;
+                        else
+                            obj.ManeuverRates(mKey) = rate;
+                        end
                     end
                     modeBadge = '';
                     if isfield(ev, 'simMode') && strcmpi(char(ev.simMode), 'rapid-accelerator')
@@ -261,6 +294,60 @@ classdef Progress < handle
     end
 
     methods (Access = private)
+        function printRunProgress(obj, ts, wTag, ev)
+            elStr = batch_sim.Progress.fmtDuration(ev.elapsed_s);
+            hasStop = isfield(ev, 'stopTime') && ~isnan(ev.stopTime) && ev.stopTime > 0;
+            isRapid = isfield(ev, 'isRapid') && logical(ev.isRapid);
+
+            if isfield(ev, 'pct') && ~isnan(ev.pct)
+                pctVal = min(99, max(0, round(ev.pct)));
+                barStr = batch_sim.Progress.miniBar(pctVal, 20);
+                etaTxt = '';
+                if isfield(ev, 'simTime') && ~isnan(ev.simTime) && ev.simTime > 0.05 && hasStop
+                    baseEl = ev.elapsed_s;
+                    if isfield(ev, 'simElapsed_s') && ~isnan(ev.simElapsed_s) && ev.simElapsed_s > 1
+                        baseEl = ev.simElapsed_s;
+                    end
+                    remSec = max(0, baseEl * (ev.stopTime - ev.simTime) / ev.simTime);
+                    etaTxt = [' | ETA ~' batch_sim.Progress.fmtDuration(remSec)];
+                end
+                tTxt = '';
+                if isfield(ev, 'simTime') && ~isnan(ev.simTime) && hasStop
+                    tTxt = sprintf(' | t=%.2f/%.2fs', ev.simTime, ev.stopTime);
+                end
+                fprintf('%s %s %s [%02d/%02d] [%s] %3d%%%s | elapsed %s%s\n', ...
+                    ts, wTag, obj.c('dim', 'PROG '), ev.index, obj.TotalRuns, ...
+                    obj.c('cyan', barStr), pctVal, tTxt, elStr, etaTxt);
+                return;
+            end
+
+            % For Rapid Accelerator runs, use prior measured wall/sim-sec rate when available
+            if isRapid && hasStop && isfield(ev, 'maneuver') && ~isempty(ev.maneuver)
+                mKey = [lower(strtrim(char(ev.maneuver))) '|rapid'];
+                if isKey(obj.ManeuverRates, mKey)
+                    estTot = obj.ManeuverRates(mKey) * ev.stopTime;
+                    if estTot > 0
+                        estPct = min(99, max(1, round(100 * ev.elapsed_s / estTot)));
+                        remSec = max(0, estTot - ev.elapsed_s);
+                        barStr = batch_sim.Progress.miniBar(estPct, 20);
+                        fprintf('%s %s %s [%02d/%02d] [%s] ~%2d%% | Rapid est (t=%gs) | elapsed %s | ETA ~%s\n', ...
+                            ts, wTag, obj.c('dim', 'PROG '), ev.index, obj.TotalRuns, ...
+                            obj.c('cyan', barStr), estPct, ev.stopTime, elStr, ...
+                            batch_sim.Progress.fmtDuration(remSec));
+                        return;
+                    end
+                end
+            end
+
+            phaseTxt = 'Running...';
+            if isfield(ev, 'phase') && ~isempty(ev.phase)
+                phaseTxt = char(ev.phase);
+            end
+            fprintf('%s %s %s [%02d/%02d] %s | elapsed %s\n', ...
+                ts, wTag, obj.c('dim', 'PROG '), ev.index, obj.TotalRuns, ...
+                obj.c('dim', phaseTxt), elStr);
+        end
+
         function printProgressBar(obj)
             done = obj.CompletedRuns;
             tot  = obj.TotalRuns;
@@ -369,6 +456,13 @@ classdef Progress < handle
                 r = floor(mod(sec, 60));
                 s = sprintf('%dh%02dm%02ds', h, m, r);
             end
+        end
+
+        function barStr = miniBar(pct, width)
+            if nargin < 2, width = 20; end
+            p = min(100, max(0, double(pct)));
+            nFill = round(width * p / 100);
+            barStr = [repmat('#', 1, nFill), repmat('.', 1, max(0, width - nFill))];
         end
 
         function s = onOff(flag)

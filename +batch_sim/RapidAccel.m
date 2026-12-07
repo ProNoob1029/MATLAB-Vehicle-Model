@@ -246,19 +246,24 @@ classdef RapidAccel
         end
 
         function meta = buildTargetInCurrentProcess( ...
-                projectRoot, mdl, cacheRoot, targetKey, fpStruct, sampleRunSpec, baseline, cfg, progressSink, workerLabel)
+                projectRoot, mdl, cacheRoot, targetKey, fpStruct, sampleRunSpec, baseline, cfg, progressSink, workerLabel, stageDirOverride)
             % Builds a Rapid Accelerator master target cleanly inside the current
             % MATLAB process (called either directly in serial mode or inside an
             % isolated 1-worker parpool process).
             if nargin < 9,  progressSink = [];    end
             if nargin < 10, workerLabel  = '[RB]'; end
+            if nargin < 11, stageDirOverride = ''; end
 
             tAll = tic;
             pidVal = batch_sim.RapidAccel.currentPid();
             % Build inside a short OS temp path (e.g. %TEMP%\smr_<pid>) to avoid
             % Windows' 260-char MAX_PATH limit on deep slprj\_sfprj\...\src\*.tlc paths
             % when repo paths or maneuver/controller names are long (e.g. CRG Balkans).
-            stageDir  = fullfile(tempdir, sprintf('smr_%d', round(pidVal)));
+            if ~isempty(stageDirOverride)
+                stageDir = char(stageDirOverride);
+            else
+                stageDir = fullfile(tempdir, sprintf('smr_%d', round(pidVal)));
+            end
             targetDir = fullfile(cacheRoot, targetKey);
             lockDir   = fullfile(cacheRoot, [targetKey '.build_lock']);
 
@@ -652,13 +657,16 @@ classdef RapidAccel
                 afterEach(buildQueue, @(ev) tracker.handleEvent(ev));
             end
 
+            clientPid = round(batch_sim.RapidAccel.currentPid());
             for k = 1:nMiss
                 e = targetMap(missingKeys{k});
+                stageDir = fullfile(tempdir, sprintf('smr_%d_%d', clientPid, k));
                 try
                     f = parfeval(buildPool, @batch_sim.workerBuildRapidTarget, 1, ...
                         projectRoot, mdl, cacheRoot, e.targetKey, e.fingerprint, ...
-                        e.sampleRun, baseline, cfg, workerEnv, buildQueue);
-                    builtMetas{k} = fetchOutputs(f);
+                        e.sampleRun, baseline, cfg, workerEnv, buildQueue, stageDir);
+                    builtMetas{k} = batch_sim.RapidAccel.waitBuildFutureWithProgress( ...
+                        f, stageDir, mdl, e.targetKey, tracker);
                 catch ME
                     if ~cfg.rapidFallbackToNormal
                         rethrow(ME);
@@ -673,6 +681,71 @@ classdef RapidAccel
                             'mem', batch_sim.BatchLog.sampleMemory()));
                     end
                 end
+            end
+        end
+
+        function meta = waitBuildFutureWithProgress(f, stageDir, mdl, targetKey, tracker)
+            % Polls the isolated build worker's short staging dir from the idle
+            % client to stream live codegen / MSVC OBJ / link progress to the TUI.
+            raccelDir = fullfile(stageDir, 'slprj', 'raccel', char(mdl));
+            tBuild = tic;
+            lastEmitSec = 0;
+            lastPhase = '';
+            lastPct = -1;
+            hasTracker = ~isempty(tracker) && isa(tracker, 'batch_sim.Progress');
+
+            while ~strcmp(f.State, 'finished')
+                pause(3.0);
+                if strcmp(f.State, 'finished')
+                    break;
+                end
+                if ~hasTracker
+                    continue;
+                end
+                elapsed = toc(tBuild);
+                [phase, msg, pct] = batch_sim.RapidAccel.inspectBuildStage(raccelDir, mdl);
+                phaseChanged = ~strcmp(phase, lastPhase);
+                pctJumped    = ~isnan(pct) && (lastPct < 0 || (pct - lastPct) >= 5);
+                heartbeatDue = (elapsed - lastEmitSec) >= 30;
+                if phaseChanged || pctJumped || heartbeatDue
+                    tracker.handleEvent(struct( ...
+                        'type', 'rapid_build_progress', 'workerLabel', '[RB]', ...
+                        'targetKey', targetKey, 'phase', phase, 'pct', pct, ...
+                        'elapsed_s', elapsed, 'message', msg));
+                    lastEmitSec = elapsed;
+                    lastPhase   = phase;
+                    if ~isnan(pct), lastPct = pct; end
+                end
+            end
+            meta = fetchOutputs(f);
+        end
+
+        function [phase, msg, pct] = inspectBuildStage(raccelDir, mdl)
+            pct = NaN;
+            if exist(raccelDir, 'dir') ~= 7
+                phase = 'init';
+                msg   = 'Model update & Simscape network compile...';
+                return;
+            end
+            if batch_sim.RapidAccel.hasCompiledBinary(raccelDir, mdl) || ...
+                    exist(fullfile(raccelDir, 'build_rtp.mat'), 'file') == 2
+                phase = 'link';
+                msg   = 'Linking binary & extracting RTP map...';
+                pct   = 98;
+                return;
+            end
+            nC   = numel(dir(fullfile(raccelDir, '*.c')));
+            nObj = numel(dir(fullfile(raccelDir, '*.obj'))) + numel(dir(fullfile(raccelDir, '*.o')));
+            if nObj > 0 && nC > 0
+                phase = 'compile';
+                pct   = min(95, round(100 * nObj / nC));
+                msg   = sprintf('Compiling C -> OBJ: %d/%d', nObj, nC);
+            elseif nC > 0
+                phase = 'codegen';
+                msg   = sprintf('Generating C code (%d .c files)...', nC);
+            else
+                phase = 'init';
+                msg   = 'Model update & Simscape network compile...';
             end
         end
 
@@ -1109,7 +1182,7 @@ classdef RapidAccel
                 if ~tmpEntries(k).isdir
                     continue;
                 end
-                tok = regexp(tmpEntries(k).name, '^smr_(\d+)$', 'tokens', 'once');
+                tok = regexp(tmpEntries(k).name, '^smr_(\d+)(?:_\d+)?$', 'tokens', 'once');
                 if ~isempty(tok)
                     pidNum = str2double(tok{1});
                     if ~batch_sim.WorkerCache.isPidAlive(pidNum)

@@ -80,6 +80,25 @@ classdef BatchLog < handle
                     obj.appendLogLine(sprintf('[%s] %-4s %-17s %s%s', ...
                         tsShort, wLbl, upper(ev.type), char(ev.message), memStr));
 
+                case 'rapid_build_progress'
+                    pctTxt = '';
+                    if isfield(ev, 'pct') && ~isnan(ev.pct)
+                        pctTxt = sprintf(' (%d%%)', round(ev.pct));
+                    end
+                    obj.appendLogLine(sprintf('[%s] %-4s BUILD_PROG        %s%s | elapsed=%.0fs', ...
+                        tsShort, wLbl, char(ev.message), pctTxt, ev.elapsed_s));
+
+                case 'run_progress'
+                    if isfield(ev, 'pct') && ~isnan(ev.pct)
+                        obj.appendLogLine(sprintf('[%s] %-4s RUN_PROG     #%02d %d%% (t=%.2f/%.2fs) | elapsed=%.0fs', ...
+                            tsShort, wLbl, ev.index, round(ev.pct), ev.simTime, ev.stopTime, ev.elapsed_s));
+                    else
+                        phaseTxt = 'running';
+                        if isfield(ev, 'phase') && ~isempty(ev.phase), phaseTxt = char(ev.phase); end
+                        obj.appendLogLine(sprintf('[%s] %-4s RUN_PROG     #%02d %s | elapsed=%.0fs', ...
+                            tsShort, wLbl, ev.index, phaseTxt, ev.elapsed_s));
+                    end
+
                 case 'run_start'
                     if isfield(ev, 'index') && ev.index >= 1 && ev.index <= numel(obj.RunResults)
                         obj.RunResults(ev.index).status = 'RUNNING';
