@@ -50,40 +50,174 @@ classdef ResourceGate < handle
             end
         end
 
-        function [mode, delaySec] = resolveLoadStagger(cfg, effWorkers)
-            % Returns mode: 'off' (1w or staggerLoadSec==0), 'delay' (numeric > 0),
-            % or 'serial' (default for parallel runs: load_gate.lock predecessor lock).
-            delaySec = 0;
+        function policy = evaluateRamPolicy(cfg, effWorkers, execGroups, memSample)
+            % Dynamically calculates required RAM for simultaneous model loads and
+            % cold Normal/FR compiles based on effWorkers + maneuver profile (CRG vs flat),
+            % then compares against live machine headroom to decide load/compile gating.
+            if nargin < 3, execGroups = {}; end
+            if nargin < 4 || isempty(memSample)
+                mem = batch_sim.BatchLog.sampleMemory();
+            else
+                mem = memSample;
+            end
+
+            hasCrg = batch_sim.ResourceGate.groupsContainCrg(execGroups);
+            crgExtraGB = 0.0;
+            if hasCrg
+                crgExtraGB = 0.8;
+            end
+
+            % Measured sm_car footprints: ~4.5 GB/w load burst (+2 GB OS), ~6.0 GB/w compile burst (+2.5 GB OS)
+            neededLoadGB    = round(effWorkers * (4.5 + crgExtraGB) + 2.0, 1);
+            neededCompileGB = round(effWorkers * (6.0 + crgExtraGB) + 2.5, 1);
+
+            freeVals = [mem.sysFreeGB, mem.commitAvailGB];
+            freeVals = freeVals(~isnan(freeVals));
+            if isempty(freeVals)
+                headroomGB = NaN;
+            else
+                headroomGB = min(freeVals);
+            end
+
+            % 1) Resolve load gate mode ('off' | 'serial' | 'delay')
+            loadDelaySec = 0;
             if effWorkers <= 1
-                mode = 'off';
-                return;
-            end
-            if isfield(cfg, 'staggerLoadSec') && ~isempty(cfg.staggerLoadSec) && isnumeric(cfg.staggerLoadSec)
-                val = max(0, double(cfg.staggerLoadSec(1)));
-                if val == 0
-                    mode = 'off';
+                loadMode  = 'off';
+                loadLabel = 'off';
+            elseif isfield(cfg, 'staggerLoadSec') && ~isempty(cfg.staggerLoadSec)
+                rawLoad = cfg.staggerLoadSec;
+                if (ischar(rawLoad) || isstring(rawLoad)) && strcmpi(strtrim(char(rawLoad)), 'serial')
+                    loadMode  = 'serial';
+                    loadLabel = 'serial';
+                elseif isnumeric(rawLoad)
+                    val = max(0, double(rawLoad(1)));
+                    if val == 0
+                        loadMode  = 'off';
+                        loadLabel = 'off';
+                    else
+                        loadMode     = 'delay';
+                        loadDelaySec = val;
+                        loadLabel    = sprintf('%ds', round(val));
+                    end
                 else
-                    mode = 'delay';
-                    delaySec = val;
+                    loadMode  = 'serial';
+                    loadLabel = 'auto:serial';
                 end
+            else
+                % Auto decision from live available RAM vs calculated simultaneous load requirement
+                if ~isnan(headroomGB) && headroomGB >= neededLoadGB
+                    loadMode  = 'off';
+                    loadLabel = 'auto:off';
+                else
+                    loadMode  = 'serial';
+                    loadLabel = 'auto:serial';
+                end
+            end
+
+            % 2) Resolve compile gate mode (true | false)
+            if effWorkers <= 1
+                compileGate  = false;
+                compileLabel = 'off';
+            elseif isfield(cfg, 'staggerCompile') && ~isempty(cfg.staggerCompile) && ...
+                    ~( (ischar(cfg.staggerCompile) || isstring(cfg.staggerCompile)) && ...
+                       strcmpi(strtrim(char(cfg.staggerCompile)), 'auto') )
+                compileGate = logical(cfg.staggerCompile);
+                if compileGate
+                    compileLabel = 'on';
+                else
+                    compileLabel = 'off';
+                end
+            else
+                % Auto decision from live available RAM vs calculated simultaneous compile requirement
+                if ~isnan(headroomGB) && headroomGB >= neededCompileGB
+                    compileGate  = false;
+                    compileLabel = 'auto:off';
+                else
+                    compileGate  = true;
+                    compileLabel = 'auto:on';
+                end
+            end
+
+            policy = struct( ...
+                'effWorkers',      effWorkers, ...
+                'hasCrg',          hasCrg, ...
+                'sysFreeGB',       mem.sysFreeGB, ...
+                'commitAvailGB',   mem.commitAvailGB, ...
+                'headroomGB',      headroomGB, ...
+                'neededLoadGB',    neededLoadGB, ...
+                'neededCompileGB', neededCompileGB, ...
+                'loadMode',        loadMode, ...
+                'loadDelaySec',    loadDelaySec, ...
+                'loadLabel',       loadLabel, ...
+                'compileGate',     compileGate, ...
+                'compileLabel',    compileLabel);
+        end
+
+        function cfg = attachSessionRamPolicy(cfg, effWorkers, execGroups, verbose)
+            if nargin < 4, verbose = true; end
+            policy = batch_sim.ResourceGate.evaluateRamPolicy(cfg, effWorkers, execGroups);
+            cfg.ramPolicy = policy;
+            if verbose && effWorkers > 1
+                profTxt = 'flat';
+                if policy.hasCrg, profTxt = 'CRG'; end
+                fprintf('[ram] Auto RAM budget (%dw, %s): avail=%.1f GB (free=%.1f, commit=%.1f) | loadNeed=%.1f GB -> loadGate=%s | compileNeed=%.1f GB -> compileGate=%s\n', ...
+                    effWorkers, profTxt, policy.headroomGB, policy.sysFreeGB, policy.commitAvailGB, ...
+                    policy.neededLoadGB, policy.loadLabel, policy.neededCompileGB, policy.compileLabel);
+            end
+        end
+
+        function [mode, delaySec] = resolveLoadStagger(cfg, effWorkers)
+            % Returns mode: 'off', 'delay' (numeric > 0), or 'serial' (load_gate.lock).
+            if isfield(cfg, 'ramPolicy') && isstruct(cfg.ramPolicy) && isfield(cfg.ramPolicy, 'loadMode')
+                mode     = char(cfg.ramPolicy.loadMode);
+                delaySec = double(cfg.ramPolicy.loadDelaySec);
                 return;
             end
-            mode = 'serial';
+            p = batch_sim.ResourceGate.evaluateRamPolicy(cfg, effWorkers);
+            mode     = p.loadMode;
+            delaySec = p.loadDelaySec;
         end
 
         function label = describeLoadStagger(cfg, effWorkers)
-            [mode, delaySec] = batch_sim.ResourceGate.resolveLoadStagger(cfg, effWorkers);
-            switch mode
-                case 'serial', label = 'serial';
-                case 'delay',  label = sprintf('%ds', round(delaySec));
-                otherwise,     label = 'off';
+            if isfield(cfg, 'ramPolicy') && isstruct(cfg.ramPolicy) && isfield(cfg.ramPolicy, 'loadLabel')
+                label = char(cfg.ramPolicy.loadLabel);
+                return;
             end
+            p = batch_sim.ResourceGate.evaluateRamPolicy(cfg, effWorkers);
+            label = p.loadLabel;
+        end
+
+        function tf = shouldUseCompileGate(cfg)
+            if isfield(cfg, 'ramPolicy') && isstruct(cfg.ramPolicy) && isfield(cfg.ramPolicy, 'compileGate')
+                tf = logical(cfg.ramPolicy.compileGate);
+                return;
+            end
+            if isfield(cfg, 'staggerCompile') && ~isempty(cfg.staggerCompile) && ...
+                    (islogical(cfg.staggerCompile) || isnumeric(cfg.staggerCompile))
+                tf = logical(cfg.staggerCompile);
+                return;
+            end
+            effW = 2;
+            if isfield(cfg, 'numWorkers') && ~isempty(cfg.numWorkers)
+                effW = double(cfg.numWorkers);
+            end
+            p = batch_sim.ResourceGate.evaluateRamPolicy(cfg, effW);
+            tf = p.compileGate;
+        end
+
+        function label = describeCompileGate(cfg, effWorkers)
+            if isfield(cfg, 'ramPolicy') && isstruct(cfg.ramPolicy) && isfield(cfg.ramPolicy, 'compileLabel')
+                label = char(cfg.ramPolicy.compileLabel);
+                return;
+            end
+            p = batch_sim.ResourceGate.evaluateRamPolicy(cfg, effWorkers);
+            label = p.compileLabel;
         end
 
         function lease = acquireLoadGate(projectRoot, slotRank, effWorkers, cfg, workerLabel, progressSink)
             % Serializes parallel worker load_system('sm_car') via load_gate.lock
-            % (default) or applies an explicit numeric staggerLoadSec delay, followed
-            % by a live commitFree headroom check. Caller releases lease via onCleanup.
+            % when RAM headroom < neededLoadGB (or explicit 'serial'), applies fixed
+            % delay if numeric staggerLoadSec > 0, or runs unlocked when RAM is ample.
             lease = batch_sim.ResourceGate();
             [mode, staggerSec] = batch_sim.ResourceGate.resolveLoadStagger(cfg, effWorkers);
             if strcmp(mode, 'off')
@@ -104,7 +238,7 @@ classdef ResourceGate < handle
                 return;
             end
 
-            % Default 'serial' mode: brief rank tie-breaker so [W1] loads first,
+            % 'serial' mode: brief rank tie-breaker so [W1] loads first,
             % then acquire atomic PID-validated load_gate.lock until load finishes.
             if rankIdx > 1
                 pause(min(2.0, 0.25 * (rankIdx - 1)));
@@ -117,7 +251,7 @@ classdef ResourceGate < handle
         function lease = acquireCompileGate(projectRoot, workerLabel, progressSink, cfg)
             % Acquire mutual-exclusion compile lock before cold Normal/FR sim().
             lease = batch_sim.ResourceGate();
-            if isfield(cfg, 'staggerCompile') && ~logical(cfg.staggerCompile)
+            if ~batch_sim.ResourceGate.shouldUseCompileGate(cfg)
                 return;
             end
             lease = batch_sim.ResourceGate.acquireNamedGate( ...
@@ -283,6 +417,30 @@ classdef ResourceGate < handle
                     return;
                 end
                 pause(1.0);
+            end
+        end
+
+        function tf = groupsContainCrg(execGroups)
+            tf = false;
+            if isempty(execGroups)
+                return;
+            end
+            for g = 1:numel(execGroups)
+                grp = execGroups{g};
+                if ~isstruct(grp) || ~isfield(grp, 'runs')
+                    continue;
+                end
+                for r = 1:numel(grp.runs)
+                    rs = grp.runs{r};
+                    if isfield(rs, 'maneuver') && contains(lower(char(rs.maneuver)), 'crg')
+                        tf = true;
+                        return;
+                    end
+                    if isfield(rs, 'tireClass') && strcmpi(strtrim(char(rs.tireClass)), 'MFMbody')
+                        tf = true;
+                        return;
+                    end
+                end
             end
         end
 

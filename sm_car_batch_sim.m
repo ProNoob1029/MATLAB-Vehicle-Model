@@ -136,6 +136,7 @@ function summary = sm_car_batch_sim(userCfg)
     effWorkers = batch_sim.Execution.resolveWorkers(reqWorkers, nRuns, cfg);
     isRapid    = batch_sim.RapidAccel.isRapidMode(cfg);
     execGroups = batch_sim.Execution.buildGroups(normRuns, cfg.useFastRestart, effWorkers, isRapid);
+    cfg        = batch_sim.ResourceGate.attachSessionRamPolicy(cfg, effWorkers, execGroups, true);
 
     batchLog = batch_sim.BatchLog(cfg, normRuns, execGroups, effWorkers);
     tracker  = batch_sim.Progress(nRuns, numel(execGroups), effWorkers, batchLog);
@@ -149,8 +150,12 @@ function summary = sm_car_batch_sim(userCfg)
 
     % Prepare / cache-verify / build Rapid Accelerator master targets before sweep dispatch
     if isRapid
-        [execGroups, ~] = batch_sim.RapidAccel.ensureMasterTargets( ...
+        [execGroups, rapidSummary] = batch_sim.RapidAccel.ensureMasterTargets( ...
             projectRoot, mdl, execGroups, baseline, cfg, effWorkers, workerEnv, tracker);
+        if rapidSummary.builtTargets > 0 && effWorkers > 1
+            % Re-evaluate live RAM after isolated build worker released its heap
+            cfg = batch_sim.ResourceGate.attachSessionRamPolicy(cfg, effWorkers, execGroups, true);
+        end
     end
 
     tracker.printBanner(cfg, execGroups);

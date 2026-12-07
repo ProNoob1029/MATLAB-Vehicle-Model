@@ -53,7 +53,7 @@ classdef Progress < handle
             lmTxt  = batch_sim.Progress.onOff(cfg.lowMemoryMode);
             zipTxt = batch_sim.Progress.onOff(cfg.createZip);
             stgLoadTxt = batch_sim.ResourceGate.describeLoadStagger(cfg, obj.NumWorkers);
-            stgCmpTxt  = batch_sim.Progress.onOff(~isfield(cfg, 'staggerCompile') || logical(cfg.staggerCompile));
+            stgCmpTxt  = batch_sim.ResourceGate.describeCompileGate(cfg, obj.NumWorkers);
             cacheTxt = 'pid';
             if ~isfield(cfg, 'persistentWorkerCache') || logical(cfg.persistentWorkerCache)
                 if isfield(cfg, 'cleanWorkerCache') && logical(cfg.cleanWorkerCache)

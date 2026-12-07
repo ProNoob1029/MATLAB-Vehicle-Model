@@ -215,7 +215,7 @@ classdef Execution
                         % Serialize concurrent cold compiles across parallel workers to cap RAM spikes;
                         % StartFcn releases the gate automatically the instant compilation ends.
                         compileGate = [];
-                        if execCtx.isParallel && isfield(cfg, 'staggerCompile') && logical(cfg.staggerCompile)
+                        if execCtx.isParallel && batch_sim.ResourceGate.shouldUseCompileGate(cfg)
                             compileGate = batch_sim.ResourceGate.acquireCompileGate( ...
                                 execCtx.projectRoot, workerLabel, progressSink, cfg);
                             startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
@@ -302,7 +302,7 @@ classdef Execution
                             stopTimeStr = batch_sim.Execution.resolveStopTimeStr(runSpec, groupDefaultStopTime);
 
                             compileGate = [];
-                            if execCtx.isParallel && isfield(cfg, 'staggerCompile') && logical(cfg.staggerCompile)
+                            if execCtx.isParallel && batch_sim.ResourceGate.shouldUseCompileGate(cfg)
                                 compileGate = batch_sim.ResourceGate.acquireCompileGate( ...
                                     execCtx.projectRoot, workerLabel, progressSink, cfg);
                                 startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
@@ -479,7 +479,7 @@ classdef Execution
 
                         compileGate = [];
                         startHook = struct('attached', false, 'origStartFcn', '', 'mdl', char(mdl));
-                        if execCtx.isParallel && isfield(cfg, 'staggerCompile') && logical(cfg.staggerCompile)
+                        if execCtx.isParallel && batch_sim.ResourceGate.shouldUseCompileGate(cfg)
                             compileGate = batch_sim.ResourceGate.acquireCompileGate( ...
                                 execCtx.projectRoot, workerLabel, progressSink, cfg);
                             startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);

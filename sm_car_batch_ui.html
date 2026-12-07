@@ -427,22 +427,31 @@
           </label>
         </div>
         <div class="grid-3" style="margin-top:8px;">
-          <label class="field" title="Blank = serialized load_gate.lock (each worker waits for predecessor's load_system to finish). 0 = simultaneous; &gt;0 = fixed delay (s).">
+          <label class="field" title="Blank = Auto (calculates needed RAM vs live free RAM; serializes load_gate.lock only when tight). 0 = simultaneous; &gt;0 = fixed delay (s).">
             Model Load Stagger (s)
-            <input type="number" id="cfgStaggerLoadSec" min="0" step="1" placeholder="Auto (serial lock)" />
+            <input type="number" id="cfgStaggerLoadSec" min="0" step="1" placeholder="Auto (RAM-based)" />
+          </label>
+          <label class="field" title="Auto calculates needed compile RAM vs live free RAM (serializes compile_gate.lock on 16 GB; runs parallel on 32–64+ GB).">
+            Compile Gate (Normal/FR)
+            <select id="cfgStaggerCompile">
+              <option value="auto">Auto (RAM-based)</option>
+              <option value="true">Always serialize (compile_gate)</option>
+              <option value="false">Off (parallel compiles)</option>
+            </select>
           </label>
           <label class="field" title="Windows commitFree / Linux MemAvailable floor before load or compile (0 = disable).">
             Min Free Commit Guard (GB)
             <input type="number" id="cfgMinFreeCommitGB" min="0" step="0.5" value="1.5" />
           </label>
-          <label class="field">
+        </div>
+        <div class="grid-3" style="margin-top:8px;">
+          <label class="field" style="grid-column: span 3;">
             Custom Output Dir (optional)
             <input type="text" id="cfgOutputDir" placeholder="Default: work/batch_exports/batch_<timestamp>" />
           </label>
         </div>
         <div class="check-grid">
           <label class="check" title="Groups same-maneuver tunable sweeps (muScale, tvParams, stopTime) to skip recompiles"><input type="checkbox" id="cfgFastRestart" checked /> Fast Restart (compatible sweeps)</label>
-          <label class="check" title="Serializes concurrent Normal/FR model compiles across workers (auto-releases at StartFcn) to prevent RAM spikes"><input type="checkbox" id="cfgStaggerCompile" checked /> Staggered compile gate (RAM guard)</label>
           <label class="check" title="Fall back automatically to Normal+FR for runs incompatible with Rapid Accel (mass/customHook/unmapped param)"><input type="checkbox" id="cfgRapidFallback" checked /> Rapid Accel fallback to Normal</label>
           <label class="check" title="Force rebuild of cached Rapid Accelerator master target(s) in work/rapid_targets"><input type="checkbox" id="cfgRebuildRapid" /> Rebuild cached Rapid target(s)</label>
           <label class="check" title="Skips loading sm_car on the parallel client (lightweight bootstrap), saving ~2.5 GB RAM and ~90 s startup"><input type="checkbox" id="cfgLowMemory" checked /> Low-memory mode (lightweight parallel client)</label>
@@ -635,7 +644,7 @@
       numWorkers: 1,
       useFastRestart: true,
       staggerLoadSec: '',
-      staggerCompile: true,
+      staggerCompile: 'auto',
       minFreeCommitGB: 1.5,
       rapidFallbackToNormal: true,
       rebuildRapidTarget: false,
@@ -693,7 +702,6 @@
       simulationMode: state.settings.simulationMode || 'normal',
       numWorkers: Number(state.settings.numWorkers) || 1,
       useFastRestart: state.settings.useFastRestart,
-      staggerCompile: state.settings.staggerCompile,
       minFreeCommitGB: state.settings.minFreeCommitGB === '' ? 1.5 : Number(state.settings.minFreeCommitGB),
       rapidFallbackToNormal: state.settings.rapidFallbackToNormal,
       rebuildRapidTarget: state.settings.rebuildRapidTarget,
@@ -711,6 +719,11 @@
       enableFallbackManeuvers: state.settings.enableFallbackManeuvers,
       continueOnError: state.settings.continueOnError
     };
+    if (state.settings.staggerCompile === 'true' || state.settings.staggerCompile === true) {
+      cfg.staggerCompile = true;
+    } else if (state.settings.staggerCompile === 'false' || state.settings.staggerCompile === false) {
+      cfg.staggerCompile = false;
+    }
     if (state.settings.staggerLoadSec !== '' && state.settings.staggerLoadSec !== null && !Number.isNaN(Number(state.settings.staggerLoadSec))) {
       cfg.staggerLoadSec = Number(state.settings.staggerLoadSec);
     }
@@ -805,7 +818,6 @@
       `cfg.simulationMode          = ${mStr(cfg.simulationMode)};`,
       `cfg.numWorkers              = ${cfg.numWorkers};`,
       `cfg.useFastRestart          = ${cfg.useFastRestart};`,
-      `cfg.staggerCompile          = ${cfg.staggerCompile};`,
       `cfg.minFreeCommitGB         = ${cfg.minFreeCommitGB};`,
       `cfg.rapidFallbackToNormal   = ${cfg.rapidFallbackToNormal};`,
       `cfg.rebuildRapidTarget      = ${cfg.rebuildRapidTarget};`,
@@ -823,6 +835,9 @@
       `cfg.enableFallbackManeuvers = ${cfg.enableFallbackManeuvers};`,
       `cfg.continueOnError         = ${cfg.continueOnError};`
     ];
+    if (cfg.staggerCompile !== undefined) {
+      lines.push(`cfg.staggerCompile          = ${cfg.staggerCompile};`);
+    }
     if (cfg.staggerLoadSec !== undefined) {
       lines.push(`cfg.staggerLoadSec          = ${cfg.staggerLoadSec};`);
     }
@@ -1259,7 +1274,8 @@
     document.getElementById('cfgNumWorkers').value = String(state.settings.numWorkers);
     document.getElementById('cfgFastRestart').checked = state.settings.useFastRestart;
     document.getElementById('cfgStaggerLoadSec').value = state.settings.staggerLoadSec === null || state.settings.staggerLoadSec === undefined ? '' : String(state.settings.staggerLoadSec);
-    document.getElementById('cfgStaggerCompile').checked = state.settings.staggerCompile;
+    const scVal = state.settings.staggerCompile;
+    document.getElementById('cfgStaggerCompile').value = (scVal === true || scVal === 'true') ? 'true' : (scVal === false || scVal === 'false') ? 'false' : 'auto';
     document.getElementById('cfgMinFreeCommitGB').value = String(state.settings.minFreeCommitGB ?? 1.5);
     document.getElementById('cfgRapidFallback').checked = state.settings.rapidFallbackToNormal;
     document.getElementById('cfgRebuildRapid').checked = state.settings.rebuildRapidTarget;
@@ -1436,7 +1452,7 @@
   });
   bindSetting('cfgFastRestart', 'useFastRestart', true);
   bindSetting('cfgStaggerLoadSec', 'staggerLoadSec', false);
-  bindSetting('cfgStaggerCompile', 'staggerCompile', true);
+  bindSetting('cfgStaggerCompile', 'staggerCompile', false);
   bindSetting('cfgMinFreeCommitGB', 'minFreeCommitGB', false);
   bindSetting('cfgRapidFallback', 'rapidFallbackToNormal', true);
   bindSetting('cfgRebuildRapid', 'rebuildRapidTarget', true);
