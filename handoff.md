@@ -73,14 +73,16 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 | `+batch_sim/IO.m` | 108 | `-v7` (auto-upgrading to `-v7.3` >2 GB) MAT export, filename slugging, manifest CSV, ZIP (bundling `batch.log`, `batch_events.jsonl`, `batch_config_snapshot.json`), SDI cleanup. |
 | `run_batch_headless.bat` / `.sh` | 302 / 314 | Headless `-batch` launchers with colorized pre-flight host/RAM/JSON dashboard and CLI flags (`--default`, `--workers N`, `--rapid`, `--rebuild-rapid`, `--no-zip`, `--clean-cache`, `--log <file>`, `--no-color`, `--no-pause`, `-h`). |
 | `sm_car_batch_ui.html` | 1,580 | Standalone zero-dependency browser config builder (synced with Rapid Accel, RAM stagger/guard, `enableBatchLog`, `persistentWorkerCache`, `cleanWorkerCache`, `PostBus`, and all CLI flags). |
-| `Batch_Simulation_User_Guide.docx` | 10 pp | Team usage tutorial (Word COM verified, up to date through Phase 11 + MFMbody/MAX_PATH fixes). |
-| `Batch_Simulation_Technical_Reference.docx` | 16 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator engine & benchmarks, Phases 1–11 timeline, quirks, TODO roadmap (Word COM verified, up to date). |
+| `Batch_Simulation_User_Guide.docx` | 10 pp | Team usage tutorial (Word COM verified: 10 pp, 2,742 words, up to date through Phase 12). |
+| `Batch_Simulation_Technical_Reference.docx` | 18 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator engine & benchmarks, Phases 1–12 timeline, quirks, TODO roadmap (Word COM verified: 18 pp, 5,310 words, up to date). |
 
 ---
 
 ## 5. Recent Completed Commits & Verified Results (`DESKTOP-DRAGOS`)
 
-- **Shared `Util.m` + `Execution.m` Refactor:** Extracted `+batch_sim/Util.m` (PID/host/JSON/atomic dir-lock/fileGen helpers) and unified `finalizeRunOutput`/`recordRunFailure` in `Execution.m`, removing `~407` duplicated lines (`net -244` lines) with zero behavior change.
+- **`18b9a95`** — Serialize parallel worker `load_system('sm_car')` via atomic PID-validated `load_gate.lock` by default (`cfg.staggerLoadSec = []` -> `'serial'`, `0` -> `'off'`, `>0` -> fixed delay), synced banner, `batch.log`, and `sm_car_batch_ui.html`. Verified E2E:
+  - **2w Serialized Load Gate Test (`WOT Braking`, 2 × 2 s Rapid):** 2/2 OK (`5m 26s`, exit code `0`), `[W2]` waited `58.8 s` on `load_gate.lock` until the exact second `[W1]` finished loading, keeping `free >= 2.04 GB` and `commitFree >= 4.36 GB` throughout.
+- **`fb05382`** — Extracted `+batch_sim/Util.m` (PID/host/JSON/atomic dir-lock/fileGen helpers) and unified `finalizeRunOutput`/`recordRunFailure` in `Execution.m`, removing `~407` duplicated lines (`net -230` lines) with zero behavior change; passed `checkcode` + MATLAB functional unit tests.
 - **`cd77271`** — Add live Rapid build (`[RB] BUILD` phases + `.obj/.c` %) and simulation (`[W#] PROG` exact Normal/FR `simTime %` + Rapid learned-rate `~XX%` ETA) progress updates to TUI and `batch.log`. Verified E2E:
   - **2w Mixed Rapid + Normal Progress Test (`WOT Braking`, 3 × 6 s):** 3/3 OK (`8m 43s`, exit code `0`), live `PROG` bars confirmed on both `[W1]` Rapid (`~26%` -> `~52%` -> `~78%` ETA) and `[W2]` Normal (`Compiling / initializing...` -> `1%` -> `79%`).
 - **`cf64557` / `dd6f514` / `c7ffc63`** — `CRG Balkans` Rapid Accelerator E2E verified on `D:\Formula`:
@@ -108,8 +110,8 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 
 ## 7. Prioritized Next Steps
 
-1. *(Optional)* **Move Rapid build staging dir onto `D:`** (e.g. `D:\Formula\.smr_<pid>_<k>` when shorter than 260-char budget) so MSVC `.obj` build I/O also stays off the Windows `C:` SSD.
-2. *(Optional)* **Add `MFMbody` tire friction scaling (`LMUX`/`LMUY`)** so `muScale` affects CRG track tire grip as well as `MFEval` maneuvers.
-3. **Dynamic Per-Run Work-Stealing** for Rapid Accelerator heterogeneous-duration sweeps (so shorter/longer runs balance dynamically across workers instead of static contiguous chunks).
-4. **Serial Headless R2026b Exit Guard** for `numWorkers == 1` `-batch` runs (`java.lang.Runtime.getRuntime().halt(0)` after flushing logs/ZIP).
-5. **Sync Word `.docx` guides** (`Batch_Simulation_User_Guide.docx` & `Batch_Simulation_Technical_Reference.docx`) with the `CRG Balkans` Rapid benchmark, live TUI progress bars, serialized `load_gate.lock`, and `+batch_sim/Util.m`.
+1. *(Optional)* **Persist learned Rapid `secPerSimSec` rate in `rapid_meta.json`** (~15 lines) so even Run #1 of a fresh cached batch displays `~XX%` ETA immediately.
+2. *(Optional)* **Move Rapid build staging dir onto `D:`** (e.g. `D:\Formula\.smr_<pid>_<k>` when shorter than 260-char budget) so MSVC `.obj` build I/O also stays off the Windows `C:` SSD.
+3. *(Optional)* **Add `MFMbody` tire friction scaling (`LMUX`/`LMUY`)** so `muScale` affects CRG track tire grip as well as `MFEval` maneuvers.
+4. **Dynamic Per-Run Work-Stealing** for Rapid Accelerator heterogeneous-duration sweeps (so shorter/longer runs balance dynamically across workers instead of static contiguous chunks).
+5. **Serial Headless R2026b Exit Guard** for `numWorkers == 1` `-batch` runs (`java.lang.Runtime.getRuntime().halt(0)` after flushing logs/ZIP).
