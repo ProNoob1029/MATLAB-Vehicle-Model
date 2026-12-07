@@ -40,18 +40,7 @@ classdef WorkerCache < handle
                 return;
             end
             obj.Released = true;
-            try
-                if exist(obj.LockDir, 'dir') ~= 7
-                    return;
-                end
-                owner = batch_sim.Util.readJsonSafe(fullfile(obj.LockDir, 'owner.json'));
-                % Only delete if unowned or still owned by this exact worker process
-                if isempty(owner) || (isfield(owner, 'pid') && owner.pid == obj.OwnerPid && ...
-                        isfield(owner, 'host') && strcmpi(char(owner.host), obj.OwnerHost))
-                    rmdir(obj.LockDir, 's');
-                end
-            catch
-            end
+            batch_sim.Util.releaseLockByOwner(obj.LockDir, obj.OwnerPid, obj.OwnerHost);
         end
 
         function desc = describe(obj)

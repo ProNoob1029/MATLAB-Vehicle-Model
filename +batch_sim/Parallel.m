@@ -38,20 +38,38 @@ classdef Parallel
                 afterEach(progressQueue, @(ev) tracker.handleEvent(ev));
             end
 
-            nGroups = numel(execGroups);
-            futures(1, nGroups) = parallel.FevalFuture;
-            for g = 1:nGroups
-                futures(g) = parfeval(pool, @batch_sim.workerRunGroup, 1, ...
-                    projectRoot, mdl, execGroups{g}, baseline, cfg, totalRuns, workerEnv, progressQueue, effWorkers);
-            end
-            cancelGuard = onCleanup(@() batch_sim.Parallel.cancelPendingFutures(futures)); %#ok<NASGU>
+            % Bounded sliding-window work-stealing dispatch: keeps at most
+            % pool.NumWorkers futures in flight at once (O(W) client memory even
+            % for 500-run overnight sweeps) and immediately feeds the next queued
+            % task to whichever worker finishes first.
+            nGroups     = numel(execGroups);
+            maxInFlight = min(nGroups, pool.NumWorkers);
+            futBox      = containers.Map('KeyType', 'char', 'ValueType', 'any');
+            futBox('active') = parallel.FevalFuture.empty(1, 0);
+            nextIdx     = 1;
+            cancelGuard = onCleanup(@() batch_sim.Parallel.cancelFuturesBox(futBox)); %#ok<NASGU>
 
-            fprintf('[parpool] Dispatched %d group(s) across %d worker(s) (live progress active)...\n\n', ...
-                nGroups, pool.NumWorkers);
+            activeFutures = parallel.FevalFuture.empty(1, 0);
+            while numel(activeFutures) < maxInFlight && nextIdx <= nGroups
+                activeFutures(end+1) = parfeval(pool, @batch_sim.workerRunGroup, 1, ...
+                    projectRoot, mdl, execGroups{nextIdx}, baseline, cfg, totalRuns, workerEnv, progressQueue, effWorkers); %#ok<AGROW>
+                nextIdx = nextIdx + 1;
+            end
+            futBox('active') = activeFutures;
+
+            hasSteal = any(cellfun(@(g) isfield(g, 'workStealing') && logical(g.workStealing), execGroups));
+            if hasSteal
+                fprintf('[parpool] Dynamic work-stealing active: %d task(s) across %d worker(s) (max %d in-flight)...\n\n', ...
+                    nGroups, pool.NumWorkers, maxInFlight);
+            else
+                fprintf('[parpool] Dispatched %d group(s) across %d worker(s) (live progress active)...\n\n', ...
+                    nGroups, pool.NumWorkers);
+            end
 
             for completed = 1:nGroups
+                doneIdx = [];
                 try
-                    [~, grpRes] = fetchNext(futures);
+                    [doneIdx, grpRes] = fetchNext(activeFutures);
                     for k = 1:numel(grpRes)
                         r = grpRes(k);
                         results(r.index) = r;
@@ -73,6 +91,32 @@ classdef Parallel
                         rethrow(ME);
                     end
                 end
+
+                % Remove the finished/failed future from activeFutures (preferring
+                % an errored future on catch so a sibling finished result is never dropped)
+                if ~isempty(doneIdx) && doneIdx >= 1 && doneIdx <= numel(activeFutures)
+                    activeFutures(doneIdx) = [];
+                else
+                    errMask = arrayfun(@(f) ~isvalid(f) || (strcmp(f.State, 'finished') && ~isempty(f.Error)), activeFutures);
+                    if any(errMask)
+                        activeFutures(find(errMask, 1)) = [];
+                    else
+                        finMask = arrayfun(@(f) strcmp(f.State, 'finished'), activeFutures);
+                        if any(finMask)
+                            activeFutures(find(finMask, 1)) = [];
+                        elseif ~isempty(activeFutures)
+                            activeFutures(1) = [];
+                        end
+                    end
+                end
+
+                % Immediately feed next queued task to the newly idle worker
+                if nextIdx <= nGroups
+                    activeFutures(end+1) = parfeval(pool, @batch_sim.workerRunGroup, 1, ...
+                        projectRoot, mdl, execGroups{nextIdx}, baseline, cfg, totalRuns, workerEnv, progressQueue, effWorkers); %#ok<AGROW>
+                    nextIdx = nextIdx + 1;
+                end
+                futBox('active') = activeFutures;
             end
 
             % Mark any unpopulated runs (from an unhandled worker crash) as FAILED
@@ -109,6 +153,15 @@ classdef Parallel
                     batch_sim.WorkerCache.releaseAllOnPool(pool);
                     fprintf('[parpool] Shutting down pool to release worker RAM...\n');
                     delete(pool);
+                end
+            catch
+            end
+        end
+
+        function cancelFuturesBox(futBox)
+            try
+                if ~isempty(futBox) && isvalid(futBox) && isKey(futBox, 'active')
+                    batch_sim.Parallel.cancelPendingFutures(futBox('active'));
                 end
             catch
             end

@@ -43,6 +43,7 @@ classdef Config
             cfg.minFreeCommitGB         = 1.5;       % RAM guardrail (Windows commitFree / Linux MemAvailable GB) before load/compile (0 = disable)
             cfg.shutDownPoolAfterBatch  = false;     % Set true to delete(gcp) after batch to immediately free worker RAM
             cfg.lowMemoryMode           = true;      % Skips loading sm_car on parallel client (saves ~2.5 GB RAM & ~90 s) & avoids R2026b close_system hangs
+            cfg.headlessSerialExitGuard = true;      % Auto-exits cleanly via Runtime.halt(0) in top-level serial -batch runs (R2026b shutdown hang workaround)
             cfg.enableBatchLog          = true;      % Crash-resilient batch.log, batch_events.jsonl, error dumps & incremental manifest
             cfg.persistentWorkerCache   = true;      % Reuse lock-protected work/par_worker_slot_1..N caches across batches (avoids orphaned PID folders)
             cfg.cleanWorkerCache        = false;     % Set true to wipe unlocked worker cache slots before starting a batch

@@ -2,7 +2,7 @@ classdef IO
 %BATCH_SIM.IO MAT export, filename slugging, manifest/ZIP output, and SDI cleanup.
 
     methods (Static)
-        function saveDatasetMat(matPath, data, matVersion) %#ok<INUSD>
+        function saveDatasetMat(matPath, data, matVersion)
             % Save variable named `data` (matching Simulation Data Inspector MAT export).
             % Auto-upgrades to -v7.3 if -v7 hits the 2 GB MAT-file limit.
             if isempty(matVersion) || strcmpi(matVersion, '-v7')
@@ -27,8 +27,8 @@ classdef IO
         end
 
         function baseName = buildFilename(idx, runSpec)
-            manSlug  = batch_sim.IO.sanitizeSlug(runSpec.maneuver);
-            tagSlug  = batch_sim.IO.sanitizeSlug(runSpec.tag);
+            manSlug  = batch_sim.Util.slug(runSpec.maneuver, 'unnamed');
+            tagSlug  = batch_sim.Util.slug(runSpec.tag, 'unnamed');
             baseName = sprintf('%02d_%s__%s', idx, manSlug, tagSlug);
         end
 
@@ -92,16 +92,6 @@ classdef IO
                     Simulink.sdi.deleteRun(k);
                 end
             catch
-            end
-        end
-    end
-
-    methods (Static, Access = private)
-        function s = sanitizeSlug(str)
-            s = regexprep(char(str), '[^a-zA-Z0-9]+', '_');
-            s = regexprep(s, '^_+|_+$', '');
-            if isempty(s)
-                s = 'unnamed';
             end
         end
     end

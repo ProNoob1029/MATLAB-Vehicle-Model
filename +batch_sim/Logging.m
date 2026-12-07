@@ -118,7 +118,7 @@ classdef Logging
                         continue;
                     end
 
-                    if numel(tokens) == 1
+                    if isscalar(tokens)
                         if ~isempty(elem)
                             dsOut = dsOut.addElement(elem, elemName);
                         else

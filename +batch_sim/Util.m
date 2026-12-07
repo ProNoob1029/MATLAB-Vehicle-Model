@@ -45,12 +45,31 @@ classdef Util
         function writeJsonSafe(filePath, data)
             try
                 txt = jsonencode(data, 'PrettyPrint', true);
-                fid = fopen(filePath, 'w');
-                if fid ~= -1
-                    fwrite(fid, txt, 'char');
-                    fclose(fid);
+                tmpPath = sprintf('%s.tmp_%d_%d', char(filePath), ...
+                    round(batch_sim.Util.currentPid()), randi(99999));
+                fid = fopen(tmpPath, 'w');
+                if fid == -1
+                    return;
                 end
+                fwrite(fid, txt, 'char');
+                fclose(fid);
+                movefile(tmpPath, filePath, 'f');
             catch
+                try
+                    if exist('tmpPath', 'var') && isfile(tmpPath), delete(tmpPath); end
+                catch
+                end
+            end
+        end
+
+        function s = slug(str, fallback)
+            if nargin < 2 || isempty(fallback)
+                fallback = 'x';
+            end
+            s = regexprep(char(str), '[^a-zA-Z0-9]+', '_');
+            s = regexprep(s, '^_+|_+$', '');
+            if isempty(s)
+                s = char(fallback);
             end
         end
 

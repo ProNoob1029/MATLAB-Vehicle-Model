@@ -132,7 +132,81 @@ classdef Execution
             end
         end
 
-        function grpResults = runGroup(mdl, grp, baseline, cfg, totalRuns, workerPrefix, progressSink, execCtx)
+        function groups = expandRapidGroupsForWorkStealing(execGroups, effWorkers)
+            % Unpacks confirmed Rapid Accelerator groups into 1-run work-stealing
+            % tasks when running in parallel (effWorkers > 1), sorted by descending
+            % estimated duration (LPT scheduling) so heterogeneous-duration sweeps
+            % balance dynamically across workers with zero model reload or sync cost.
+            % Normal + FastRestart groups stay intact to preserve Fast Restart reuse.
+            groups = execGroups;
+            if effWorkers <= 1 || isempty(execGroups)
+                return;
+            end
+
+            normalGroups = {};
+            rapidTasks   = {};
+            rapidCosts   = [];
+            rapidIdx     = [];
+
+            for g = 1:numel(execGroups)
+                grp = execGroups{g};
+                isRa = isfield(grp, 'useRapidAccel') && logical(grp.useRapidAccel) && ...
+                    isfield(grp, 'rapidTarget') && ~isempty(grp.rapidTarget);
+                if ~isRa
+                    normalGroups{end+1} = grp; %#ok<AGROW>
+                    continue;
+                end
+
+                rt = grp.rapidTarget;
+                defaultStop = 40.0;
+                if isfield(rt, 'defaultStopTime') && ~isempty(rt.defaultStopTime)
+                    ds = str2double(char(rt.defaultStopTime));
+                    if isfinite(ds) && ds > 0
+                        defaultStop = ds;
+                    end
+                end
+                rateFactor = 1.0;
+                if isfield(rt, 'secPerSimSec') && isnumeric(rt.secPerSimSec) && ...
+                        isscalar(rt.secPerSimSec) && isfinite(rt.secPerSimSec) && rt.secPerSimSec > 0
+                    rateFactor = double(rt.secPerSimSec);
+                end
+
+                for k = 1:numel(grp.indices)
+                    rSpec = grp.runs{k};
+                    stopVal = defaultStop;
+                    if ~isempty(rSpec.stopTime) && isnumeric(rSpec.stopTime) && ...
+                            isfinite(double(rSpec.stopTime)) && double(rSpec.stopTime) > 0
+                        stopVal = double(rSpec.stopTime);
+                    end
+                    task = struct( ...
+                        'indices',          grp.indices(k), ...
+                        'runs',             {grp.runs(k)}, ...
+                        'allowFastRestart', false, ...
+                        'allowRapidAccel',  true, ...
+                        'useRapidAccel',    true, ...
+                        'rapidTarget',      rt, ...
+                        'workStealing',     true);
+                    rapidTasks{end+1} = task; %#ok<AGROW>
+                    rapidCosts(end+1) = stopVal * rateFactor; %#ok<AGROW>
+                    rapidIdx(end+1)   = grp.indices(k); %#ok<AGROW>
+                end
+            end
+
+            if isempty(rapidTasks)
+                return;
+            end
+
+            % Sort Rapid tasks LPT (longest estimated duration first, tie-break by index)
+            [~, order] = sortrows([-rapidCosts(:), rapidIdx(:)]);
+            rapidTasks = rapidTasks(order);
+
+            % Dispatch heavier Normal+FR groups first so fallbacks never trail at the end,
+            % followed by LPT-ordered Rapid work-stealing tasks.
+            combined = [normalGroups(:); rapidTasks(:)];
+            groups = combined;
+        end
+
+        function grpResults = runGroup(mdl, grp, baseline, cfg, ~, workerPrefix, progressSink, execCtx)
             if nargin < 7
                 progressSink = [];
             end
@@ -148,7 +222,7 @@ classdef Execution
             if isfield(grp, 'useRapidAccel') && logical(grp.useRapidAccel) && ...
                     isfield(grp, 'rapidTarget') && ~isempty(grp.rapidTarget)
                 grpResults = batch_sim.Execution.runRapidGroup( ...
-                    mdl, grp, baseline, cfg, totalRuns, workerLabel, progressSink, execCtx);
+                    mdl, grp, baseline, cfg, workerLabel, progressSink, execCtx);
                 return;
             end
 
@@ -162,7 +236,7 @@ classdef Execution
             groupConfigNote = '';
             startHook = struct('attached', false, 'origStartFcn', '', 'mdl', char(mdl));
 
-            frCleanup = onCleanup(@() batch_sim.Execution.cleanupGroupState(mdl, startHook)); %#ok<NASGU>
+            frCleanup = onCleanup(@() batch_sim.Execution.cleanupGroupState(mdl, startHook));
 
             for k = 1:nGrp
                 iRun    = grp.indices(k);
@@ -178,76 +252,30 @@ classdef Execution
 
                 try
                     if ~frActive
-                        % Full structural reset & maneuver setup
-                        batch_sim.Workspace.disableFastRestart(mdl);
                         batch_sim.ResourceGate.restoreStartFcn(startHook);
                         startHook.attached = false;
-                        batch_sim.Workspace.restoreBaseline(mdl, baseline);
+                        [out, coldInfo] = batch_sim.Execution.runColdNormalSim( ...
+                            mdl, runSpec, baseline, cfg, iRun, useFR, true, workerLabel, progressSink, execCtx);
+                        groupConfigMode      = coldInfo.configMode;
+                        groupConfigNote      = coldInfo.configNote;
+                        groupDefaultStopTime = coldInfo.defaultStopTime;
+                        frActive             = coldInfo.frActive;
+                        startHook            = coldInfo.startHook;
+                        frCleanup = onCleanup(@() batch_sim.Execution.cleanupGroupState(mdl, startHook));
+                        res.configMode       = coldInfo.configMode;
+                        res.tweaksDesc       = coldInfo.tweaksDesc;
 
-                        [configMode, configNote] = batch_sim.Maneuvers.configure( ...
-                            mdl, runSpec, cfg.enableFallbackManeuvers);
-                        groupConfigMode = configMode;
-                        groupConfigNote = configNote;
-                        res.configMode  = configMode;
-
-                        if strcmp(configMode, 'skipped')
+                        if strcmp(coldInfo.configMode, 'skipped')
                             res.status     = 'SKIPPED';
                             res.simMode    = 'skipped';
                             res.wallTime_s = toc(runTic);
-                            res.message    = configNote;
+                            res.message    = coldInfo.configNote;
                             grpResults(k)  = res;
                             batch_sim.Progress.emit(progressSink, struct( ...
                                 'type', 'run_skip', 'workerLabel', workerLabel, ...
                                 'index', iRun, 'maneuver', runSpec.maneuver, ...
-                                'tag', runSpec.tag, 'message', configNote));
+                                'tag', runSpec.tag, 'message', coldInfo.configNote));
                             continue;
-                        end
-
-                        if batch_sim.Logging.isSignalLoggingEnabled(mdl) && ~isempty(cfg.logBuses)
-                            batch_sim.Logging.applyBusSelection(mdl, cfg.logBuses);
-                        end
-                        groupDefaultStopTime = get_param(mdl, 'StopTime');
-                        tweaksDesc = batch_sim.Tweaks.applyAll(mdl, runSpec, baseline);
-                        res.tweaksDesc = tweaksDesc;
-
-                        stopTimeStr = batch_sim.Execution.resolveStopTimeStr(runSpec, groupDefaultStopTime);
-
-                        % Serialize concurrent cold compiles across parallel workers to cap RAM spikes;
-                        % StartFcn releases the gate automatically the instant compilation ends.
-                        compileGate = [];
-                        if execCtx.isParallel && batch_sim.ResourceGate.shouldUseCompileGate(cfg)
-                            compileGate = batch_sim.ResourceGate.acquireCompileGate( ...
-                                execCtx.projectRoot, workerLabel, progressSink, cfg);
-                            startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
-                            % Refresh frCleanup with updated startHook
-                            frCleanup = onCleanup(@() batch_sim.Execution.cleanupGroupState(mdl, startHook)); %#ok<NASGU>
-                        end
-
-                        if useFR
-                            set_param(mdl, 'FastRestart', 'on');
-                            frActive = true;
-                            simModeLabel = sprintf('FR compile, t=%ss', stopTimeStr);
-                        else
-                            simModeLabel = sprintf('Normal, t=%ss', stopTimeStr);
-                        end
-
-                        batch_sim.Progress.emit(progressSink, struct( ...
-                            'type', 'run_start', 'workerLabel', workerLabel, ...
-                            'index', iRun, 'maneuver', runSpec.maneuver, ...
-                            'tag', runSpec.tag, 'tweaks', tweaksDesc, 'simMode', simModeLabel, ...
-                            'mem', batch_sim.BatchLog.sampleMemory()));
-                        if ~isempty(configNote) && ~strcmp(configMode, 'native')
-                            batch_sim.Progress.emit(progressSink, struct( ...
-                                'type', 'run_info', 'workerLabel', workerLabel, ...
-                                'message', sprintf('[config:%s] %s', configMode, configNote)));
-                        end
-
-                        progGuard = batch_sim.Execution.startSimProgressMonitor( ...
-                            mdl, runSpec, stopTimeStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
-                        out = batch_sim.Execution.runSimWithGate(mdl, cfg.suppressSimWarnings, stopTimeStr, compileGate);
-                        clear progGuard;
-                        if ~isempty(out.ErrorMessage)
-                            error('sm_car_batch_sim:SimFailed', '%s', out.ErrorMessage);
                         end
                         res.fastRestartUsed = false; % First run performs the compile
                         res.simMode         = 'normal';
@@ -283,40 +311,21 @@ classdef Execution
                                 'index', iRun, 'errorId', ME_fr.identifier, ...
                                 'message', sprintf('FastRestart fallback (%s) -- retrying full recompile', ME_fr.message), ...
                                 'mem', batch_sim.BatchLog.sampleMemory()));
-                            batch_sim.Workspace.disableFastRestart(mdl);
                             batch_sim.ResourceGate.restoreStartFcn(startHook);
                             startHook.attached = false;
                             frActive = false;
-                            batch_sim.Workspace.restoreBaseline(mdl, baseline);
-                            [configMode, configNote] = batch_sim.Maneuvers.configure( ...
-                                mdl, runSpec, cfg.enableFallbackManeuvers);
-                            groupConfigMode = configMode;
-                            groupConfigNote = configNote;
-                            res.configMode  = configMode;
-                            if batch_sim.Logging.isSignalLoggingEnabled(mdl) && ~isempty(cfg.logBuses)
-                            batch_sim.Logging.applyBusSelection(mdl, cfg.logBuses);
-                        end
-                        groupDefaultStopTime = get_param(mdl, 'StopTime');
-                            tweaksDesc = batch_sim.Tweaks.applyAll(mdl, runSpec, baseline);
-                            res.tweaksDesc = tweaksDesc;
-                            stopTimeStr = batch_sim.Execution.resolveStopTimeStr(runSpec, groupDefaultStopTime);
 
-                            compileGate = [];
-                            if execCtx.isParallel && batch_sim.ResourceGate.shouldUseCompileGate(cfg)
-                                compileGate = batch_sim.ResourceGate.acquireCompileGate( ...
-                                    execCtx.projectRoot, workerLabel, progressSink, cfg);
-                                startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
-                                frCleanup = onCleanup(@() batch_sim.Execution.cleanupGroupState(mdl, startHook)); %#ok<NASGU>
-                            end
-                            progGuard = batch_sim.Execution.startSimProgressMonitor( ...
-                                mdl, runSpec, stopTimeStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
-                            out = batch_sim.Execution.runSimWithGate(mdl, cfg.suppressSimWarnings, stopTimeStr, compileGate);
-                            clear progGuard;
-                            if ~isempty(out.ErrorMessage)
-                                error('sm_car_batch_sim:SimFailed', '%s', out.ErrorMessage);
-                            end
-                            res.fastRestartUsed = false;
-                            res.simMode         = 'normal';
+                            [out, coldInfo] = batch_sim.Execution.runColdNormalSim( ...
+                                mdl, runSpec, baseline, cfg, iRun, false, false, workerLabel, progressSink, execCtx);
+                            groupConfigMode      = coldInfo.configMode;
+                            groupConfigNote      = coldInfo.configNote;
+                            groupDefaultStopTime = coldInfo.defaultStopTime;
+                            startHook            = coldInfo.startHook;
+                            frCleanup = onCleanup(@() batch_sim.Execution.cleanupGroupState(mdl, startHook));
+                            res.configMode       = coldInfo.configMode;
+                            res.tweaksDesc       = coldInfo.tweaksDesc;
+                            res.fastRestartUsed  = false;
+                            res.simMode          = 'normal';
                         end
                     end
 
@@ -385,7 +394,79 @@ classdef Execution
     end
 
     methods (Static, Access = private)
-        function grpResults = runRapidGroup(mdl, grp, baseline, cfg, totalRuns, workerLabel, progressSink, execCtx)
+        function [out, info] = runColdNormalSim(mdl, runSpec, baseline, cfg, iRun, enableFR, emitStartEvent, workerLabel, progressSink, execCtx)
+            % Unified cold Normal / FastRestart compile-and-sim path shared by
+            % initial group runs, FastRestart fallbacks, and Rapid fallbacks.
+            out  = [];
+            info = struct( ...
+                'configMode', '', 'configNote', '', 'tweaksDesc', '', ...
+                'defaultStopTime', '', 'frActive', false, ...
+                'startHook', struct('attached', false, 'origStartFcn', '', 'mdl', char(mdl)));
+
+            batch_sim.Workspace.disableFastRestart(mdl);
+            batch_sim.Workspace.restoreBaseline(mdl, baseline);
+
+            [info.configMode, info.configNote] = batch_sim.Maneuvers.configure( ...
+                mdl, runSpec, cfg.enableFallbackManeuvers);
+            if strcmp(info.configMode, 'skipped')
+                return;
+            end
+
+            if batch_sim.Logging.isSignalLoggingEnabled(mdl) && ~isempty(cfg.logBuses)
+                batch_sim.Logging.applyBusSelection(mdl, cfg.logBuses);
+            end
+            info.defaultStopTime = get_param(mdl, 'StopTime');
+            info.tweaksDesc      = batch_sim.Tweaks.applyAll(mdl, runSpec, baseline);
+            stopTimeStr          = batch_sim.Execution.resolveStopTimeStr(runSpec, info.defaultStopTime);
+
+            compileGate = [];
+            if execCtx.isParallel && batch_sim.ResourceGate.shouldUseCompileGate(cfg)
+                compileGate    = batch_sim.ResourceGate.acquireCompileGate( ...
+                    execCtx.projectRoot, workerLabel, progressSink, cfg);
+                info.startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
+            end
+
+            if enableFR
+                set_param(mdl, 'FastRestart', 'on');
+                info.frActive = true;
+                simModeLabel  = sprintf('FR compile, t=%ss', stopTimeStr);
+            else
+                simModeLabel  = sprintf('Normal, t=%ss', stopTimeStr);
+            end
+
+            if emitStartEvent
+                batch_sim.Progress.emit(progressSink, struct( ...
+                    'type', 'run_start', 'workerLabel', workerLabel, ...
+                    'index', iRun, 'maneuver', runSpec.maneuver, ...
+                    'tag', runSpec.tag, 'tweaks', info.tweaksDesc, 'simMode', simModeLabel, ...
+                    'mem', batch_sim.BatchLog.sampleMemory()));
+                if ~isempty(info.configNote) && ~strcmp(info.configMode, 'native')
+                    batch_sim.Progress.emit(progressSink, struct( ...
+                        'type', 'run_info', 'workerLabel', workerLabel, ...
+                        'message', sprintf('[config:%s] %s', info.configMode, info.configNote)));
+                end
+            end
+
+            progGuard = batch_sim.Execution.startSimProgressMonitor( ...
+                mdl, runSpec, stopTimeStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
+            try
+                out = batch_sim.Execution.runSimWithGate(mdl, cfg.suppressSimWarnings, stopTimeStr, compileGate);
+                clear progGuard;
+                if ~isempty(out.ErrorMessage)
+                    error('sm_car_batch_sim:SimFailed', '%s', out.ErrorMessage);
+                end
+            catch ME
+                clear progGuard;
+                batch_sim.Execution.cleanupGroupState(mdl, info.startHook);
+                rethrow(ME);
+            end
+            if ~enableFR
+                batch_sim.ResourceGate.restoreStartFcn(info.startHook);
+                info.startHook.attached = false;
+            end
+        end
+
+        function grpResults = runRapidGroup(mdl, grp, baseline, cfg, workerLabel, progressSink, execCtx)
             rapidMeta = grp.rapidTarget;
             nGrp = numel(grp.indices);
             grpResults = repmat(batch_sim.Config.emptyResult(), nGrp, 1);
@@ -446,9 +527,13 @@ classdef Execution
                         'mem', batch_sim.BatchLog.sampleMemory()));
 
                     usedRapid = true;
+                    rapidTKey = '';
+                    if isfield(rapidMeta, 'targetKey') && ~isempty(rapidMeta.targetKey)
+                        rapidTKey = char(rapidMeta.targetKey);
+                    end
                     try
                         progGuard = batch_sim.Execution.startSimProgressMonitor( ...
-                            mdl, runSpec, stopTimeStr, iRun, true, workerLabel, progressSink); %#ok<NASGU>
+                            mdl, runSpec, stopTimeStr, iRun, true, workerLabel, progressSink, rapidTKey); %#ok<NASGU>
                         out = batch_sim.Execution.runRapidSim(mdl, cfg.suppressSimWarnings, stopTimeStr, useSigLog);
                         clear progGuard;
                         if ~isempty(out.ErrorMessage)
@@ -469,30 +554,12 @@ classdef Execution
 
                         batch_sim.Util.restoreFileGenControlSafe(origFgc);
                         batch_sim.Workspace.prepareModel(mdl, cfg);
-                        batch_sim.Workspace.restoreBaseline(mdl, baseline);
-                        [fbMode, fbNote] = batch_sim.Maneuvers.configure(mdl, runSpec, cfg.enableFallbackManeuvers);
-                        res.configMode = fbMode;
-                        cfgNote        = fbNote;
-                        fbDefaultStop  = get_param(mdl, 'StopTime');
-                        res.tweaksDesc = batch_sim.Tweaks.applyAll(mdl, runSpec, baseline);
-                        fbStopStr      = batch_sim.Execution.resolveStopTimeStr(runSpec, fbDefaultStop);
-
-                        compileGate = [];
-                        startHook = struct('attached', false, 'origStartFcn', '', 'mdl', char(mdl));
-                        if execCtx.isParallel && batch_sim.ResourceGate.shouldUseCompileGate(cfg)
-                            compileGate = batch_sim.ResourceGate.acquireCompileGate( ...
-                                execCtx.projectRoot, workerLabel, progressSink, cfg);
-                            startHook = batch_sim.ResourceGate.attachStartFcnGateRelease(mdl, compileGate);
-                        end
-                        fbCleanup = onCleanup(@() batch_sim.ResourceGate.restoreStartFcn(startHook)); %#ok<NASGU>
-                        progGuard = batch_sim.Execution.startSimProgressMonitor( ...
-                            mdl, runSpec, fbStopStr, iRun, false, workerLabel, progressSink); %#ok<NASGU>
-                        out = batch_sim.Execution.runSimWithGate(mdl, cfg.suppressSimWarnings, fbStopStr, compileGate);
-                        clear progGuard;
-                        clear fbCleanup;
-                        if ~isempty(out.ErrorMessage)
-                            error('sm_car_batch_sim:SimFailed', '%s', out.ErrorMessage);
-                        end
+                        [out, fbInfo] = batch_sim.Execution.runColdNormalSim( ...
+                            mdl, runSpec, baseline, cfg, iRun, false, false, workerLabel, progressSink, execCtx);
+                        batch_sim.ResourceGate.restoreStartFcn(fbInfo.startHook);
+                        res.configMode = fbInfo.configMode;
+                        res.tweaksDesc = fbInfo.tweaksDesc;
+                        cfgNote        = fbInfo.configNote;
 
                         % Re-select Rapid slot folder for subsequent runs in this group
                         Simulink.fileGenControl('set', ...
@@ -502,13 +569,15 @@ classdef Execution
                     end
 
                     res.fastRestartUsed = false;
+                    doneRapidKey = '';
                     if usedRapid
-                        res.simMode = 'rapid-accelerator';
+                        res.simMode  = 'rapid-accelerator';
+                        doneRapidKey = rapidTKey;
                     else
-                        res.simMode = 'normal';
+                        res.simMode  = 'normal';
                     end
                     res = batch_sim.Execution.finalizeRunOutput( ...
-                        res, out, iRun, runSpec, cfg, runTic, cfgNote, workerLabel, progressSink);
+                        res, out, iRun, runSpec, cfg, runTic, cfgNote, workerLabel, progressSink, doneRapidKey);
                     clear out;
 
                 catch ME
@@ -525,10 +594,13 @@ classdef Execution
             end
         end
 
-        function guard = startSimProgressMonitor(mdl, runSpec, stopTimeStr, iRun, isRapid, workerLabel, progressSink)
+        function guard = startSimProgressMonitor(mdl, runSpec, stopTimeStr, iRun, isRapid, workerLabel, progressSink, rapidTargetKey)
             % Lightweight worker-side timer that emits live progress events to the TUI:
             %   - Normal / FR: exact SimulationStatus + SimulationTime / StopTime (%)
             %   - Rapid Accel: periodic elapsed heartbeat (Progress.m adds ETA once rated)
+            if nargin < 8
+                rapidTargetKey = '';
+            end
             guard = [];
             if isempty(progressSink)
                 return;
@@ -552,7 +624,7 @@ classdef Execution
                     'Period',        periodS, ...
                     'StartDelay',    periodS, ...
                     'TimerFcn',      @(~,~) batch_sim.Execution.emitSimProgressTick( ...
-                        mdl, manName, stopVal, iRun, isRapid, tRun, stateRef, workerLabel, progressSink));
+                        mdl, manName, stopVal, iRun, isRapid, tRun, stateRef, workerLabel, progressSink, rapidTargetKey));
                 start(tmr);
                 guard = onCleanup(@() batch_sim.Execution.stopProgressTimerSafe(tmr));
             catch
@@ -560,21 +632,25 @@ classdef Execution
             end
         end
 
-        function emitSimProgressTick(mdl, manName, stopVal, iRun, isRapid, tRun, stateRef, workerLabel, progressSink)
+        function emitSimProgressTick(mdl, manName, stopVal, iRun, isRapid, tRun, stateRef, workerLabel, progressSink, rapidTargetKey)
+            if nargin < 10
+                rapidTargetKey = '';
+            end
             try
                 elapsed = toc(tRun);
                 ev = struct( ...
-                    'type',          'run_progress', ...
-                    'workerLabel',   workerLabel, ...
-                    'index',         iRun, ...
-                    'maneuver',      manName, ...
-                    'isRapid',       logical(isRapid), ...
-                    'stopTime',      stopVal, ...
-                    'simTime',       NaN, ...
-                    'pct',           NaN, ...
-                    'elapsed_s',     elapsed, ...
-                    'simElapsed_s',  NaN, ...
-                    'phase',         '');
+                    'type',           'run_progress', ...
+                    'workerLabel',    workerLabel, ...
+                    'index',          iRun, ...
+                    'maneuver',       manName, ...
+                    'isRapid',        logical(isRapid), ...
+                    'rapidTargetKey', char(rapidTargetKey), ...
+                    'stopTime',       stopVal, ...
+                    'simTime',        NaN, ...
+                    'pct',            NaN, ...
+                    'elapsed_s',      elapsed, ...
+                    'simElapsed_s',   NaN, ...
+                    'phase',          '');
 
                 if isRapid
                     if ~isnan(stopVal)
@@ -627,9 +703,12 @@ classdef Execution
             out = batch_sim.Execution.runSim(mdl, suppressWarnings, stopTimeStr);
         end
 
-        function res = finalizeRunOutput(res, out, iRun, runSpec, cfg, runTic, cfgNote, workerLabel, progressSink)
+        function res = finalizeRunOutput(res, out, iRun, runSpec, cfg, runTic, cfgNote, workerLabel, progressSink, rapidTargetKey)
             % Shared post-processing for Normal, FastRestart, and Rapid Accelerator runs:
             % extract OutBus/logsout Dataset, apply signal filters, save MAT, emit run_done.
+            if nargin < 10
+                rapidTargetKey = '';
+            end
             [rawData, outSource] = batch_sim.Logging.extractDataset(out);
             simEndTime = batch_sim.Logging.extractEndTime(out, rawData);
             data = batch_sim.Logging.filterDataset( ...
@@ -659,6 +738,7 @@ classdef Execution
                 'type', 'run_done', 'workerLabel', workerLabel, ...
                 'index', iRun, 'maneuver', runSpec.maneuver, 'tag', runSpec.tag, ...
                 'configMode', res.configMode, 'simMode', res.simMode, ...
+                'rapidTargetKey', char(rapidTargetKey), ...
                 'tweaksDesc', res.tweaksDesc, ...
                 'fastRestartUsed', res.fastRestartUsed, 'outSource', outSource, ...
                 'simEndTime_s', simEndTime, 'wallTime_s', res.wallTime_s, ...
@@ -707,6 +787,10 @@ classdef Execution
             rsStr    = batch_sim.Execution.serializeRampArgs(runSpec.rampSteerArgs);
 
             key = sprintf('%s|%s|%s|%s|%s', manName, tireCls, ctrlMode, spdStr, rsStr);
+            mfMuStr = batch_sim.Tweaks.effectiveMfmbodyMuKey(runSpec, tireCls);
+            if ~isempty(mfMuStr)
+                key = [key '|' mfMuStr];
+            end
             isTunableSafe = true;
         end
 

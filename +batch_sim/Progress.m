@@ -15,20 +15,59 @@ classdef Progress < handle
         TotalSizeMB    (1,1) double = 0
         StartTic       uint64
         UseColor       (1,1) logical = false
-        LogSink        = []
-        ManeuverRates  = []
+        LogSink         = []
+        ManeuverRates   = []
+        RapidTargetDirs = []
     end
 
     methods
         function obj = Progress(totalRuns, totalGroups, numWorkers, batchLog)
-            obj.TotalRuns     = max(1, double(totalRuns));
-            obj.TotalGroups   = max(1, double(totalGroups));
-            obj.NumWorkers    = max(1, double(numWorkers));
-            obj.StartTic      = tic;
-            obj.UseColor      = batch_sim.Progress.detectColorSupport();
-            obj.ManeuverRates = containers.Map('KeyType', 'char', 'ValueType', 'double');
+            obj.TotalRuns       = max(1, double(totalRuns));
+            obj.TotalGroups     = max(1, double(totalGroups));
+            obj.NumWorkers      = max(1, double(numWorkers));
+            obj.StartTic        = tic;
+            obj.UseColor        = batch_sim.Progress.detectColorSupport();
+            obj.ManeuverRates   = containers.Map('KeyType', 'char', 'ValueType', 'double');
+            obj.RapidTargetDirs = containers.Map('KeyType', 'char', 'ValueType', 'char');
             if nargin >= 4 && ~isempty(batchLog)
                 obj.LogSink = batchLog;
+            end
+        end
+
+        function seedRapidRates(obj, execGroups)
+            % Pre-seeds Rapid Accelerator ETA rates persisted in rapid_meta.json
+            % and maps targetKey -> targetDir for live rate persistence on run_done.
+            for g = 1:numel(execGroups)
+                grp = execGroups{g};
+                if ~isfield(grp, 'useRapidAccel') || ~logical(grp.useRapidAccel) || ...
+                        ~isfield(grp, 'rapidTarget') || ~isstruct(grp.rapidTarget)
+                    continue;
+                end
+                rt = grp.rapidTarget;
+                tKey = '';
+                if isfield(rt, 'targetKey') && ~isempty(rt.targetKey)
+                    tKey = char(rt.targetKey);
+                end
+                if ~isempty(tKey) && isfield(rt, 'targetDir') && ~isempty(rt.targetDir)
+                    obj.RapidTargetDirs(tKey) = char(rt.targetDir);
+                end
+                if isfield(rt, 'secPerSimSec') && isnumeric(rt.secPerSimSec) && ...
+                        isscalar(rt.secPerSimSec) && isfinite(rt.secPerSimSec) && rt.secPerSimSec > 0
+                    rate = double(rt.secPerSimSec);
+                    if ~isempty(tKey)
+                        obj.ManeuverRates([tKey '|rapid']) = rate;
+                    end
+                    if isfield(rt, 'fingerprint') && isstruct(rt.fingerprint) && ...
+                            isfield(rt.fingerprint, 'maneuver') && ~isempty(rt.fingerprint.maneuver)
+                        obj.ManeuverRates([lower(strtrim(char(rt.fingerprint.maneuver))) '|rapid']) = rate;
+                    end
+                    for k = 1:numel(grp.runs)
+                        rawM = lower(strtrim(char(grp.runs{k}.maneuver)));
+                        if ~isempty(rawM)
+                            obj.ManeuverRates([rawM '|rapid']) = rate;
+                        end
+                    end
+                end
             end
         end
 
@@ -62,8 +101,14 @@ classdef Progress < handle
                     cacheTxt = 'slots';
                 end
             end
-            fprintf('  Runs     : %s across %d group(s) | Workers: %s | Mode: %s | FR: %s\n', ...
-                obj.c('bold', sprintf('%d', obj.TotalRuns)), obj.TotalGroups, ...
+            hasSteal = any(cellfun(@(g) isfield(g, 'workStealing') && logical(g.workStealing), execGroups));
+            if hasSteal
+                grpUnitTxt = sprintf('%d task(s) [work-stealing]', obj.TotalGroups);
+            else
+                grpUnitTxt = sprintf('%d group(s)', obj.TotalGroups);
+            end
+            fprintf('  Runs     : %s across %s | Workers: %s | Mode: %s | FR: %s\n', ...
+                obj.c('bold', sprintf('%d', obj.TotalRuns)), grpUnitTxt, ...
                 obj.c('bold_cyan', sprintf('%d', obj.NumWorkers)), ...
                 obj.c('bold', simModeStr), frTxt);
             fprintf('  Settings : lowMem=%s | cache=%s | loadStagger=%s | compileGate=%s | mat=%s | zip=%s\n', ...
@@ -78,7 +123,11 @@ classdef Progress < handle
                 grp = execGroups{g};
                 grpModeFlag = '';
                 if isfield(grp, 'useRapidAccel') && logical(grp.useRapidAccel)
-                    grpModeFlag = ' [RA group]';
+                    if isfield(grp, 'workStealing') && logical(grp.workStealing)
+                        grpModeFlag = ' [RA steal]';
+                    else
+                        grpModeFlag = ' [RA group]';
+                    end
                 elseif cfg.useFastRestart && grp.allowFastRestart && numel(grp.indices) > 1
                     grpModeFlag = ' [FR group]';
                 end
@@ -174,19 +223,36 @@ classdef Progress < handle
                         obj.TotalSizeMB = obj.TotalSizeMB + ev.fileSizeMB;
                     end
                     % Cache measured wall-sec per sim-sec so subsequent Rapid runs show ETA
+                    % and persist learned Rapid rates back into rapid_meta.json.
                     if isfield(ev, 'maneuver') && isfield(ev, 'simEndTime_s') && isfield(ev, 'wallTime_s') && ...
                             ~isnan(ev.simEndTime_s) && ev.simEndTime_s > 0.5 && ev.wallTime_s > 0
-                        mKey = lower(strtrim(char(ev.maneuver)));
-                        if isfield(ev, 'simMode') && strcmpi(char(ev.simMode), 'rapid-accelerator')
-                            mKey = [mKey '|rapid'];
-                        else
-                            mKey = [mKey '|normal'];
+                        isRapidDone = isfield(ev, 'simMode') && strcmpi(char(ev.simMode), 'rapid-accelerator');
+                        rawM   = lower(strtrim(char(ev.maneuver)));
+                        canonM = lower(strtrim(batch_sim.Maneuvers.canonicalize(ev.maneuver)));
+                        suffix = '|normal';
+                        if isRapidDone
+                            suffix = '|rapid';
                         end
                         rate = ev.wallTime_s / ev.simEndTime_s;
+                        mKey = [rawM suffix];
                         if isKey(obj.ManeuverRates, mKey)
-                            obj.ManeuverRates(mKey) = 0.5 * obj.ManeuverRates(mKey) + 0.5 * rate;
+                            emaRate = 0.5 * obj.ManeuverRates(mKey) + 0.5 * rate;
                         else
-                            obj.ManeuverRates(mKey) = rate;
+                            emaRate = rate;
+                        end
+                        obj.ManeuverRates(mKey) = emaRate;
+                        obj.ManeuverRates([canonM suffix]) = emaRate;
+                        if isRapidDone && isfield(ev, 'rapidTargetKey') && ~isempty(ev.rapidTargetKey)
+                            tKey = char(ev.rapidTargetKey);
+                            if isKey(obj.RapidTargetDirs, tKey)
+                                savedRate = batch_sim.RapidAccel.saveLearnedRate(obj.RapidTargetDirs(tKey), rate);
+                                if isfinite(savedRate) && savedRate > 0
+                                    emaRate = savedRate;
+                                    obj.ManeuverRates(mKey) = emaRate;
+                                    obj.ManeuverRates([canonM suffix]) = emaRate;
+                                end
+                            end
+                            obj.ManeuverRates([tKey '|rapid']) = emaRate;
                         end
                     end
                     modeBadge = '';
@@ -322,10 +388,25 @@ classdef Progress < handle
             end
 
             % For Rapid Accelerator runs, use prior measured wall/sim-sec rate when available
-            if isRapid && hasStop && isfield(ev, 'maneuver') && ~isempty(ev.maneuver)
-                mKey = [lower(strtrim(char(ev.maneuver))) '|rapid'];
-                if isKey(obj.ManeuverRates, mKey)
-                    estTot = obj.ManeuverRates(mKey) * ev.stopTime;
+            if isRapid && hasStop
+                rateVal = NaN;
+                if isfield(ev, 'rapidTargetKey') && ~isempty(ev.rapidTargetKey)
+                    tRateKey = [char(ev.rapidTargetKey) '|rapid'];
+                    if isKey(obj.ManeuverRates, tRateKey)
+                        rateVal = obj.ManeuverRates(tRateKey);
+                    end
+                end
+                if isnan(rateVal) && isfield(ev, 'maneuver') && ~isempty(ev.maneuver)
+                    rawKey = [lower(strtrim(char(ev.maneuver))) '|rapid'];
+                    canonKey = [lower(strtrim(batch_sim.Maneuvers.canonicalize(ev.maneuver))) '|rapid'];
+                    if isKey(obj.ManeuverRates, rawKey)
+                        rateVal = obj.ManeuverRates(rawKey);
+                    elseif isKey(obj.ManeuverRates, canonKey)
+                        rateVal = obj.ManeuverRates(canonKey);
+                    end
+                end
+                if ~isnan(rateVal) && rateVal > 0
+                    estTot = rateVal * ev.stopTime;
                     if estTot > 0
                         estPct = min(99, max(1, round(100 * ev.elapsed_s / estTot)));
                         remSec = max(0, estTot - ev.elapsed_s);

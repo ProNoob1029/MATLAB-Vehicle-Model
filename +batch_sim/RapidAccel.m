@@ -93,7 +93,7 @@ classdef RapidAccel
             if exist(cacheRoot, 'dir') ~= 7
                 mkdir(cacheRoot);
             end
-            batch_sim.RapidAccel.cleanupStaleStaging(cacheRoot);
+            batch_sim.RapidAccel.cleanupStaleStaging(cacheRoot, projectRoot);
 
             rapidSummary.enabled = true;
             slxFingerprint = batch_sim.RapidAccel.computeModelFingerprint(projectRoot, mdl);
@@ -256,13 +256,12 @@ classdef RapidAccel
 
             tAll = tic;
             pidVal = batch_sim.Util.currentPid();
-            % Build inside a short OS temp path (e.g. %TEMP%\smr_<pid>) to avoid
-            % Windows' 260-char MAX_PATH limit on deep slprj\_sfprj\...\src\*.tlc paths
-            % when repo paths or maneuver/controller names are long (e.g. CRG Balkans).
+            % Build inside a short repo-relative staging folder (<repo>/work/.rb_<pid>),
+            % falling back to %TEMP%\smr_<pid> only if the repo path is too deep for MAX_PATH.
             if ~isempty(stageDirOverride)
                 stageDir = char(stageDirOverride);
             else
-                stageDir = fullfile(tempdir, sprintf('smr_%d', round(pidVal)));
+                stageDir = batch_sim.RapidAccel.resolveBuildStageDir(projectRoot, pidVal, 0);
             end
             targetDir = fullfile(cacheRoot, targetKey);
             lockDir   = fullfile(cacheRoot, [targetKey '.build_lock']);
@@ -476,24 +475,24 @@ classdef RapidAccel
 
             % 1) Patch muScale across all 8 MuScalingbyPosition *_in / *_out params
             if ~isempty(runSpec.muScale)
-                muVec = double(runSpec.muScale);
-                if isscalar(muVec)
-                    muVec = repmat(muVec, 1, 4);
-                elseif numel(muVec) ~= 4
-                    error('sm_car_batch_sim:InvalidMuScale', ...
-                        'muScale must be a scalar or 4-element [FL FR RL RR] vector.');
-                end
-                if ~isfield(rtpMap, 'muScaling') || ~logical(rtpMap.muScaling.valid)
+                muVec = batch_sim.Tweaks.normalizeMuScale(runSpec.muScale);
+                isMfmbody = isfield(rapidMeta, 'fingerprint') && isstruct(rapidMeta.fingerprint) && ...
+                    isfield(rapidMeta.fingerprint, 'tireClass') && ...
+                    strcmpi(strtrim(char(rapidMeta.fingerprint.tireClass)), 'MFMbody');
+                if isfield(rtpMap, 'muScaling') && logical(rtpMap.muScaling.valid)
+                    pIdx = double(rtpMap.muScaling.paramIdx);
+                    vIdx = double(rtpMap.muScaling.valIndices(:)');
+                    % Order matches extractRtpMap: [FL_in, FL_out, FR_in, FR_out, RL_in, RL_out, RR_in, RR_out]
+                    mu8 = [muVec(1), muVec(1), muVec(2), muVec(2), muVec(3), muVec(3), muVec(4), muVec(4)];
+                    params(pIdx).values(vIdx) = mu8;
+                elseif ~isMfmbody
                     error('sm_car_batch_sim:RapidUnmappedParam', ...
                         'MuScalingbyPosition indices were not mapped in Rapid target "%s".', rapidMeta.targetKey);
                 end
-                pIdx = double(rtpMap.muScaling.paramIdx);
-                vIdx = double(rtpMap.muScaling.valIndices(:)');
-                % Order matches extractRtpMap: [FL_in, FL_out, FR_in, FR_out, RL_in, RL_out, RR_in, RR_out]
-                mu8 = [muVec(1), muVec(1), muVec(2), muVec(2), muVec(3), muVec(3), muVec(4), muVec(4)];
-                params(pIdx).values(vIdx) = mu8;
 
-                if all(muVec == muVec(1))
+                if isMfmbody
+                    parts{end+1} = sprintf('mu=%.3g (MFMbody LMUX/LMUY)', mean(muVec)); %#ok<AGROW>
+                elseif all(muVec == muVec(1))
                     parts{end+1} = sprintf('mu=%.3g', muVec(1)); %#ok<AGROW>
                 else
                     parts{end+1} = sprintf('mu=[%.2g,%.2g,%.2g,%.2g]', muVec); %#ok<AGROW>
@@ -560,7 +559,23 @@ classdef RapidAccel
                 return;
             end
             if ~isempty(runSpec.muScale)
-                if ~isfield(rapidMeta, 'rtpMap') || ~isfield(rapidMeta.rtpMap, 'muScaling') || ...
+                tireCls = '';
+                if isfield(rapidMeta, 'fingerprint') && isstruct(rapidMeta.fingerprint) && ...
+                        isfield(rapidMeta.fingerprint, 'tireClass')
+                    tireCls = char(rapidMeta.fingerprint.tireClass);
+                end
+                if strcmpi(strtrim(tireCls), 'MFMbody')
+                    wantKey = batch_sim.Tweaks.effectiveMfmbodyMuKey(runSpec, tireCls);
+                    haveKey = '';
+                    if isfield(rapidMeta.fingerprint, 'mfmbodyMuScale') && ~isempty(rapidMeta.fingerprint.mfmbodyMuScale)
+                        haveKey = char(rapidMeta.fingerprint.mfmbodyMuScale);
+                    end
+                    if ~strcmp(wantKey, haveKey)
+                        ok = false;
+                        reason = sprintf('MFMbody muScale (%s) does not match compiled Rapid target (%s)', wantKey, haveKey);
+                        return;
+                    end
+                elseif ~isfield(rapidMeta, 'rtpMap') || ~isfield(rapidMeta.rtpMap, 'muScaling') || ...
                         ~logical(rapidMeta.rtpMap.muScaling.valid)
                     ok = false;
                     reason = 'MuScalingbyPosition not present/mapped in Rapid RTP';
@@ -578,6 +593,59 @@ classdef RapidAccel
                         return;
                     end
                 end
+            end
+        end
+
+        function stageDir = resolveBuildStageDir(projectRoot, pidVal, idx)
+            % Prefer a short repo-relative staging dir inside gitignored work/
+            % (<repo>/work/.rb_<pid>[_<idx>]), falling back to %TEMP%\smr_* only if
+            % Windows path length would threaten the 260-char MAX_PATH budget.
+            if nargin < 2 || isempty(pidVal), pidVal = batch_sim.Util.currentPid(); end
+            if nargin < 3 || isempty(idx),    idx = 0; end
+            if idx > 0
+                suffix = sprintf('%d_%d', round(pidVal), round(idx));
+            else
+                suffix = sprintf('%d', round(pidVal));
+            end
+            if nargin >= 1 && ~isempty(projectRoot)
+                repoStage = fullfile(char(projectRoot), 'work', ['.rb_' suffix]);
+                if ~ispc || numel(repoStage) <= 115
+                    stageDir = repoStage;
+                    return;
+                end
+            end
+            stageDir = fullfile(tempdir, ['smr_' suffix]);
+        end
+
+        function newRate = saveLearnedRate(targetDir, rawSecPerSimSec)
+            % Persists EMA wall-sec/sim-sec rate into rapid_meta.json so Run #1 of
+            % future cached batches immediately shows Rapid ~XX% ETA.
+            newRate = double(rawSecPerSimSec);
+            if isempty(targetDir) || ~isfinite(newRate) || newRate <= 0
+                return;
+            end
+            metaPath = fullfile(char(targetDir), 'rapid_meta.json');
+            if exist(metaPath, 'file') ~= 2
+                return;
+            end
+            try
+                meta = batch_sim.Util.readJsonSafe(metaPath);
+                if isempty(meta) || ~isstruct(meta)
+                    return;
+                end
+                if isfield(meta, 'secPerSimSec') && isnumeric(meta.secPerSimSec) && ...
+                        isscalar(meta.secPerSimSec) && isfinite(meta.secPerSimSec) && meta.secPerSimSec > 0
+                    newRate = 0.5 * double(meta.secPerSimSec) + 0.5 * newRate;
+                end
+                prevN = 0;
+                if isfield(meta, 'rateSamples') && isnumeric(meta.rateSamples) && isscalar(meta.rateSamples)
+                    prevN = double(meta.rateSamples);
+                end
+                meta.secPerSimSec  = round(newRate, 4);
+                meta.rateSamples   = prevN + 1;
+                meta.rateUpdatedAt = char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss'));
+                batch_sim.Util.writeJsonSafe(metaPath, meta);
+            catch
             end
         end
 
@@ -660,7 +728,7 @@ classdef RapidAccel
             clientPid = round(batch_sim.Util.currentPid());
             for k = 1:nMiss
                 e = targetMap(missingKeys{k});
-                stageDir = fullfile(tempdir, sprintf('smr_%d_%d', clientPid, k));
+                stageDir = batch_sim.RapidAccel.resolveBuildStageDir(projectRoot, clientPid, k);
                 try
                     f = parfeval(buildPool, @batch_sim.workerBuildRapidTarget, 1, ...
                         projectRoot, mdl, cacheRoot, e.targetKey, e.fingerprint, ...
@@ -842,11 +910,16 @@ classdef RapidAccel
             fp.compiler                = char(compShort);
             fp.slxFingerprint          = slxFingerprint;
             fp.schemaVersion           = 1;
+            mfMuKey = batch_sim.Tweaks.effectiveMfmbodyMuKey(sampleRunSpec, tireCls);
+            if ~isempty(mfMuKey)
+                % Only attached for non-unit MFMbody muScale so existing baseline target hashes stay intact
+                fp.mfmbodyMuScale = mfMuKey;
+            end
 
             shortHash = batch_sim.RapidAccel.shortSha256(jsonencode(fp));
-            manSlug   = batch_sim.RapidAccel.slug(manName);
-            tireSlug  = batch_sim.RapidAccel.slug(tireCls);
-            ctrlSlug  = batch_sim.RapidAccel.slug(ctrlMode);
+            manSlug   = batch_sim.Util.slug(manName, 'x');
+            tireSlug  = batch_sim.Util.slug(tireCls, 'x');
+            ctrlSlug  = batch_sim.Util.slug(ctrlMode, 'x');
             tKey      = sprintf('%s_%s_%s_%s', manSlug, tireSlug, ctrlSlug, shortHash);
         end
 
@@ -878,9 +951,14 @@ classdef RapidAccel
         function buildSpec = makeStructuralBuildSpec(runSpec)
             % Keep structural attributes; clear tunable per-run tweaks so
             % build_rtp_bak.mat always captures pure baseline parameter values.
+            % Exception: non-unit MFMbody muScale is compile-time (.tir LMUX/LMUY).
             buildSpec = runSpec;
             buildSpec.tag            = 'rapid_master_build';
-            buildSpec.muScale        = [];
+            manKey  = lower(strtrim(batch_sim.Maneuvers.canonicalize(runSpec.maneuver)));
+            tireCls = batch_sim.Maneuvers.resolveTireClass(manKey, runSpec.tireClass);
+            if isempty(batch_sim.Tweaks.effectiveMfmbodyMuKey(runSpec, tireCls))
+                buildSpec.muScale = [];
+            end
             buildSpec.tvParams       = struct();
             buildSpec.stopTime       = [];
             buildSpec.customHook     = [];
@@ -1070,7 +1148,6 @@ classdef RapidAccel
             % numeric sections if needed.
             pIdx = 0;
             maxIdx = max(valIndices);
-            candOrder = hintSecIdx;
             if hintSecIdx < 1 || hintSecIdx > numel(params)
                 candOrder = 1:numel(params);
             else
@@ -1151,7 +1228,10 @@ classdef RapidAccel
             end
         end
 
-        function cleanupStaleStaging(cacheRoot)
+        function cleanupStaleStaging(cacheRoot, projectRoot)
+            if nargin < 2
+                projectRoot = '';
+            end
             entries = dir(cacheRoot);
             for k = 1:numel(entries)
                 if ~entries(k).isdir
@@ -1166,17 +1246,28 @@ classdef RapidAccel
                     end
                 end
             end
-            % Also prune any orphaned short temp staging dirs (%TEMP%\smr_<pid>) from dead PIDs
-            tmpEntries = dir(fullfile(tempdir, 'smr_*'));
+            % Prune orphaned dead-PID staging dirs in <repo>/work/.rb_* and %TEMP%\smr_*
+            batch_sim.RapidAccel.pruneDeadStagingInDir(tempdir, 'smr_*', '^smr_(\d+)(?:_\d+)?$');
+            if ~isempty(projectRoot)
+                workDir = fullfile(char(projectRoot), 'work');
+                batch_sim.RapidAccel.pruneDeadStagingInDir(workDir, '.rb_*', '^\.rb_(\d+)(?:_\d+)?$');
+            end
+        end
+
+        function pruneDeadStagingInDir(parentDir, globPat, regexPat)
+            if isempty(parentDir) || exist(parentDir, 'dir') ~= 7
+                return;
+            end
+            tmpEntries = dir(fullfile(parentDir, globPat));
             for k = 1:numel(tmpEntries)
                 if ~tmpEntries(k).isdir
                     continue;
                 end
-                tok = regexp(tmpEntries(k).name, '^smr_(\d+)(?:_\d+)?$', 'tokens', 'once');
+                tok = regexp(tmpEntries(k).name, regexPat, 'tokens', 'once');
                 if ~isempty(tok)
                     pidNum = str2double(tok{1});
                     if ~batch_sim.WorkerCache.isPidAlive(pidNum)
-                        batch_sim.Util.releaseDirSafe(fullfile(tempdir, tmpEntries(k).name));
+                        batch_sim.Util.releaseDirSafe(fullfile(parentDir, tmpEntries(k).name));
                     end
                 end
             end
@@ -1218,10 +1309,5 @@ classdef RapidAccel
             hex10 = lower(sprintf('%010x', bitand(h, uint64(hex2dec('ffffffffff')))));
         end
 
-        function s = slug(str)
-            s = regexprep(char(str), '[^a-zA-Z0-9]+', '_');
-            s = regexprep(s, '^_+|_+$', '');
-            if isempty(s), s = 'x'; end
-        end
     end
 end

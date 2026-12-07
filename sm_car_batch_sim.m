@@ -149,51 +149,62 @@ function summary = sm_car_batch_sim(userCfg)
     end
 
     % Prepare / cache-verify / build Rapid Accelerator master targets before sweep dispatch
-    if isRapid
-        [execGroups, rapidSummary] = batch_sim.RapidAccel.ensureMasterTargets( ...
-            projectRoot, mdl, execGroups, baseline, cfg, effWorkers, workerEnv, tracker);
-        if rapidSummary.builtTargets > 0 && effWorkers > 1
-            % Re-evaluate live RAM after isolated build worker released its heap
-            cfg = batch_sim.ResourceGate.attachSessionRamPolicy(cfg, effWorkers, execGroups, true);
-        end
-    end
-
-    tracker.printBanner(cfg, execGroups);
-
-    results  = repmat(batch_sim.Config.emptyResult(), nRuns, 1);
-
-    % ---------------------------------------------------------------------
-    % 4. Execute groups serially or in parallel via parpool + DataQueue
-    % ---------------------------------------------------------------------
-    if effWorkers <= 1
-        serialCtx = struct( ...
-            'projectRoot',  projectRoot, ...
-            'baseCacheDir', fullfile(projectRoot, 'work', 'par_worker_serial'), ...
-            'isParallel',   false);
-        for iGrp = 1:numel(execGroups)
-            batch_sim.Workspace.prepareModel(mdl, cfg);
-            grpRes = batch_sim.Execution.runGroup( ...
-                mdl, execGroups{iGrp}, baseline, cfg, nRuns, '[S1] ', tracker, serialCtx);
-            for k = 1:numel(grpRes)
-                results(grpRes(k).index) = grpRes(k);
+    try
+        if isRapid
+            [execGroups, rapidSummary] = batch_sim.RapidAccel.ensureMasterTargets( ...
+                projectRoot, mdl, execGroups, baseline, cfg, effWorkers, workerEnv, tracker);
+            if rapidSummary.builtTargets > 0 && effWorkers > 1
+                % Re-evaluate live RAM after isolated build worker released its heap
+                cfg = batch_sim.ResourceGate.attachSessionRamPolicy(cfg, effWorkers, execGroups, true);
             end
+            tracker.seedRapidRates(execGroups);
+            execGroups = batch_sim.Execution.expandRapidGroupsForWorkStealing(execGroups, effWorkers);
         end
-    else
-        results = batch_sim.Parallel.executeGroups( ...
-            projectRoot, mdl, execGroups, baseline, cfg, nRuns, effWorkers, results, tracker, workerEnv);
+
+        tracker.printBanner(cfg, execGroups);
+
+        results  = repmat(batch_sim.Config.emptyResult(), nRuns, 1);
+
+        % ---------------------------------------------------------------------
+        % 4. Execute groups serially or in parallel via parpool + DataQueue
+        % ---------------------------------------------------------------------
+        if effWorkers <= 1
+            serialCtx = struct( ...
+                'projectRoot',  projectRoot, ...
+                'baseCacheDir', fullfile(projectRoot, 'work', 'par_worker_serial'), ...
+                'isParallel',   false);
+            for iGrp = 1:numel(execGroups)
+                batch_sim.Workspace.prepareModel(mdl, cfg);
+                grpRes = batch_sim.Execution.runGroup( ...
+                    mdl, execGroups{iGrp}, baseline, cfg, nRuns, '[S1] ', tracker, serialCtx);
+                for k = 1:numel(grpRes)
+                    results(grpRes(k).index) = grpRes(k);
+                end
+            end
+        else
+            results = batch_sim.Parallel.executeGroups( ...
+                projectRoot, mdl, execGroups, baseline, cfg, nRuns, effWorkers, results, tracker, workerEnv);
+        end
+
+        % ---------------------------------------------------------------------
+        % 5. Write manifest CSV and optional compressed ZIP archive
+        % ---------------------------------------------------------------------
+        [manifestTable, manifestPath, zipPath] = batch_sim.IO.writeManifestAndZip(results, cfg);
+
+        % ---------------------------------------------------------------------
+        % 6. Final summary
+        % ---------------------------------------------------------------------
+        totalWall = toc(batchTic);
+        batchLog.recordBatchComplete(results, totalWall, manifestPath, zipPath);
+        tracker.printSummary(results, totalWall, manifestPath, zipPath);
+    catch ME
+        if should_use_serial_exit_guard(cfg, mdl, effWorkers, nargout)
+            clear restoreGuard;
+            fprintf(2, '%s\n', getReport(ME, 'extended'));
+            flush_and_halt(1);
+        end
+        rethrow(ME);
     end
-
-    % ---------------------------------------------------------------------
-    % 5. Write manifest CSV and optional compressed ZIP archive
-    % ---------------------------------------------------------------------
-    [manifestTable, manifestPath, zipPath] = batch_sim.IO.writeManifestAndZip(results, cfg);
-
-    % ---------------------------------------------------------------------
-    % 6. Final summary
-    % ---------------------------------------------------------------------
-    totalWall = toc(batchTic);
-    batchLog.recordBatchComplete(results, totalWall, manifestPath, zipPath);
-    tracker.printSummary(results, totalWall, manifestPath, zipPath);
 
     summary = struct();
     summary.outputDir    = cfg.outputDir;
@@ -204,6 +215,14 @@ function summary = sm_car_batch_sim(userCfg)
     summary.totalWall_s  = totalWall;
     summary.results      = results;
     summary.table        = manifestTable;
+
+    % R2026b serial headless -batch exit guard: bypass JVM/Simscape teardown hang
+    % after logs, manifest, ZIP, and baseline restore are fully flushed.
+    if should_use_serial_exit_guard(cfg, mdl, effWorkers, nargout)
+        clear restoreGuard;
+        fprintf('[batch] Headless serial exit guard active (R2026b shutdown workaround) -> exiting cleanly (code 0).\n');
+        flush_and_halt(0);
+    end
 end
 
 function tf = detect_headless_session()
@@ -211,5 +230,80 @@ function tf = detect_headless_session()
         tf = logical(batchStartupOptionUsed);
     catch
         tf = ~usejava('desktop');
+    end
+end
+
+function tf = should_use_serial_exit_guard(cfg, mdl, effWorkers, callerNargout)
+    tf = false;
+    if ~isfield(cfg, 'headlessSerialExitGuard') || ~logical(cfg.headlessSerialExitGuard)
+        return;
+    end
+    if effWorkers > 1 || callerNargout > 0
+        return;
+    end
+    try
+        isBatchCli = logical(batchStartupOptionUsed);
+    catch
+        isBatchCli = false;
+    end
+    if ~isBatchCli || ~bdIsLoaded(mdl)
+        return;
+    end
+    % Only halt when invoked directly from top-level matlab -batch (no user caller frames).
+    st = dbstack;
+    if numel(st) > 2
+        return;
+    end
+    tf = true;
+end
+
+function flush_and_halt(exitCode)
+    try
+        if usejava('jvm')
+            java.lang.System.out.flush();
+            java.lang.System.err.flush();
+        end
+    catch
+    end
+    try pause(0.05); catch, end
+
+    % On Windows, TerminateProcess(GetCurrentProcess(), exitCode) bypasses
+    % DllMain(DLL_PROCESS_DETACH), preventing the R2026b Simulink/MATLABWebUI
+    % shutdown deadlock that even java.lang.Runtime.halt(0) hits via ExitProcess.
+    if ispc
+        try
+            if NET.isNETSupported
+                ab = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly( ...
+                    System.Reflection.AssemblyName('BatchSimExit'), ...
+                    System.Reflection.Emit.AssemblyBuilderAccess.Run);
+                mb = ab.DefineDynamicModule('M');
+                tb = mb.DefineType('K32', bitor( ...
+                    System.Reflection.TypeAttributes.Public, ...
+                    System.Reflection.TypeAttributes.Abstract));
+                pTypes = NET.createArray('System.Type', 2);
+                pTypes(1) = System.Type.GetType('System.IntPtr');
+                pTypes(2) = System.Type.GetType('System.UInt32');
+                tb.DefinePInvokeMethod('TerminateProcess', 'kernel32.dll', ...
+                    bitor(System.Reflection.MethodAttributes.Public, System.Reflection.MethodAttributes.Static), ...
+                    System.Reflection.CallingConventions.Standard, ...
+                    System.Type.GetType('System.Boolean'), pTypes, ...
+                    System.Runtime.InteropServices.CallingConvention.Winapi, ...
+                    System.Runtime.InteropServices.CharSet.Auto);
+                mi = tb.CreateType().GetMethod('TerminateProcess');
+                args = NET.createArray('System.Object', 2);
+                args(1) = System.IntPtr(-1);
+                args(2) = uint32(max(0, round(double(exitCode))));
+                mi.Invoke([], args);
+            end
+        catch
+        end
+    end
+
+    % POSIX / fallback: JVM Runtime.halt invokes _exit(code) directly
+    try
+        if usejava('jvm')
+            java.lang.Runtime.getRuntime().halt(int32(exitCode));
+        end
+    catch
     end
 end

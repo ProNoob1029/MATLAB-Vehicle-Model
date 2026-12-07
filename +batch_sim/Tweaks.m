@@ -7,25 +7,24 @@ classdef Tweaks
 
             % 1) Tire / road friction scaling (scalar or [muFL muFR muRL muRR])
             if ~isempty(runSpec.muScale)
-                muVec = double(runSpec.muScale);
-                if isscalar(muVec)
-                    muVec = repmat(muVec, 1, 4);
-                elseif numel(muVec) ~= 4
-                    error('sm_car_batch_sim:InvalidMuScale', ...
-                        'muScale must be a scalar or 4-element [FL FR RL RR] vector.');
-                end
+                muVec = batch_sim.Tweaks.normalizeMuScale(runSpec.muScale);
                 muBlk = batch_sim.Tweaks.findMuScalingBlock(mdl);
-                if isempty(muBlk)
-                    error('sm_car_batch_sim:MissingMuBlock', ...
-                        'Could not find "Mu Scaling by Position" block in %s.', mdl);
+                if ~isempty(muBlk)
+                    % Set both mu*_in (inside Ice Patch box) and mu*_out (rest of track)
+                    % so muScale applies uniformly across the entire MFEval maneuver.
+                    batch_sim.Tweaks.applyMuScaling(muBlk, muVec);
                 end
-                % Set both mu*_in (inside Ice Patch box) and mu*_out (rest of track)
-                % so muScale applies uniformly across the entire maneuver.
-                batch_sim.Tweaks.applyMuScaling(muBlk, muVec);
-                if all(muVec == muVec(1))
-                    parts{end+1} = sprintf('mu=%.3g', muVec(1)); %#ok<AGROW>
+                % Also scale LMUX/LMUY in a cached .tir file for MFMbody tires (CRG tracks),
+                % which do not consume sm_car/Road/Mu Scaling by Position.
+                [mfApplied, mfDesc] = batch_sim.Tweaks.applyMfmbodyMuScaling(muVec);
+                if ~mfApplied && isempty(muBlk)
+                    error('sm_car_batch_sim:MissingMuBlock', ...
+                        'Could not find "Mu Scaling by Position" block or MFMbody tire in %s.', mdl);
+                end
+                if mfApplied
+                    parts{end+1} = mfDesc;
                 else
-                    parts{end+1} = sprintf('mu=[%.2g,%.2g,%.2g,%.2g]', muVec); %#ok<AGROW>
+                    parts{end+1} = batch_sim.Tweaks.formatMuDesc(muVec);
                 end
             end
 
@@ -128,19 +127,9 @@ classdef Tweaks
                 if isempty(runSpec.muScale)
                     batch_sim.Tweaks.restoreMuScaling(muBlk, baseline.muScaling);
                 else
-                    muVec = double(runSpec.muScale);
-                    if isscalar(muVec)
-                        muVec = repmat(muVec, 1, 4);
-                    elseif numel(muVec) ~= 4
-                        error('sm_car_batch_sim:InvalidMuScale', ...
-                            'muScale must be a scalar or 4-element [FL FR RL RR] vector.');
-                    end
+                    muVec = batch_sim.Tweaks.normalizeMuScale(runSpec.muScale);
                     batch_sim.Tweaks.applyMuScaling(muBlk, muVec);
-                    if all(muVec == muVec(1))
-                        parts{end+1} = sprintf('mu=%.3g', muVec(1)); %#ok<AGROW>
-                    else
-                        parts{end+1} = sprintf('mu=[%.2g,%.2g,%.2g,%.2g]', muVec); %#ok<AGROW>
-                    end
+                    parts{end+1} = batch_sim.Tweaks.formatMuDesc(muVec);
                 end
             end
 
@@ -174,6 +163,251 @@ classdef Tweaks
                     ctrl = 'Default';
                 end
             end
+        end
+
+        function desc = formatMuDesc(muVec)
+            if all(muVec == muVec(1))
+                desc = sprintf('mu=%.3g', muVec(1));
+            else
+                desc = sprintf('mu=[%.2g,%.2g,%.2g,%.2g]', muVec);
+            end
+        end
+
+        function muVec = normalizeMuScale(rawMu)
+            muVec = double(rawMu(:)');
+            if isscalar(muVec)
+                muVec = repmat(muVec, 1, 4);
+            elseif numel(muVec) ~= 4
+                error('sm_car_batch_sim:InvalidMuScale', ...
+                    'muScale must be a scalar or 4-element [FL FR RL RR] vector.');
+            end
+            if any(~isfinite(muVec)) || any(muVec <= 0)
+                error('sm_car_batch_sim:InvalidMuScale', ...
+                    'muScale values must be finite and strictly > 0.');
+            end
+        end
+
+        function keyStr = effectiveMfmbodyMuKey(runSpec, tireCls)
+            % Returns a structural cache/group key suffix when an MFMbody run uses
+            % non-unit muScale (requiring compile-time .tir LMUX/LMUY scaling).
+            % Returns '' for MFEval runs or unit-mu MFMbody baselines (preserving
+            % existing Rapid target hashes).
+            keyStr = '';
+            if ~strcmpi(strtrim(char(tireCls)), 'MFMbody') || isempty(runSpec.muScale)
+                return;
+            end
+            muVec = batch_sim.Tweaks.normalizeMuScale(runSpec.muScale);
+            if all(abs(muVec - 1.0) < 1e-9)
+                return;
+            end
+            if all(abs(muVec - muVec(1)) < 1e-9)
+                keyStr = sprintf('mfmu=%.6g', muVec(1));
+            else
+                keyStr = sprintf('mfmu=%.6g,%.6g', mean(muVec(1:2)), mean(muVec(3:4)));
+            end
+        end
+
+        function [applied, desc] = applyMfmbodyMuScaling(muVec, projectRootOverride)
+            % Scales LMUX and LMUY in a cached copy of the active .tir file(s) under
+            % work/tir_cache/ and points Vehicle.Chassis.Tire*.tirFile.Value to it.
+            applied = false;
+            desc    = '';
+            if ~evalin('base', 'exist(''Vehicle'', ''var'')')
+                return;
+            end
+            Vehicle = evalin('base', 'Vehicle');
+            if ~isstruct(Vehicle) || ~isfield(Vehicle, 'Chassis') || ~isstruct(Vehicle.Chassis)
+                return;
+            end
+
+            chassisFns = fieldnames(Vehicle.Chassis);
+            tireFns = chassisFns(startsWith(chassisFns, 'Tire'));
+            if isempty(tireFns)
+                return;
+            end
+
+            if nargin >= 2 && ~isempty(projectRootOverride)
+                projectRoot = char(projectRootOverride);
+            else
+                projectRoot = fileparts(fileparts(mfilename('fullpath')));
+            end
+            tirCacheDir = fullfile(projectRoot, 'work', 'tir_cache');
+
+            hasSeparateAxles = any(strcmp(tireFns, 'TireA1')) && any(strcmp(tireFns, 'TireA2'));
+            scaledMus = [];
+            scaledFileNames = {};
+            createdAny = false;
+            warnedSplit = false;
+
+            for k = 1:numel(tireFns)
+                tf = tireFns{k};
+                tStruct = Vehicle.Chassis.(tf);
+                if ~isstruct(tStruct) || ~isfield(tStruct, 'class') || ...
+                        ~isfield(tStruct.class, 'Value') || ...
+                        ~strcmpi(strtrim(char(tStruct.class.Value)), 'MFMbody')
+                    continue;
+                end
+
+                % Resolve which wheels this Tire struct represents
+                if hasSeparateAxles && strcmp(tf, 'TireA1')
+                    subMu = muVec(1:2);
+                elseif hasSeparateAxles && strcmp(tf, 'TireA2')
+                    subMu = muVec(3:4);
+                else
+                    subMu = muVec;
+                end
+                muScalar = mean(subMu);
+                if ~warnedSplit && any(abs(subMu - muScalar) > 1e-6)
+                    warning('sm_car_batch_sim:MfmbodyUniformMu', ...
+                        ['MFMbody shares a single .tir file across %s; applying averaged ' ...
+                         'LMUX/LMUY scale %.4g instead of per-wheel split-mu.'], tf, muScalar);
+                    warnedSplit = true;
+                end
+
+                applied = true;
+                scaledMus(end+1) = muScalar; %#ok<AGROW>
+                if abs(muScalar - 1.0) < 1e-9
+                    continue;
+                end
+
+                if isfield(tStruct, 'tirFile') && isstruct(tStruct.tirFile) && isfield(tStruct.tirFile, 'Value')
+                    srcPath = batch_sim.Tweaks.resolveTirPath(tStruct.tirFile.Value);
+                    [scaledPath, wasCreated] = batch_sim.Tweaks.ensureScaledTirFile(srcPath, muScalar, tirCacheDir);
+                    createdAny = createdAny || wasCreated;
+                    [~, nm, ext] = fileparts(scaledPath);
+                    scaledFileNames{end+1} = [nm ext]; %#ok<AGROW>
+                    Vehicle.Chassis.(tf).tirFile.Value = sprintf('which(''%s%s'')', nm, ext);
+                elseif isfield(tStruct, 'TireInner') && isstruct(tStruct.TireInner) && ...
+                        isfield(tStruct.TireInner, 'tirFile') && isfield(tStruct.TireInner.tirFile, 'Value')
+                    srcPath = batch_sim.Tweaks.resolveTirPath(tStruct.TireInner.tirFile.Value);
+                    [scaledPath, wasCreated] = batch_sim.Tweaks.ensureScaledTirFile(srcPath, muScalar, tirCacheDir);
+                    createdAny = createdAny || wasCreated;
+                    [~, nm, ext] = fileparts(scaledPath);
+                    scaledFileNames{end+1} = [nm ext]; %#ok<AGROW>
+                    Vehicle.Chassis.(tf).TireInner.tirFile.Value = sprintf('which(''%s%s'')', nm, ext);
+                end
+            end
+
+            if ~applied
+                return;
+            end
+
+            if exist(tirCacheDir, 'dir') == 7
+                allPaths = strsplit(path, pathsep);
+                if ~any(strcmpi(allPaths, tirCacheDir))
+                    addpath(tirCacheDir);
+                end
+                % Rehash if newly created OR if a sibling worker created the file first
+                needsRehash = createdAny;
+                for sIdx = 1:numel(scaledFileNames)
+                    if isempty(which(scaledFileNames{sIdx}))
+                        needsRehash = true;
+                        break;
+                    end
+                end
+                if needsRehash
+                    rehash;
+                end
+            end
+            assignin('base', 'Vehicle', Vehicle);
+
+            if isscalar(scaledMus) || all(abs(scaledMus - scaledMus(1)) < 1e-9)
+                desc = sprintf('mu=%.3g (MFMbody LMUX/LMUY)', scaledMus(1));
+            else
+                desc = sprintf('mu=[%.3g,%.3g] (MFMbody LMUX/LMUY)', scaledMus(1), scaledMus(2));
+            end
+        end
+
+        function [scaledPath, wasCreated] = ensureScaledTirFile(srcTirPath, muScalar, tirCacheDir)
+            wasCreated = false;
+            if isempty(srcTirPath) || ~isfile(srcTirPath)
+                error('sm_car_batch_sim:MissingTirFile', ...
+                    'Could not locate source .tir file for MFMbody scaling: %s', char(srcTirPath));
+            end
+            if exist(tirCacheDir, 'dir') ~= 7
+                mkdir(tirCacheDir);
+            end
+            [~, baseName, ext] = fileparts(srcTirPath);
+            muSlug = strrep(sprintf('%.6g', double(muScalar)), '.', 'p');
+            muSlug = strrep(muSlug, '-', 'm');
+            scaledPath = fullfile(tirCacheDir, sprintf('%s_mu%s%s', baseName, muSlug, ext));
+
+            if isfile(scaledPath)
+                d = dir(scaledPath);
+                if ~isempty(d) && d(1).bytes > 0
+                    return;
+                end
+            end
+
+            rawTxt = fileread(srcTirPath);
+            [newTxt, foundX, foundY] = batch_sim.Tweaks.scaleTirLmuText(rawTxt, muScalar);
+            if ~foundX || ~foundY
+                error('sm_car_batch_sim:MissingTirLmu', ...
+                    'Source .tir file "%s" is missing LMUX (%d) or LMUY (%d).', ...
+                    srcTirPath, foundX, foundY);
+            end
+
+            tmpPath = sprintf('%s.tmp_%d_%d', scaledPath, round(batch_sim.Util.currentPid()), randi(99999));
+            fid = fopen(tmpPath, 'w');
+            if fid == -1
+                error('sm_car_batch_sim:TirWriteFailed', 'Failed to create scaled .tir file: %s', tmpPath);
+            end
+            cleanupFid = onCleanup(@() fclose(fid)); %#ok<NASGU>
+            fwrite(fid, newTxt, 'char');
+            clear cleanupFid;
+            movefile(tmpPath, scaledPath, 'f');
+            wasCreated = true;
+        end
+
+        function srcPath = resolveTirPath(tirExpr)
+            expr = strtrim(char(tirExpr));
+            expr = strrep(expr, '''''', '''');
+            srcPath = '';
+            if isfile(expr)
+                srcPath = expr;
+                return;
+            end
+            tok = regexp(expr, 'which\s*\(\s*''([^'']+)''\s*\)', 'tokens', 'once');
+            if ~isempty(tok)
+                srcPath = which(tok{1});
+                if ~isempty(srcPath) && isfile(srcPath)
+                    return;
+                end
+            end
+            try
+                val = eval(expr);
+                if (ischar(val) || isstring(val)) && isfile(char(val))
+                    srcPath = char(val);
+                    return;
+                end
+            catch
+            end
+            w = which(expr);
+            if ~isempty(w) && isfile(w)
+                srcPath = w;
+            end
+        end
+
+        function [newTxt, foundX, foundY] = scaleTirLmuText(rawTxt, muScalar)
+            lines = regexp(rawTxt, '\r\n|\n|\r', 'split');
+            foundX = false;
+            foundY = false;
+            for i = 1:numel(lines)
+                ln = lines{i};
+                tok = regexp(ln, '^(\s*)(LMUX|LMUY)(\s*=\s*)([+-]?\d*\.?\d+(?:[eEdD][+-]?\d+)?)(.*)$', ...
+                    'tokens', 'once');
+                if ~isempty(tok)
+                    valStr = strrep(strrep(tok{4}, 'D', 'E'), 'd', 'e');
+                    oldVal = str2double(valStr);
+                    if ~isnan(oldVal)
+                        newVal = oldVal * double(muScalar);
+                        lines{i} = sprintf('%s%s%s%.8g%s', tok{1}, tok{2}, tok{3}, newVal, tok{5});
+                        if strcmp(tok{2}, 'LMUX'), foundX = true; end
+                        if strcmp(tok{2}, 'LMUY'), foundY = true; end
+                    end
+                end
+            end
+            newTxt = strjoin(lines, newline);
         end
 
         function muBlk = findMuScalingBlock(mdl)

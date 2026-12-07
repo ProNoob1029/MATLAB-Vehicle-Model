@@ -406,7 +406,7 @@
             Simulation Mode
             <select id="cfgSimulationMode">
               <option value="normal">Normal + FastRestart (general / mixed sweeps)</option>
-              <option value="rapid-accelerator">Rapid Accelerator (cached DLL, best for large sweeps)</option>
+              <option value="rapid-accelerator">Rapid Accelerator (cached DLL + work-stealing, best for sweeps)</option>
             </select>
           </label>
           <label class="field">
@@ -427,11 +427,11 @@
           </label>
         </div>
         <div class="grid-3" style="margin-top:8px;">
-          <label class="field" title="Blank = Auto (calculates needed RAM vs live free RAM; serializes load_gate.lock only when tight). 0 = simultaneous; &gt;0 = fixed delay (s).">
+          <label class="field" title="Blank = Auto (live-RAM K-slot semaphore: serial on 16 GB, partial concurrency on 32 GB, unlocked on 64+ GB). 0 = simultaneous; &gt;0 = fixed delay (s).">
             Model Load Stagger (s)
             <input type="number" id="cfgStaggerLoadSec" min="0" step="1" placeholder="Auto (RAM-based)" />
           </label>
-          <label class="field" title="Auto calculates needed compile RAM vs live free RAM (serializes compile_gate.lock on 16 GB; runs parallel on 32–64+ GB).">
+          <label class="field" title="Auto computes safe concurrent compile slots K from live RAM (serial on 16 GB, partial on 32 GB, unlocked on 64+ GB).">
             Compile Gate (Normal/FR)
             <select id="cfgStaggerCompile">
               <option value="auto">Auto (RAM-based)</option>
@@ -455,6 +455,7 @@
           <label class="check" title="Fall back automatically to Normal+FR for runs incompatible with Rapid Accel (mass/customHook/unmapped param)"><input type="checkbox" id="cfgRapidFallback" checked /> Rapid Accel fallback to Normal</label>
           <label class="check" title="Force rebuild of cached Rapid Accelerator master target(s) in work/rapid_targets"><input type="checkbox" id="cfgRebuildRapid" /> Rebuild cached Rapid target(s)</label>
           <label class="check" title="Skips loading sm_car on the parallel client (lightweight bootstrap), saving ~2.5 GB RAM and ~90 s startup"><input type="checkbox" id="cfgLowMemory" checked /> Low-memory mode (lightweight parallel client)</label>
+          <label class="check" title="Auto-exits cleanly (code 0) in top-level serial matlab -batch runs to bypass the R2026b shutdown hang (no effect in MATLAB Desktop)"><input type="checkbox" id="cfgHeadlessExitGuard" checked /> Headless serial exit guard (R2026b)</label>
           <label class="check" title="Reuse lock-protected work/par_worker_slot_1..N cache folders across batches"><input type="checkbox" id="cfgPersistCache" checked /> Persistent worker cache slots</label>
           <label class="check" title="Wipe unlocked persistent worker cache slots before starting this batch"><input type="checkbox" id="cfgCleanCache" /> Clean worker cache before run</label>
           <label class="check" title="Crash-resilient batch.log, batch_events.jsonl, error dumps &amp; incremental manifest"><input type="checkbox" id="cfgEnableBatchLog" checked /> Crash-safe overnight batch log</label>
@@ -649,6 +650,7 @@
       rapidFallbackToNormal: true,
       rebuildRapidTarget: false,
       lowMemoryMode: true,
+      headlessSerialExitGuard: true,
       persistentWorkerCache: true,
       cleanWorkerCache: false,
       enableBatchLog: true,
@@ -706,6 +708,7 @@
       rapidFallbackToNormal: state.settings.rapidFallbackToNormal,
       rebuildRapidTarget: state.settings.rebuildRapidTarget,
       lowMemoryMode: state.settings.lowMemoryMode,
+      headlessSerialExitGuard: state.settings.headlessSerialExitGuard,
       persistentWorkerCache: state.settings.persistentWorkerCache,
       cleanWorkerCache: state.settings.cleanWorkerCache,
       enableBatchLog: state.settings.enableBatchLog,
@@ -822,6 +825,7 @@
       `cfg.rapidFallbackToNormal   = ${cfg.rapidFallbackToNormal};`,
       `cfg.rebuildRapidTarget      = ${cfg.rebuildRapidTarget};`,
       `cfg.lowMemoryMode           = ${cfg.lowMemoryMode};`,
+      `cfg.headlessSerialExitGuard = ${cfg.headlessSerialExitGuard};`,
       `cfg.persistentWorkerCache   = ${cfg.persistentWorkerCache};`,
       `cfg.cleanWorkerCache        = ${cfg.cleanWorkerCache};`,
       `cfg.enableBatchLog          = ${cfg.enableBatchLog};`,
@@ -1012,7 +1016,7 @@
 
         <div class="grid-2">
           <div class="sensor-group">
-            <div class="section-label">Tire Friction (muScale)</div>
+            <div class="section-label" title="MFEval uses Mu Scaling by Position (uniform or 4-wheel split); MFMbody (CRG tracks) scales cached .tir LMUX/LMUY">Tire Friction (muScale) — MFEval &amp; MFMbody</div>
             <div class="grid-2">
               <label class="field">
                 Mode
@@ -1280,6 +1284,7 @@
     document.getElementById('cfgRapidFallback').checked = state.settings.rapidFallbackToNormal;
     document.getElementById('cfgRebuildRapid').checked = state.settings.rebuildRapidTarget;
     document.getElementById('cfgLowMemory').checked = state.settings.lowMemoryMode;
+    document.getElementById('cfgHeadlessExitGuard').checked = state.settings.headlessSerialExitGuard;
     document.getElementById('cfgPersistCache').checked = state.settings.persistentWorkerCache;
     document.getElementById('cfgCleanCache').checked = state.settings.cleanWorkerCache;
     document.getElementById('cfgEnableBatchLog').checked = state.settings.enableBatchLog;
@@ -1457,6 +1462,7 @@
   bindSetting('cfgRapidFallback', 'rapidFallbackToNormal', true);
   bindSetting('cfgRebuildRapid', 'rebuildRapidTarget', true);
   bindSetting('cfgLowMemory', 'lowMemoryMode', true);
+  bindSetting('cfgHeadlessExitGuard', 'headlessSerialExitGuard', true);
   bindSetting('cfgPersistCache', 'persistentWorkerCache', true);
   bindSetting('cfgCleanCache', 'cleanWorkerCache', true);
   bindSetting('cfgEnableBatchLog', 'enableBatchLog', true);

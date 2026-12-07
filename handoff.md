@@ -73,8 +73,8 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 | `+batch_sim/IO.m` | 108 | `-v7` (auto-upgrading to `-v7.3` >2 GB) MAT export, filename slugging, manifest CSV, ZIP (bundling `batch.log`, `batch_events.jsonl`, `batch_config_snapshot.json`), SDI cleanup. |
 | `run_batch_headless.bat` / `.sh` | 302 / 314 | Headless `-batch` launchers with colorized pre-flight host/RAM/JSON dashboard and CLI flags (`--default`, `--workers N`, `--rapid`, `--rebuild-rapid`, `--no-zip`, `--clean-cache`, `--log <file>`, `--no-color`, `--no-pause`, `-h`). |
 | `sm_car_batch_ui.html` | 1,580 | Standalone zero-dependency browser config builder (synced with Rapid Accel, RAM stagger/guard, `enableBatchLog`, `persistentWorkerCache`, `cleanWorkerCache`, `PostBus`, and all CLI flags). |
-| `Batch_Simulation_User_Guide.docx` | 10 pp | Team usage tutorial (Word COM verified: 10 pp, 2,769 words, up to date through Phase 12 + K-slot RAM semaphore). |
-| `Batch_Simulation_Technical_Reference.docx` | 19 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator engine & benchmarks, Phases 1–12 timeline, quirks, TODO roadmap (Word COM verified: 19 pp, 5,366 words, up to date). |
+| `Batch_Simulation_User_Guide.docx` | 10 pp | Team usage tutorial (Word COM verified: 10 pp, 2,823 words, up to date through Phase 13). |
+| `Batch_Simulation_Technical_Reference.docx` | 21 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator engine & benchmarks, Phases 1–13 timeline, quirks, completed roadmap (Word COM verified: 21 pp, 5,712 words, up to date). |
 
 ---
 
@@ -102,18 +102,22 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 
 - **`MFMbody` (`CRG Balkans`, `CRG Balkans End`, `CRG Germania`) vs `MFEval`:**
   - `MFMbody` emits a different tire bus schema than `sm_car/OutBus` (`MFEval`-only), so `Maneuvers.configure` switches to `logsout_sm_car` automatically in memory and `Workspace.restoreBaseline` restores `OutBus` afterward.
-  - **`muScale` applies to `MFEval` maneuvers only:** `MFMbody` tires do not consume `sm_car/Road/Mu Scaling by Position`; friction scaling on `MFMbody` CRG tracks would require scaling `.tir` / `Vehicle.Chassis.Tire` `LMUX`/`LMUY` (good future feature if needed).
+  - **`muScale` on `MFMbody`:** Because `MFMbody` tires ignore `Mu Scaling by Position`, `Tweaks.applyMfmbodyMuScaling` generates cached `.tir` files under `work/tir_cache/` with scaled `LMUX`/`LMUY` and points `Vehicle.Chassis.Tire*.tirFile.Value` to them. Distinct non-unit `MFMbody` `muScale` values are isolated structurally in Fast Restart and Rapid target keys while keeping existing baseline target hashes intact when `muScale` is empty or `1.0`.
 - **Pre-cached Rapid Accelerator targets already on `D:`:**
   - `work/rapid_targets/WOT_Braking_MFEval_Default_6eb1ba9eb2/` (`138 MB`, `MFEval`, `sm_car.slx` SHA-256 `b7f8dd96bd9dbb54`)
   - `work/rapid_targets/CRG_Balkans_MFMbody_Default_18fc838536/` (`129.4 MB`, `MFMbody`, `useSignalLogging=true`, `mu=560:567`)
-- **R2026b serial `-batch` exit hang:** Parallel mode (`numWorkers >= 2` + `lowMemoryMode = true` + `delete(gcp)`) exits cleanly with code `0`; for future serial exit guard, `java.lang.Runtime.getRuntime().halt(0)` bypasses the JVM shutdown hang cleanly (whereas `System.exit(0)` still hangs in R2026b).
+- **R2026b serial `-batch` exit guard:** `cfg.headlessSerialExitGuard = true` (default) automatically restores baseline, flushes logs/stdout/stderr, and exits cleanly with exact exit code `0` (or `1` on unhandled error) in top-level serial `matlab -batch` sessions with `sm_car` loaded (`nargout == 0`, `numel(dbstack) == 2`). On Windows it uses `.NET` P/Invoke `kernel32.dll!TerminateProcess(IntPtr(-1), exitCode)` to bypass `DllMain(DLL_PROCESS_DETACH)` (which deadlocks in R2026b once `sm_car` + `MATLABWebUI` are loaded, even under `java.lang.Runtime.halt(0)` via UCRT `ExitProcess`); POSIX falls back to `Runtime.halt`. Never triggers in MATLAB Desktop or wrapper scripts.
 
 ---
 
-## 7. Prioritized Next Steps
+## 7. Phase 13 Completed & Verified (`DESKTOP-DRAGOS`)
 
-1. *(Optional)* **Persist learned Rapid `secPerSimSec` rate in `rapid_meta.json`** (~15 lines) so even Run #1 of a fresh cached batch displays `~XX%` ETA immediately.
-2. *(Optional)* **Move Rapid build staging dir onto `D:`** (e.g. `D:\Formula\.smr_<pid>_<k>` when shorter than 260-char budget) so MSVC `.obj` build I/O also stays off the Windows `C:` SSD.
-3. *(Optional)* **Add `MFMbody` tire friction scaling (`LMUX`/`LMUY`)** so `muScale` affects CRG track tire grip as well as `MFEval` maneuvers.
-4. **Dynamic Per-Run Work-Stealing** for Rapid Accelerator heterogeneous-duration sweeps (so shorter/longer runs balance dynamically across workers instead of static contiguous chunks).
-5. **Serial Headless R2026b Exit Guard** for `numWorkers == 1` `-batch` runs (`java.lang.Runtime.getRuntime().halt(0)` after flushing logs/ZIP).
+All 5 Phase 13 items + code-review compaction are implemented and verified (`checkcode` 0 warnings across 12 files, `7/7` unit tests, and `3/3` live E2E runs):
+1. **Persisted Rapid `secPerSimSec` rate in `rapid_meta.json`** (`RapidAccel.saveLearnedRate` + `Progress.seedRapidRates`) — verified live (`WOT_Braking` updated to `secPerSimSec=59.5964`, `rateSamples=6`; Run #1 immediately displays `[######...] ~28% | Rapid est | ETA`).
+2. **Repo-relative Rapid build staging dir** (`<repo>/work/.rb_<pid>_<k>`, `86` chars on `DESKTOP-DRAGOS`, falling back to `%TEMP%\smr_*` only when Windows path length `> 115` chars).
+3. **`MFMbody` tire friction scaling (`LMUX`/`LMUY`)** via atomic cached `.tir` files in `work/tir_cache/` — verified live E2E on `2w` Normal `CRG Balkans` (`3.0s`, `2/2 OK`, `13m 4s`, exit code `0`): `dry_mu100` `maxAbsGy = 19.2415 m/s^2` (`1.96 g`) vs `wet_mu055` `maxAbsGy = 11.1425 m/s^2` (`1.14 g`, `-42.1%`, matching `0.55x` tire grip scaling).
+4. **Dynamic Per-Run Work-Stealing** (`Execution.expandRapidGroupsForWorkStealing` LPT rate-weighted 1-run tasks + bounded sliding-window `Parallel.executeGroups` dispatcher with crash-safe errored-future removal) — verified live E2E on `2w` Rapid heterogeneous `WOT Braking` (`[1.5s, 4.0s, 1.5s, 3.0s]`, `4/4 OK`, `8m 0s`, exit code `0`, LPT order `#02 4s -> #04 3s -> #01 1.5s -> #03 1.5s`, zero reload/sync overhead on stolen tasks).
+5. **Serial Headless R2026b Exit Guard** (`cfg.headlessSerialExitGuard = true` in `sm_car_batch_sim.m`) — verified live E2E on `1w` Rapid `WOT Braking` (`2.0s`, `1/1 OK`, `3m 42s`, clean `exit code 0` via `TerminateProcess`).
+
+**Optional future polish:**
+- All Phase 13 code, `sm_car_batch_ui.html`, and Word `.docx` guides are synced and verified.
