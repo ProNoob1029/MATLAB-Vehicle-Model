@@ -73,15 +73,17 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 | `+batch_sim/IO.m` | 108 | `-v7` (auto-upgrading to `-v7.3` >2 GB) MAT export, filename slugging, manifest CSV, ZIP (bundling `batch.log`, `batch_events.jsonl`, `batch_config_snapshot.json`), SDI cleanup. |
 | `run_batch_headless.bat` / `.sh` | 302 / 314 | Headless `-batch` launchers with colorized pre-flight host/RAM/JSON dashboard and CLI flags (`--default`, `--workers N`, `--rapid`, `--rebuild-rapid`, `--no-zip`, `--clean-cache`, `--log <file>`, `--no-color`, `--no-pause`, `-h`). |
 | `sm_car_batch_ui.html` | 1,580 | Standalone zero-dependency browser config builder (synced with Rapid Accel, RAM stagger/guard, `enableBatchLog`, `persistentWorkerCache`, `cleanWorkerCache`, `PostBus`, and all CLI flags). |
-| `Batch_Simulation_User_Guide.docx` | 10 pp | Team usage tutorial (Word COM verified: 10 pp, 2,742 words, up to date through Phase 12). |
-| `Batch_Simulation_Technical_Reference.docx` | 18 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator engine & benchmarks, Phases 1–12 timeline, quirks, TODO roadmap (Word COM verified: 18 pp, 5,310 words, up to date). |
+| `Batch_Simulation_User_Guide.docx` | 10 pp | Team usage tutorial (Word COM verified: 10 pp, 2,769 words, up to date through Phase 12 + K-slot RAM semaphore). |
+| `Batch_Simulation_Technical_Reference.docx` | 19 pp | Architecture, memory dynamics, `OutBus` migration, Rapid Accelerator engine & benchmarks, Phases 1–12 timeline, quirks, TODO roadmap (Word COM verified: 19 pp, 5,366 words, up to date). |
 
 ---
 
 ## 5. Recent Completed Commits & Verified Results (`DESKTOP-DRAGOS`)
 
-- **`18b9a95`** — Serialize parallel worker `load_system('sm_car')` via atomic PID-validated `load_gate.lock` by default (`cfg.staggerLoadSec = []` -> `'serial'`, `0` -> `'off'`, `>0` -> fixed delay), synced banner, `batch.log`, and `sm_car_batch_ui.html`. Verified E2E:
-  - **2w Serialized Load Gate Test (`WOT Braking`, 2 × 2 s Rapid):** 2/2 OK (`5m 26s`, exit code `0`), `[W2]` waited `58.8 s` on `load_gate.lock` until the exact second `[W1]` finished loading, keeping `free >= 2.04 GB` and `commitFree >= 4.36 GB` throughout.
+- **`78dd50b` / `5af39c6`** — Dynamic live-RAM budget & K-slot counting semaphore (`ResourceGate.evaluateRamPolicy` / `attachSessionRamPolicy`): calculates required RAM (`loadNeed = W*(4.5+crg)+2.0 GB`, `compileNeed = W*(6.0+crg)+2.5 GB`) vs live `min(sysFreeGB, commitAvailGB)` to compute partial concurrency `K = 1..W` (`load_gate_1..K.lock`, `StartFcn`-released `compile_gate_1..K.lock`). Both `staggerLoadSec` and `staggerCompile` now default to `[]` (Auto), and `sm_car_batch_ui.html` exports zero hardcoded RAM flags by default. Verified:
+  - **Multi-profile & semaphore unit tests:** `[PASS]` (`8w`/32 GB -> `auto:4/8w` load & `auto:3/8w` compile; `8w`/64 GB -> `auto:off` load & `auto:7/8w` compile; `8w`/16 GB -> `auto:serial` & `auto:on`; busy slot-skip + stale `*_gate*.lock` cleanup).
+  - **Live 2w E2E (`WOT Braking`, 2 × 2 s Rapid, zero hardcoded RAM flags):** 2/2 OK (`5m 11s`, exit code `0`), auto-selected `loadGate=auto:serial` + `compileGate=auto:on` from live `8.0 GB` free RAM.
+- **`18b9a95`** — Serialize parallel worker `load_system('sm_car')` via atomic PID-validated `load_gate.lock` (superseded by K-slot auto semaphore in `78dd50b`); verified 2w E2E (2/2 OK, `free >= 2.04 GB`).
 - **`fb05382`** — Extracted `+batch_sim/Util.m` (PID/host/JSON/atomic dir-lock/fileGen helpers) and unified `finalizeRunOutput`/`recordRunFailure` in `Execution.m`, removing `~407` duplicated lines (`net -230` lines) with zero behavior change; passed `checkcode` + MATLAB functional unit tests.
 - **`cd77271`** — Add live Rapid build (`[RB] BUILD` phases + `.obj/.c` %) and simulation (`[W#] PROG` exact Normal/FR `simTime %` + Rapid learned-rate `~XX%` ETA) progress updates to TUI and `batch.log`. Verified E2E:
   - **2w Mixed Rapid + Normal Progress Test (`WOT Braking`, 3 × 6 s):** 3/3 OK (`8m 43s`, exit code `0`), live `PROG` bars confirmed on both `[W1]` Rapid (`~26%` -> `~52%` -> `~78%` ETA) and `[W2]` Normal (`Compiling / initializing...` -> `1%` -> `79%`).
