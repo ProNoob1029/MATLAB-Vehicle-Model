@@ -52,7 +52,7 @@ classdef Progress < handle
             frTxt  = batch_sim.Progress.onOff(cfg.useFastRestart);
             lmTxt  = batch_sim.Progress.onOff(cfg.lowMemoryMode);
             zipTxt = batch_sim.Progress.onOff(cfg.createZip);
-            stgLoadSec = batch_sim.ResourceGate.resolveLoadStaggerSec(cfg, obj.NumWorkers);
+            stgLoadTxt = batch_sim.ResourceGate.describeLoadStagger(cfg, obj.NumWorkers);
             stgCmpTxt  = batch_sim.Progress.onOff(~isfield(cfg, 'staggerCompile') || logical(cfg.staggerCompile));
             cacheTxt = 'pid';
             if ~isfield(cfg, 'persistentWorkerCache') || logical(cfg.persistentWorkerCache)
@@ -66,8 +66,8 @@ classdef Progress < handle
                 obj.c('bold', sprintf('%d', obj.TotalRuns)), obj.TotalGroups, ...
                 obj.c('bold_cyan', sprintf('%d', obj.NumWorkers)), ...
                 obj.c('bold', simModeStr), frTxt);
-            fprintf('  Settings : lowMem=%s | cache=%s | loadStagger=%ds | compileGate=%s | mat=%s | zip=%s\n', ...
-                lmTxt, cacheTxt, round(stgLoadSec), stgCmpTxt, cfg.matVersion, zipTxt);
+            fprintf('  Settings : lowMem=%s | cache=%s | loadStagger=%s | compileGate=%s | mat=%s | zip=%s\n', ...
+                lmTxt, cacheTxt, stgLoadTxt, stgCmpTxt, cfg.matVersion, zipTxt);
             fprintf('  Output   : %s\n', cfg.outputDir);
 
             % Compact queue preview (cap at 20 lines to avoid flooding huge sweeps)

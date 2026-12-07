@@ -25,7 +25,7 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
     end
 
     taskObj = getCurrentTask();
-    pidVal  = get_worker_pid();
+    pidVal  = batch_sim.Util.currentPid();
     usePersist = ~isfield(cfg, 'persistentWorkerCache') || logical(cfg.persistentWorkerCache);
 
     % Re-acquire cache lease if uninitialized, released, or persistence mode toggled
@@ -84,10 +84,13 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
         end
     end
 
-    % Ensure model is loaded & configured for this group (with RAM-safe stagger on cold load)
+    % Ensure model is loaded & configured for this group (serialized load_gate.lock on cold load)
     wasLoaded = bdIsLoaded(mdl);
+    loadGate = [];
     if ~wasLoaded
-        batch_sim.ResourceGate.waitForLoadSlot(wNum, effWorkers, cfg, workerLabel, progressQueue);
+        loadGate = batch_sim.ResourceGate.acquireLoadGate( ...
+            projectRoot, wNum, effWorkers, cfg, workerLabel, progressQueue);
+        loadGuard = onCleanup(@() loadGate.release()); %#ok<NASGU>
         batch_sim.Progress.emit(progressQueue, struct( ...
             'type', 'worker_boot', 'workerLabel', workerLabel, 'workerPid', pidVal, ...
             'message', sprintf('Loading %s.slx...', mdl), ...
@@ -96,6 +99,10 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
     tPrep = tic;
     batch_sim.Workspace.prepareModel(mdl, cfg);
     if ~wasLoaded
+        clear loadGuard;
+        if ~isempty(loadGate)
+            loadGate.release();
+        end
         batch_sim.Progress.emit(progressQueue, struct( ...
             'type', 'worker_ready', 'workerLabel', workerLabel, 'workerPid', pidVal, ...
             'message', sprintf('%s loaded in %.1f s -- starting %d run(s)', mdl, toc(tPrep), numel(grp.indices)), ...
@@ -112,12 +119,4 @@ function grpRes = workerRunGroup(projectRoot, mdl, grp, baseline, cfg, totalRuns
         'type', 'group_done', 'workerLabel', workerLabel, 'workerPid', pidVal, ...
         'message', sprintf('Completed group (%d run(s))', numel(grp.indices)), ...
         'mem', batch_sim.BatchLog.sampleMemory()));
-end
-
-function pid = get_worker_pid()
-    if exist('matlabProcessID', 'builtin') || exist('matlabProcessID', 'file')
-        pid = matlabProcessID();
-    else
-        pid = feature('getpid'); %#ok<FEATGPID>
-    end
 end

@@ -63,7 +63,7 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 | `+batch_sim/Parallel.m` | 128 | Client `WorkerCache.prepareClient` + `ResourceGate.prepareClient`, `captureWorkerEnv`, `parpool('Processes')` lifecycle, `DataQueue` streaming, `parfeval` dispatch, crash handling, clean pool teardown (`releaseAllOnPool` -> `delete(pool)`). |
 | `+batch_sim/Util.m` | 176 | Shared process (`currentPid`, `currentHost`), safe JSON I/O (`readJsonSafe`, `writeJsonSafe`), filesystem (`releaseDirSafe`, `restoreFileGenControlSafe`), and atomic PID-validated directory lock helpers used across `WorkerCache`, `ResourceGate`, `RapidAccel`, and `Execution`. |
 | `+batch_sim/WorkerCache.m` | 505 | `handle` lease class for persistent `work/par_worker_slot_1..N` caches: atomic `mkdir` `.slot_lock`, `<1 ms` live-PID staleness checks (`.NET Process.GetProcessById` / `/proc`), release/arch mismatch reset, donor-slot seeding, legacy `par_worker_<PID>` pruning, `cleanAll(root)`. |
-| `+batch_sim/ResourceGate.m` | 259 | Cross-worker RAM protection: auto/explicit `staggerLoadSec` (`0/5/8 s`), `minFreeCommitGB` headroom guard, and atomic PID-safe `compile_gate.lock` automatically released via Simulink `StartFcn` the instant compilation ends. |
+| `+batch_sim/ResourceGate.m` | 293 | Cross-worker RAM protection: serialized `load_gate.lock` (default for `>=2w`, or explicit numeric `staggerLoadSec` override), `minFreeCommitGB` headroom guard, and atomic PID-safe `compile_gate.lock` automatically released via Simulink `StartFcn` the instant compilation ends. |
 | `+batch_sim/RapidAccel.m` | 1,227 | Persistent Rapid Accelerator target cache (`work/rapid_targets/<key>/` with real `sm_car.slx` SHA-256 `b7f8dd96bd9dbb54`), isolated 1-worker cold builds staged in short `%TEMP%\smr_<pid>_<k>` dirs with live client-side build phase/`.obj` progress polling, dynamic `<mdl>_targ_data_map.m` RTP parser & baseline verifier, short per-slot `r/<hash10>` runtime sync, `build_rtp.mat` patching, nested-cause error reporting, and mixed-batch Normal fallback. |
 | `+batch_sim/workerRunGroup.m` | 123 | Standalone `@batch_sim.workerRunGroup` `parfeval` worker entry point; maintains persistent slot lease, staggered `load_system`, stable `[W1]/[W2]` labels, and `__release_cache__` teardown hook. |
 | `+batch_sim/workerBuildRapidTarget.m` | 32 | Standalone `@batch_sim.workerBuildRapidTarget` isolated 1-worker cold build entry point (keeps ~10 GB build heap off client and frees it to OS before N-worker sweep). |
@@ -108,9 +108,8 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
 
 ## 7. Prioritized Next Steps
 
-1. *(Optional)* **Serialize `load_system('sm_car')` (`load_gate.lock`)** as an opt-in config (`serializeLoad` / `staggerLoadSec = 'serial'`) to further smooth startup physical RAM dips on heavily loaded 16 GB machines.
-2. *(Optional)* **Move Rapid build staging dir onto `D:`** (e.g. `D:\Formula\.smr_<pid>_<k>` when shorter than 260-char budget) so MSVC `.obj` build I/O also stays off the Windows `C:` SSD.
-3. *(Optional)* **Add `MFMbody` tire friction scaling (`LMUX`/`LMUY`)** so `muScale` affects CRG track tire grip as well as `MFEval` maneuvers.
-4. **Dynamic Per-Run Work-Stealing** for Rapid Accelerator heterogeneous-duration sweeps (so shorter/longer runs balance dynamically across workers instead of static contiguous chunks).
-5. **Serial Headless R2026b Exit Guard** for `numWorkers == 1` `-batch` runs (`java.lang.Runtime.getRuntime().halt(0)` after flushing logs/ZIP).
-6. **Sync Word `.docx` guides** (`Batch_Simulation_User_Guide.docx` & `Batch_Simulation_Technical_Reference.docx`) with the `CRG Balkans` Rapid benchmark, live TUI progress bars, and `+batch_sim/Util.m`.
+1. *(Optional)* **Move Rapid build staging dir onto `D:`** (e.g. `D:\Formula\.smr_<pid>_<k>` when shorter than 260-char budget) so MSVC `.obj` build I/O also stays off the Windows `C:` SSD.
+2. *(Optional)* **Add `MFMbody` tire friction scaling (`LMUX`/`LMUY`)** so `muScale` affects CRG track tire grip as well as `MFEval` maneuvers.
+3. **Dynamic Per-Run Work-Stealing** for Rapid Accelerator heterogeneous-duration sweeps (so shorter/longer runs balance dynamically across workers instead of static contiguous chunks).
+4. **Serial Headless R2026b Exit Guard** for `numWorkers == 1` `-batch` runs (`java.lang.Runtime.getRuntime().halt(0)` after flushing logs/ZIP).
+5. **Sync Word `.docx` guides** (`Batch_Simulation_User_Guide.docx` & `Batch_Simulation_Technical_Reference.docx`) with the `CRG Balkans` Rapid benchmark, live TUI progress bars, serialized `load_gate.lock`, and `+batch_sim/Util.m`.

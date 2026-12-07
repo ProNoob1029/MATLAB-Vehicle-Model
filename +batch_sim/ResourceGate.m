@@ -1,9 +1,10 @@
 classdef ResourceGate < handle
 %BATCH_SIM.RESOURCEGATE Cross-worker RAM staggering, commit headroom & compile gate.
 %   Protects 16 GB machines during parallel sm_car batches by:
-%     1) Staggering parallel worker load_system('sm_car') bursts (auto or explicit
-%        cfg.staggerLoadSec) so simultaneous XML/Simscape allocations don't spike
-%        physical RAM / Windows commit charge at t = 0.
+%     1) Serializing parallel worker load_system('sm_car') calls via an atomic
+%        PID-validated directory lock (work/.batch_locks/load_gate.lock) by default
+%        (or explicit fixed delay when numeric cfg.staggerLoadSec > 0 is set), so
+%        transient XML/Simscape allocations never stack at startup.
 %     2) Checking Windows commitFree (or Linux MemAvailable) against
 %        cfg.minFreeCommitGB before heavy load/compile steps, pausing briefly
 %        (bounded timeout) if headroom is temporarily tight.
@@ -49,39 +50,68 @@ classdef ResourceGate < handle
             end
         end
 
-        function sec = resolveLoadStaggerSec(cfg, effWorkers)
-            if isfield(cfg, 'staggerLoadSec') && ~isempty(cfg.staggerLoadSec) && isnumeric(cfg.staggerLoadSec)
-                sec = max(0, double(cfg.staggerLoadSec(1)));
+        function [mode, delaySec] = resolveLoadStagger(cfg, effWorkers)
+            % Returns mode: 'off' (1w or staggerLoadSec==0), 'delay' (numeric > 0),
+            % or 'serial' (default for parallel runs: load_gate.lock predecessor lock).
+            delaySec = 0;
+            if effWorkers <= 1
+                mode = 'off';
                 return;
             end
-            % Auto stagger tuned for 16 GB desktop/laptop profiles
-            if effWorkers <= 1
-                sec = 0;
-            elseif effWorkers == 2
-                sec = 5;
-            else
-                sec = 8;
+            if isfield(cfg, 'staggerLoadSec') && ~isempty(cfg.staggerLoadSec) && isnumeric(cfg.staggerLoadSec)
+                val = max(0, double(cfg.staggerLoadSec(1)));
+                if val == 0
+                    mode = 'off';
+                else
+                    mode = 'delay';
+                    delaySec = val;
+                end
+                return;
+            end
+            mode = 'serial';
+        end
+
+        function label = describeLoadStagger(cfg, effWorkers)
+            [mode, delaySec] = batch_sim.ResourceGate.resolveLoadStagger(cfg, effWorkers);
+            switch mode
+                case 'serial', label = 'serial';
+                case 'delay',  label = sprintf('%ds', round(delaySec));
+                otherwise,     label = 'off';
             end
         end
 
-        function waitForLoadSlot(slotRank, effWorkers, cfg, workerLabel, progressSink)
-            % Apply staggered delay + commit headroom check before load_system(mdl).
-            if effWorkers <= 1
+        function lease = acquireLoadGate(projectRoot, slotRank, effWorkers, cfg, workerLabel, progressSink)
+            % Serializes parallel worker load_system('sm_car') via load_gate.lock
+            % (default) or applies an explicit numeric staggerLoadSec delay, followed
+            % by a live commitFree headroom check. Caller releases lease via onCleanup.
+            lease = batch_sim.ResourceGate();
+            [mode, staggerSec] = batch_sim.ResourceGate.resolveLoadStagger(cfg, effWorkers);
+            if strcmp(mode, 'off')
                 return;
             end
-            staggerSec = batch_sim.ResourceGate.resolveLoadStaggerSec(cfg, effWorkers);
-            rankIdx = max(1, round(double(slotRank)));
-            delaySec = (rankIdx - 1) * staggerSec;
 
-            if delaySec > 0
-                batch_sim.Progress.emit(progressSink, struct( ...
-                    'type', 'ram_wait', 'workerLabel', workerLabel, ...
-                    'message', sprintf('Staggering model load by %.0f s (slot #%d) to smooth RAM...', delaySec, rankIdx), ...
-                    'mem', batch_sim.BatchLog.sampleMemory()));
-                pause(delaySec);
+            rankIdx = max(1, round(double(slotRank)));
+            if strcmp(mode, 'delay')
+                delaySec = (rankIdx - 1) * staggerSec;
+                if delaySec > 0
+                    batch_sim.Progress.emit(progressSink, struct( ...
+                        'type', 'ram_wait', 'workerLabel', workerLabel, ...
+                        'message', sprintf('Staggering model load by %.0f s (slot #%d) to smooth RAM...', delaySec, rankIdx), ...
+                        'mem', batch_sim.BatchLog.sampleMemory()));
+                    pause(delaySec);
+                end
+                batch_sim.ResourceGate.waitForMemoryHeadroom(cfg, 'model load', workerLabel, progressSink, 90);
+                return;
             end
 
-            batch_sim.ResourceGate.waitForMemoryHeadroom(cfg, 'model load', workerLabel, progressSink, 90);
+            % Default 'serial' mode: brief rank tie-breaker so [W1] loads first,
+            % then acquire atomic PID-validated load_gate.lock until load finishes.
+            if rankIdx > 1
+                pause(min(2.0, 0.25 * (rankIdx - 1)));
+            end
+            lease = batch_sim.ResourceGate.acquireNamedGate( ...
+                projectRoot, 'load_gate.lock', 'model load gate', 'model load', ...
+                600, 90, workerLabel, progressSink, cfg);
         end
 
         function lease = acquireCompileGate(projectRoot, workerLabel, progressSink, cfg)
@@ -90,59 +120,9 @@ classdef ResourceGate < handle
             if isfield(cfg, 'staggerCompile') && ~logical(cfg.staggerCompile)
                 return;
             end
-
-            locksRoot = batch_sim.ResourceGate.locksRootDir(projectRoot);
-            if exist(locksRoot, 'dir') ~= 7
-                [~, ~, ~] = mkdir(locksRoot);
-            end
-            lockDir  = fullfile(locksRoot, 'compile_gate.lock');
-            myPid    = batch_sim.Util.currentPid();
-            thisHost = batch_sim.Util.currentHost();
-
-            maxWaitSec = 1200; % Generous 20-min bound; stale PIDs are reclaimed immediately
-            tWait = tic;
-            loggedWait = false;
-
-            while true
-                [ok, ~] = batch_sim.Util.tryAcquireDirLock(lockDir, myPid, thisHost, struct('workerLabel', char(workerLabel)));
-                if ok
-                    lease.LockDir   = lockDir;
-                    lease.OwnerPid  = myPid;
-                    lease.OwnerHost = thisHost;
-                    lease.Acquired  = true;
-                    if loggedWait
-                        batch_sim.Progress.emit(progressSink, struct( ...
-                            'type', 'ram_wait', 'workerLabel', workerLabel, ...
-                            'message', sprintf('Acquired compile gate after %.1f s -- starting compile', toc(tWait)), ...
-                            'mem', batch_sim.BatchLog.sampleMemory()));
-                    end
-                    % Brief RAM headroom check before starting compile allocation spike
-                    batch_sim.ResourceGate.waitForMemoryHeadroom(cfg, 'compile', workerLabel, progressSink, 60);
-                    return;
-                end
-
-                if ~loggedWait
-                    holderLbl = 'another worker';
-                    owner = batch_sim.Util.readJsonSafe(fullfile(lockDir, 'owner.json'));
-                    if ~isempty(owner) && isfield(owner, 'workerLabel') && ~isempty(owner.workerLabel)
-                        holderLbl = char(owner.workerLabel);
-                    end
-                    batch_sim.Progress.emit(progressSink, struct( ...
-                        'type', 'ram_wait', 'workerLabel', workerLabel, ...
-                        'message', sprintf('Waiting for compile gate (held by %s) to avoid RAM spike...', holderLbl), ...
-                        'mem', batch_sim.BatchLog.sampleMemory()));
-                    loggedWait = true;
-                end
-
-                if toc(tWait) >= maxWaitSec
-                    batch_sim.Progress.emit(progressSink, struct( ...
-                        'type', 'run_warn', 'workerLabel', workerLabel, 'index', 0, ...
-                        'message', sprintf('Compile gate wait exceeded %.0f s -- proceeding without lock', maxWaitSec), ...
-                        'mem', batch_sim.BatchLog.sampleMemory()));
-                    return;
-                end
-                pause(1.0);
-            end
+            lease = batch_sim.ResourceGate.acquireNamedGate( ...
+                projectRoot, 'compile_gate.lock', 'compile gate', 'compile', ...
+                1200, 60, workerLabel, progressSink, cfg);
         end
 
         function hookCleanup = attachStartFcnGateRelease(mdl, lease)
@@ -252,6 +232,60 @@ classdef ResourceGate < handle
     end
 
     methods (Static, Access = private)
+        function lease = acquireNamedGate( ...
+                projectRoot, lockName, gateLabel, headroomPhase, maxWaitSec, headroomWaitSec, workerLabel, progressSink, cfg)
+            lease = batch_sim.ResourceGate();
+            locksRoot = batch_sim.ResourceGate.locksRootDir(projectRoot);
+            if exist(locksRoot, 'dir') ~= 7
+                [~, ~, ~] = mkdir(locksRoot);
+            end
+            lockDir  = fullfile(locksRoot, lockName);
+            myPid    = batch_sim.Util.currentPid();
+            thisHost = batch_sim.Util.currentHost();
+
+            tWait = tic;
+            loggedWait = false;
+            while true
+                [ok, ~] = batch_sim.Util.tryAcquireDirLock(lockDir, myPid, thisHost, struct('workerLabel', char(workerLabel)));
+                if ok
+                    lease.LockDir   = lockDir;
+                    lease.OwnerPid  = myPid;
+                    lease.OwnerHost = thisHost;
+                    lease.Acquired  = true;
+                    if loggedWait
+                        batch_sim.Progress.emit(progressSink, struct( ...
+                            'type', 'ram_wait', 'workerLabel', workerLabel, ...
+                            'message', sprintf('Acquired %s after %.1f s -- starting %s', gateLabel, toc(tWait), headroomPhase), ...
+                            'mem', batch_sim.BatchLog.sampleMemory()));
+                    end
+                    batch_sim.ResourceGate.waitForMemoryHeadroom(cfg, headroomPhase, workerLabel, progressSink, headroomWaitSec);
+                    return;
+                end
+
+                if ~loggedWait
+                    holderLbl = 'another worker';
+                    owner = batch_sim.Util.readJsonSafe(fullfile(lockDir, 'owner.json'));
+                    if ~isempty(owner) && isfield(owner, 'workerLabel') && ~isempty(owner.workerLabel)
+                        holderLbl = char(owner.workerLabel);
+                    end
+                    batch_sim.Progress.emit(progressSink, struct( ...
+                        'type', 'ram_wait', 'workerLabel', workerLabel, ...
+                        'message', sprintf('Waiting for %s (held by %s) to avoid RAM spike...', gateLabel, holderLbl), ...
+                        'mem', batch_sim.BatchLog.sampleMemory()));
+                    loggedWait = true;
+                end
+
+                if toc(tWait) >= maxWaitSec
+                    batch_sim.Progress.emit(progressSink, struct( ...
+                        'type', 'run_warn', 'workerLabel', workerLabel, 'index', 0, ...
+                        'message', sprintf('%s wait exceeded %.0f s -- proceeding without lock', gateLabel, maxWaitSec), ...
+                        'mem', batch_sim.BatchLog.sampleMemory()));
+                    return;
+                end
+                pause(1.0);
+            end
+        end
+
         function p = locksRootDir(projectRoot)
             p = fullfile(projectRoot, 'work', '.batch_locks');
         end

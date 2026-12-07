@@ -38,7 +38,7 @@ classdef Config
             cfg.rebuildRapidTarget      = false;     % Set true to force rebuilding cached Rapid Accel target(s)
             cfg.rapidFallbackToNormal   = true;      % Fall back to Normal+FR for runs incompatible with Rapid Accel (mass/customHook/unmapped param/no compiler)
             cfg.useFastRestart          = true;      % Groups same-maneuver tunable sweeps (muScale/tvParams/stopTime) to skip recompiles
-            cfg.staggerLoadSec          = [];        % Empty = auto (0s for 1w, 5s for 2w, 8s for 3+w); numeric >= 0 overrides per-worker load stagger
+            cfg.staggerLoadSec          = [];        % Empty = auto (serialized load_gate.lock for >=2w); 0 = simultaneous; numeric > 0 = fixed per-worker delay (s)
             cfg.staggerCompile          = true;      % Serialize concurrent Normal/FR model compiles across parallel workers to cap RAM spikes
             cfg.minFreeCommitGB         = 1.5;       % RAM guardrail (Windows commitFree / Linux MemAvailable GB) before load/compile (0 = disable)
             cfg.shutDownPoolAfterBatch  = false;     % Set true to delete(gcp) after batch to immediately free worker RAM

@@ -427,9 +427,9 @@
           </label>
         </div>
         <div class="grid-3" style="margin-top:8px;">
-          <label class="field" title="Blank = auto (0s for 1w, 5s for 2w, 8s for 3+w). Delays parallel worker load_system() bursts to smooth RAM peaks.">
+          <label class="field" title="Blank = serialized load_gate.lock (each worker waits for predecessor's load_system to finish). 0 = simultaneous; &gt;0 = fixed delay (s).">
             Model Load Stagger (s)
-            <input type="number" id="cfgStaggerLoadSec" min="0" step="1" placeholder="Auto (5s 2w / 8s 3+w)" />
+            <input type="number" id="cfgStaggerLoadSec" min="0" step="1" placeholder="Auto (serial lock)" />
           </label>
           <label class="field" title="Windows commitFree / Linux MemAvailable floor before load or compile (0 = disable).">
             Min Free Commit Guard (GB)
