@@ -23,6 +23,24 @@ classdef Maneuvers
                 end
             end
 
+            % Compatibility shim matching upstream sm_car_config_plane_grid_bump.m:
+            % sm_car/OutBus (sm_car_outbus.sldd) is statically typed for MFEval;
+            % MFMbody tires emit a slightly different tire bus schema. For MFMbody
+            % maneuvers (all CRG tracks), comment out Rate Transition in memory and
+            % switch to SignalLogging (logsout_sm_car), which Logging.extractDataset
+            % and sm_car_plot_data both consume natively.
+            if strcmpi(desiredTireClass, 'MFMbody')
+                rtBlk = [mdl '/Rate Transition'];
+                if getSimulinkBlockHandle(rtBlk) ~= -1
+                    set_param(rtBlk, 'Commented', 'on');
+                end
+                set_param(mdl, ...
+                    'SaveOutput',        'off', ...
+                    'SignalLogging',     'on', ...
+                    'SignalLoggingName', 'logsout_sm_car');
+                sm_car_config_logging(mdl);
+            end
+
             % Mirror hyperlink-specific MDatabase generation for Ramp Steer and
             % Straight Constant Speed (without GUI inputdlg prompts).
             switch mKey

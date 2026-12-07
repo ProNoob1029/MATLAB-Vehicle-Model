@@ -203,6 +203,9 @@ classdef Execution
                             continue;
                         end
 
+                        if batch_sim.Logging.isSignalLoggingEnabled(mdl) && ~isempty(cfg.logBuses)
+                            batch_sim.Logging.applyBusSelection(mdl, cfg.logBuses);
+                        end
                         groupDefaultStopTime = get_param(mdl, 'StopTime');
                         tweaksDesc = batch_sim.Tweaks.applyAll(mdl, runSpec, baseline);
                         res.tweaksDesc = tweaksDesc;
@@ -283,7 +286,10 @@ classdef Execution
                             groupConfigMode = configMode;
                             groupConfigNote = configNote;
                             res.configMode  = configMode;
-                            groupDefaultStopTime = get_param(mdl, 'StopTime');
+                            if batch_sim.Logging.isSignalLoggingEnabled(mdl) && ~isempty(cfg.logBuses)
+                            batch_sim.Logging.applyBusSelection(mdl, cfg.logBuses);
+                        end
+                        groupDefaultStopTime = get_param(mdl, 'StopTime');
                             tweaksDesc = batch_sim.Tweaks.applyAll(mdl, runSpec, baseline);
                             res.tweaksDesc = tweaksDesc;
                             stopTimeStr = batch_sim.Execution.resolveStopTimeStr(runSpec, groupDefaultStopTime);
@@ -394,25 +400,26 @@ classdef Execution
             end
         end
 
-        function out = runRapidSim(mdl, suppressWarnings, stopTimeStr)
+        function out = runRapidSim(mdl, suppressWarnings, stopTimeStr, useSignalLogging)
+            if nargin < 4
+                useSignalLogging = false;
+            end
             if suppressWarnings
                 prevWarn = warning('off', 'all');
                 warnGuard = onCleanup(@() warning(prevWarn)); %#ok<NASGU>
             end
+            args = { ...
+                'SimulationMode', 'rapid-accelerator', ...
+                'RapidAcceleratorUpToDateCheck', 'off', ...
+                'ReturnWorkspaceOutputs', 'on', ...
+                'CaptureErrors', 'on'};
             if nargin >= 3 && ~isempty(stopTimeStr)
-                out = sim(mdl, ...
-                    'SimulationMode', 'rapid-accelerator', ...
-                    'RapidAcceleratorUpToDateCheck', 'off', ...
-                    'ReturnWorkspaceOutputs', 'on', ...
-                    'CaptureErrors', 'on', ...
-                    'StopTime', char(stopTimeStr));
-            else
-                out = sim(mdl, ...
-                    'SimulationMode', 'rapid-accelerator', ...
-                    'RapidAcceleratorUpToDateCheck', 'off', ...
-                    'ReturnWorkspaceOutputs', 'on', ...
-                    'CaptureErrors', 'on');
+                args = [args, {'StopTime', char(stopTimeStr)}];
             end
+            if logical(useSignalLogging)
+                args = [args, {'SaveOutput', 'off', 'SignalLogging', 'on', 'SignalLoggingName', 'logsout_sm_car'}];
+            end
+            out = sim(mdl, args{:});
         end
     end
 
@@ -450,6 +457,7 @@ classdef Execution
             defaultStop = char(rapidMeta.defaultStopTime);
             cfgMode     = char(rapidMeta.configMode);
             cfgNote     = char(rapidMeta.configNote);
+            useSigLog   = isfield(rapidMeta, 'useSignalLogging') && logical(rapidMeta.useSignalLogging);
 
             for k = 1:nGrp
                 iRun    = grp.indices(k);
@@ -478,7 +486,7 @@ classdef Execution
 
                     usedRapid = true;
                     try
-                        out = batch_sim.Execution.runRapidSim(mdl, cfg.suppressSimWarnings, stopTimeStr);
+                        out = batch_sim.Execution.runRapidSim(mdl, cfg.suppressSimWarnings, stopTimeStr, useSigLog);
                         if ~isempty(out.ErrorMessage)
                             error('sm_car_batch_sim:RapidSimFailed', '%s', out.ErrorMessage);
                         end

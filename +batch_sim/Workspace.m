@@ -127,17 +127,30 @@ classdef Workspace
                 baseline.fastRestart            = get_param(mdl, 'FastRestart');
                 baseline.simulationMode         = get_param(mdl, 'SimulationMode');
                 baseline.startFcn               = get_param(mdl, 'StartFcn');
+                baseline.saveOutput             = get_param(mdl, 'SaveOutput');
+                baseline.signalLogging          = get_param(mdl, 'SignalLogging');
+                baseline.signalLoggingName      = get_param(mdl, 'SignalLoggingName');
+                rtBlk = [mdl '/Rate Transition'];
+                if getSimulinkBlockHandle(rtBlk) ~= -1
+                    baseline.rateTransitionCommented = get_param(rtBlk, 'Commented');
+                else
+                    baseline.rateTransitionCommented = 'off';
+                end
                 baseline.wasModelShown          = strcmpi(get_param(mdl, 'Shown'), 'on');
             else
                 % Defaults when client skipped loading sm_car in lowMemoryMode
-                baseline.popup_control          = 'Default';
-                baseline.muScaling              = {'1', '1', '1', '1', '1', '1', '1', '1'};
-                baseline.simMechanicsOpenEditor = 'on';
-                baseline.simscapeLogType        = 'all';
-                baseline.fastRestart            = 'off';
-                baseline.simulationMode         = 'normal';
-                baseline.startFcn               = '';
-                baseline.wasModelShown          = false;
+                baseline.popup_control           = 'Default';
+                baseline.muScaling               = {'1', '1', '1', '1', '1', '1', '1', '1'};
+                baseline.simMechanicsOpenEditor  = 'on';
+                baseline.simscapeLogType         = 'all';
+                baseline.fastRestart             = 'off';
+                baseline.simulationMode          = 'normal';
+                baseline.startFcn                = '';
+                baseline.saveOutput              = 'on';
+                baseline.signalLogging           = 'off';
+                baseline.signalLoggingName       = 'logsout_sm_car';
+                baseline.rateTransitionCommented = 'off';
+                baseline.wasModelShown           = false;
             end
         end
 
@@ -155,6 +168,24 @@ classdef Workspace
             muBlk = batch_sim.Tweaks.findMuScalingBlock(mdl);
             if ~isempty(muBlk)
                 batch_sim.Tweaks.restoreMuScaling(muBlk, baseline.muScaling);
+            end
+
+            % Restore OutBus / SignalLogging settings (may be toggled for MFMbody CRG tracks)
+            try
+                rtBlk = [mdl '/Rate Transition'];
+                if isfield(baseline, 'rateTransitionCommented') && getSimulinkBlockHandle(rtBlk) ~= -1
+                    set_param(rtBlk, 'Commented', baseline.rateTransitionCommented);
+                end
+                if isfield(baseline, 'saveOutput') && ~isempty(baseline.saveOutput)
+                    set_param(mdl, 'SaveOutput', baseline.saveOutput);
+                end
+                if isfield(baseline, 'signalLogging') && ~isempty(baseline.signalLogging)
+                    set_param(mdl, 'SignalLogging', baseline.signalLogging);
+                end
+                if isfield(baseline, 'signalLoggingName') && ~isempty(baseline.signalLoggingName)
+                    set_param(mdl, 'SignalLoggingName', baseline.signalLoggingName);
+                end
+            catch
             end
         end
 

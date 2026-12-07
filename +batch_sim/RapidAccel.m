@@ -308,6 +308,10 @@ classdef RapidAccel
                     sampleRunSpec.maneuver, cfgNote);
             end
             defaultStopTime = char(get_param(mdl, 'StopTime'));
+            useSigLog = batch_sim.Logging.isSignalLoggingEnabled(mdl);
+            if useSigLog && ~isempty(cfg.logBuses)
+                batch_sim.Logging.applyBusSelection(mdl, cfg.logBuses);
+            end
             batch_sim.Tweaks.applyAll(mdl, buildSpec, baseline);
 
             % Capture numeric baseline MuScaling values from the configured model
@@ -366,9 +370,10 @@ classdef RapidAccel
             meta.builtAt         = char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss'));
             meta.buildWall_s     = round(buildWall, 2);
             meta.totalWall_s     = round(toc(tAll), 2);
-            meta.runtimeSizeMB   = round(runtimeBytes / (1024^2), 2);
-            meta.defaultStopTime = defaultStopTime;
-            meta.configMode      = cfgMode;
+            meta.runtimeSizeMB    = round(runtimeBytes / (1024^2), 2);
+            meta.defaultStopTime  = defaultStopTime;
+            meta.useSignalLogging = logical(useSigLog);
+            meta.configMode       = cfgMode;
             meta.configNote      = cfgNote;
             meta.fingerprint     = fpStruct;
             meta.rtpMap          = rtpMap;
@@ -648,7 +653,11 @@ classdef RapidAccel
                     if ~cfg.rapidFallbackToNormal
                         rethrow(ME);
                     end
-                    fprintf(2, '[rapid] Isolated build failed for "%s": %s\n', e.targetKey, ME.message);
+                    rootMsg = ME.message;
+                    if ~isempty(ME.cause) && ~isempty(ME.cause{1})
+                        rootMsg = [rootMsg ' | Cause: ' ME.cause{1}.message];
+                    end
+                    fprintf(2, '[rapid] Isolated build failed for "%s": %s\n', e.targetKey, rootMsg);
                 end
             end
         end
