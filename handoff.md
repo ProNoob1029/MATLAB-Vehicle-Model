@@ -105,7 +105,9 @@ Everything is auto-discovered by MATLAB from repo root via the `+batch_sim/` nam
   - **`muScale` on `MFMbody`:** Because `MFMbody` tires ignore `Mu Scaling by Position`, `Tweaks.applyMfmbodyMuScaling` generates cached `.tir` files under `work/tir_cache/` with scaled `LMUX`/`LMUY` and points `Vehicle.Chassis.Tire*.tirFile.Value` to them. Distinct non-unit `MFMbody` `muScale` values are isolated structurally in Fast Restart and Rapid target keys while keeping existing baseline target hashes intact when `muScale` is empty or `1.0`.
 - **Pre-cached Rapid Accelerator targets already on `D:`:**
   - `work/rapid_targets/WOT_Braking_MFEval_Default_6eb1ba9eb2/` (`138 MB`, `MFEval`, `sm_car.slx` SHA-256 `b7f8dd96bd9dbb54`)
-  - `work/rapid_targets/CRG_Balkans_MFMbody_Default_18fc838536/` (`129.4 MB`, `MFMbody`, `useSignalLogging=true`, `mu=560:567`)
+  - `work/rapid_targets/CRG_Balkans_MFMbody_Default_18fc838536/` (`129.4 MB`, `MFMbody`, `useSignalLogging=true`, `mu=560:567`, 15 `setupParams` RTP slots mapped)
+  - `work/rapid_targets/CRG_Balkans_MFMbody_FLC_DYC_V3_3b46100fff/` (`MFMbody`, `FLC_DYC_V3`, `useSignalLogging=true`, 15 `setupParams` RTP slots mapped)
+- **`CRG Balkans` lap counter quirk (`sm_car/Check`):** `Count Lap` starts at `nLap = 0` and `Check` stops on strict `nLap > Final_lap` (`Final_lap = 1` default, enabled at `t = 20 s`), so native `CRG Balkans` runs **2 full laps** (standing-start out-lap + flying lap). `rtP.Check_Final_lap` is already in `build_rtp.mat` (setting `0` stops cleanly after Lap 1 with zero rebuild).
 - **R2026b serial `-batch` exit guard:** `cfg.headlessSerialExitGuard = true` (default) automatically restores baseline, flushes logs/stdout/stderr, and exits cleanly with exact exit code `0` (or `1` on unhandled error) in top-level serial `matlab -batch` sessions with `sm_car` loaded (`nargout == 0`, `numel(dbstack) == 2`). On Windows it uses `.NET` P/Invoke `kernel32.dll!TerminateProcess(IntPtr(-1), exitCode)` to bypass `DllMain(DLL_PROCESS_DETACH)` (which deadlocks in R2026b once `sm_car` + `MATLABWebUI` are loaded, even under `java.lang.Runtime.halt(0)` via UCRT `ExitProcess`); POSIX falls back to `Runtime.halt`. Never triggers in MATLAB Desktop or wrapper scripts.
 
 ---
@@ -119,5 +121,23 @@ All 5 Phase 13 items + code-review compaction are implemented and verified (`che
 4. **Dynamic Per-Run Work-Stealing** (`Execution.expandRapidGroupsForWorkStealing` LPT rate-weighted 1-run tasks + bounded sliding-window `Parallel.executeGroups` dispatcher with crash-safe errored-future removal) — verified live E2E on `2w` Rapid heterogeneous `WOT Braking` (`[1.5s, 4.0s, 1.5s, 3.0s]`, `4/4 OK`, `8m 0s`, exit code `0`, LPT order `#02 4s -> #04 3s -> #01 1.5s -> #03 1.5s`, zero reload/sync overhead on stolen tasks).
 5. **Serial Headless R2026b Exit Guard** (`cfg.headlessSerialExitGuard = true` in `sm_car_batch_sim.m`) — verified live E2E on `1w` Rapid `WOT Braking` (`2.0s`, `1/1 OK`, `3m 42s`, clean `exit code 0` via `TerminateProcess`).
 
-**Optional future polish:**
-- All Phase 13 code, `sm_car_batch_ui.html`, and Word `.docx` guides are synced and verified.
+**Recent additions (`02111c4`, `fc0949e`):**
+- Added runtime-tunable `setupParams` (`springK_F/R`, `springPreload_F/R`, `arbK_F/R`, `aeroCL`, `aeroCD`, `airDensity`, `brakeMaxBar_F/R`, `windForceN` + `windDelay`/`windDuration`, `vGain`) across `Config.m`, `Workspace.m`, `Tweaks.m`, and `RapidAccel.m` (dynamic `targ_data_map` + `rtp_registry.xml` parser with lazy cache migration; verified live Rapid vs. Normal parity on `CRG Balkans` `FLC_DYC_V3`: `0.05%` `maxVx`, `0.096 mm` `meanZ`, `0.010 m` `endXY`).
+- Added `cd(stageDir)` / `cd(rapidSlotDir)` guards in `RapidAccel.m` and `Execution.m` to prevent R2026b `CacheFolder` shadowing errors when stray `sm_car.slxc`/`slprj` exist in repo root.
+- Added `+batch_sim/MonteCarlo.m` (`batch_sim.MonteCarlo.generateBalkans(opts)`): constrained Maximin LHS generator outputting `batch_config.json` + ML feature matrix `design.csv` with anti-atrocious-setup guardrails.
+
+---
+
+## 8. Next TODO (Phase 14 Roadmap)
+
+1. **In-memory Rapid Accelerator progress hook (`coder.ceval`, zero `.slx` save):**
+   - Programmatically inject a tiny in-memory MATLAB Function (`coder.ceval`) block during `RapidAccel.buildTargetInCurrentProcess` (never saving `sm_car.slx`) tapping `Clock` (`t`), `Reference.dist`, and `Reference.nLap`.
+   - Every `0.5 s` of sim time, atomically write `progress.json` (`{"t":..., "dist":..., "nLap":...}`) into `rapidSlotDir`, and poll it from the 15 s worker timer in `Execution.startSimProgressMonitor` for exact Rapid `%`, track meters, lap #, and ETA.
+2. **In-memory external stop flag (`stop_now.flag` / `stop_lap.flag`):**
+   - Wire the same in-memory `coder.ceval` block's boolean output into `sm_car/Check`'s `Stop Simulation` OR-gate.
+   - Dropping `stop_now.flag` (immediate stop at next `0.5 s` tick) or `stop_lap.flag` (stop as soon as `nLap` increments) in `rapidSlotDir` / batch dir cleanly triggers `ssSetStopRequested`, so `matlab_sim_host.exe` exits normally and flushes 100% of `logsout_sm_car` to `.mat` + `batch_manifest.csv`.
+3. **Optional `LoggingToFile = 'on'` + `-v7` post-compression:**
+   - Support Simulink HDF5 (`-v7.3`) `LoggingToFile` into a per-slot temp file to keep worker RAM flat on very long endurance runs (`< 1%` SSD overhead at `~20 MB/hr`).
+   - After `sim()` exits cleanly, load the temp `-v7.3` file, filter via `Logging.filterDataset`, compress to `-v7` via `IO.saveDatasetMat` (~90–95% smaller), and delete the raw temp file. *(Note: HDF5 is not crash-safe on hard kill, so pair with item #2 for graceful early stops.)*
+4. **Expose `finalLap` in `setupParams` (`rtP.Check_Final_lap`):**
+   - Map `rtP.Check_Final_lap` (zero rebuild) so runs can select `finalLap = 0` (stop right after Lap 1) vs `finalLap = 1` (out-lap + flying lap).
