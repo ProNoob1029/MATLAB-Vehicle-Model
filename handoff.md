@@ -141,3 +141,19 @@ All 5 Phase 13 items + code-review compaction are implemented and verified (`che
    - After `sim()` exits cleanly, load the temp `-v7.3` file, filter via `Logging.filterDataset`, compress to `-v7` via `IO.saveDatasetMat` (~90–95% smaller), and delete the raw temp file. *(Note: HDF5 is not crash-safe on hard kill, so pair with item #2 for graceful early stops.)*
 4. **Expose `finalLap` in `setupParams` (`rtP.Check_Final_lap`):**
    - Map `rtP.Check_Final_lap` (zero rebuild) so runs can select `finalLap = 0` (stop right after Lap 1) vs `finalLap = 1` (out-lap + flying lap).
+
+### Big Future Improvement — Upstream / Model-Side Refactor (If `sm_car.slx` / `Libraries/` Edits Are Permitted)
+
+Landing a small set of surgical PRs upstream in `ARTTU-Software/MATLAB-Vehicle-Model` (avoiding binary `.slx` fork drift) would shrink `+batch_sim/` by ~50–60%, unlock **all** setup + track parameters inside a single Rapid target, and speed up both batch and teammate UI workflows:
+
+1. **Mark ~10–15 Scalar Setup Parameters as Simscape Run-time + Bind `Simulink.Parameter` / `TunableVars`:**
+   - Switch `Body.m`, `Body.sCG`, `Aero.sPressureCentre`, damper scale, and `Upright.aCamber`/`aToe` (plus springs/ARBs/aero/brakes) from Compile-time to **Run-time** (keep all suspension hardpoint coordinates and visual geometry Compile-time so Simscape constant-folding stays intact).
+   - **Impact:** `< 1%` runtime difference (`sm_car.slx` already has 535 Simscape `RTP_*` run-time params), unlocks **zero-rebuild Rapid Accelerator sweeps for every setup parameter**, replaces ~700+ lines of custom `build_rtp.mat` / XML patching with native `Simulink.SimulationInput` / `RapidAcceleratorParameterSets`, and makes **MATLAB UI Fast Restart** skip 2–3 min recompiles for teammates iterating on setups.
+2. **Native Runtime `muScale` on `MFMbody`:**
+   - Wire runtime `LMUX`/`LMUY` scaling directly into `Libraries/Vehicle/Tire/MFMbody/` so continuous track grip sweeps (`0.55–1.05`) share one Rapid target with zero `.tir` cloning or rebuilds.
+3. **Pre-Baked `FLC_DYC_V3` Lookup Table (~2× Speedup):**
+   - Replace per-step live `FIS_DYC_3` inference in `TV_FLC_V3.slx` with an equivalent dense `n-D Lookup Table` to bring `FLC_DYC_V3` Rapid speed (`~5.0 min/sim-s`) down closer to `Default` (`~2.4 min/sim-s`), cutting full-lap wall time roughly in half.
+4. **Native `Batch Control` Block in `sm_car/Check` + `>=` Lap Check:**
+   - Add a clean team-visible block inside `sm_car/Check` for live `progress.json` + `stop_now.flag`/`stop_lap.flag` and change `nLap > Final_lap` to `>=` (so `Final_lap = 1` = 1 lap) without in-memory graph surgery.
+5. **Upstream Compatibility Cleanup:**
+   - Unify `MFMbody` tire bus into `sm_car_outbus.sldd` (removes `Rate Transition` / `logsout_sm_car` shim), fix `TireA1`/`TireA2` in `Torque Vector 4 Motor`, and add a headless flag to `startup_sm_car.m` (removes mirrored bootstrap & stray `Double_Lane_Change_trajectory_default.mat` touches).
