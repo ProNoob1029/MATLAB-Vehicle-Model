@@ -489,6 +489,9 @@ classdef Execution
 
             origFgc = Simulink.fileGenControl('getConfig');
             fgcGuard = onCleanup(@() batch_sim.Util.restoreFileGenControlSafe(origFgc)); %#ok<NASGU>
+            origRunDir = pwd;
+            cd(rapidSlotDir);
+            runDirGuard = onCleanup(@() batch_sim.RapidAccel.restoreDirSafe(origRunDir)); %#ok<NASGU>
 
             Simulink.fileGenControl('set', ...
                 'CacheFolder', rapidSlotDir, ...
@@ -552,6 +555,7 @@ classdef Execution
                             'message', sprintf('Rapid Accelerator fallback (%s) -- retrying in Normal mode', ME_ra.message), ...
                             'mem', batch_sim.BatchLog.sampleMemory()));
 
+                        batch_sim.RapidAccel.restoreDirSafe(origRunDir);
                         batch_sim.Util.restoreFileGenControlSafe(origFgc);
                         batch_sim.Workspace.prepareModel(mdl, cfg);
                         [out, fbInfo] = batch_sim.Execution.runColdNormalSim( ...

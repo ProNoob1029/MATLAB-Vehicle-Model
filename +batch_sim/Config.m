@@ -98,6 +98,7 @@ classdef Config
                 'controllerMode', '', ...       % Exact sm_car/Controller popup_control value
                 'tvEnable',       [], ...       % true -> 'Torque Vector 4 Motor', false -> 'Default'
                 'tvParams',       struct(), ... % Field overrides for Control.TrqVec
+                'setupParams',    struct(), ... % Runtime-tunable setup/env overrides (springs, ARBs, aero, brakes, wind, vGain)
                 'tireClass',      '', ...       % Optional override ('MFEval' or 'MFMbody')
                 'targetSpeedKph', [], ...       % Target speed (km/h) for Straight Constant Speed
                 'rampSteerArgs',  {{}}, ...     % Optional cell args for sm_car_maneuverdata_ramp_steer

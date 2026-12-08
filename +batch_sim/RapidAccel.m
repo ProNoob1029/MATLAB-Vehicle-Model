@@ -123,6 +123,9 @@ classdef RapidAccel
                 if ~isKey(targetMap, tKey)
                     [isHit, cachedMeta] = batch_sim.RapidAccel.inspectCachedTarget( ...
                         cacheRoot, tKey, mdl, forceRebuild);
+                    if isHit
+                        cachedMeta = batch_sim.RapidAccel.ensureSetupRtpMapped(cachedMeta, mdl, baseline);
+                    end
                     entry = struct( ...
                         'targetKey',   tKey, ...
                         'fingerprint', fpStruct, ...
@@ -341,7 +344,13 @@ classdef RapidAccel
             end
 
             tBuild = tic;
+            % Navigate into stageDir during codegen/build so stray sm_car.slxc / slprj
+            % in projectRoot cannot trigger Simulink's CacheFolder shadowing error.
+            origBuildDir = pwd;
+            cd(stageDir);
+            buildDirGuard = onCleanup(@() batch_sim.RapidAccel.restoreDirSafe(origBuildDir));
             Simulink.BlockDiagram.buildRapidAcceleratorTarget(mdl);
+            clear buildDirGuard;
             buildWall = toc(tBuild);
 
             raccelDir  = fullfile(stageDir, 'slprj', 'raccel', mdl);
@@ -534,6 +543,62 @@ classdef RapidAccel
                 parts{end+1} = sprintf('stopTime=%.3gs', runSpec.stopTime); %#ok<AGROW>
             end
 
+            % 3) Patch mapped runtime-tunable setupParams (springs, ARBs, aero, brakes, wind, vGain)
+            if isfield(runSpec, 'setupParams') && isstruct(runSpec.setupParams) && ...
+                    ~isempty(fieldnames(runSpec.setupParams))
+                spFields = fieldnames(runSpec.setupParams);
+                spMap = struct();
+                if isfield(rtpMap, 'setupParams') && isstruct(rtpMap.setupParams)
+                    spMap = rtpMap.setupParams;
+                end
+                patchedSp = {};
+                for k = 1:numel(spFields)
+                    fn  = spFields{k};
+                    val = runSpec.setupParams.(fn);
+                    if isempty(val)
+                        continue;
+                    end
+                    if ~isfield(spMap, fn)
+                        error('sm_car_batch_sim:RapidUnmappedParam', ...
+                            'setupParams.%s is not mapped in Rapid target "%s".', fn, rapidMeta.targetKey);
+                    end
+                    spec = spMap.(fn);
+                    pIdx = double(spec.paramIdx);
+                    vIdx = double(spec.valIndices(:)');
+                    if strcmp(fn, 'windForceN')
+                        wVec = batch_sim.Tweaks.normalizeWindForce(val);
+                        if numel(vIdx) ~= 3
+                            error('sm_car_batch_sim:RapidParamSizeMismatch', ...
+                                'setupParams.windForceN RTP size (%d) is not 3.', numel(vIdx));
+                        end
+                        params(pIdx).values(vIdx) = wVec;
+                        if any(abs(wVec) > 0)
+                            if isfield(spMap, 'windDelay')
+                                params(double(spMap.windDelay.paramIdx)).values(double(spMap.windDelay.valIndices(:)')) = 0;
+                            end
+                            if isfield(spMap, 'windDuration')
+                                params(double(spMap.windDuration.paramIdx)).values(double(spMap.windDuration.valIndices(:)')) = 10000;
+                            end
+                        end
+                    else
+                        numVal = double(val(:)');
+                        if isscalar(numVal)
+                            params(pIdx).values(vIdx) = repmat(numVal, 1, numel(vIdx));
+                        elseif numel(numVal) == numel(vIdx)
+                            params(pIdx).values(vIdx) = numVal;
+                        else
+                            error('sm_car_batch_sim:RapidParamSizeMismatch', ...
+                                'setupParams.%s size (%d) does not match compiled RTP size (%d).', ...
+                                fn, numel(numVal), numel(vIdx));
+                        end
+                    end
+                    patchedSp{end+1} = fn; %#ok<AGROW>
+                end
+                if ~isempty(patchedSp)
+                    parts{end+1} = sprintf('setup(%s)', strjoin(patchedSp, ','));
+                end
+            end
+
             if isNested
                 S.rtp.parameters = params;
             else
@@ -591,6 +656,32 @@ classdef RapidAccel
                         ok = false;
                         reason = sprintf('tvParams.%s was inlined or unmapped in Rapid RTP', fn);
                         return;
+                    end
+                end
+            end
+            if isfield(runSpec, 'setupParams') && isstruct(runSpec.setupParams) && ...
+                    ~isempty(fieldnames(runSpec.setupParams))
+                spFields = fieldnames(runSpec.setupParams);
+                hasSpMap = isfield(rapidMeta, 'rtpMap') && isfield(rapidMeta.rtpMap, 'setupParams') && ...
+                    isstruct(rapidMeta.rtpMap.setupParams);
+                for k = 1:numel(spFields)
+                    fn = spFields{k};
+                    if isempty(runSpec.setupParams.(fn))
+                        continue;
+                    end
+                    if ~hasSpMap || ~isfield(rapidMeta.rtpMap.setupParams, fn)
+                        ok = false;
+                        reason = sprintf('setupParams.%s is not mapped in Rapid RTP', fn);
+                        return;
+                    end
+                    if strcmp(fn, 'windForceN')
+                        wVec = batch_sim.Tweaks.normalizeWindForce(runSpec.setupParams.(fn));
+                        if any(abs(wVec) > 0) && (~isfield(rapidMeta.rtpMap.setupParams, 'windDelay') || ...
+                                ~isfield(rapidMeta.rtpMap.setupParams, 'windDuration'))
+                            ok = false;
+                            reason = 'setupParams.windForceN requires windDelay/windDuration in Rapid RTP';
+                            return;
+                        end
                     end
                 end
             end
@@ -670,6 +761,15 @@ classdef RapidAccel
                     nRemoved = nRemoved + 1;
                 catch
                 end
+            end
+        end
+
+        function restoreDirSafe(targetDir)
+            try
+                if ~isempty(targetDir) && exist(targetDir, 'dir') == 7
+                    cd(targetDir);
+                end
+            catch
             end
         end
     end
@@ -960,6 +1060,7 @@ classdef RapidAccel
                 buildSpec.muScale = [];
             end
             buildSpec.tvParams       = struct();
+            buildSpec.setupParams    = struct();
             buildSpec.stopTime       = [];
             buildSpec.customHook     = [];
             buildSpec.customHookExpr = '';
@@ -1061,6 +1162,247 @@ classdef RapidAccel
                         rtpMap.tvParams.(fn) = struct('entries', matched, 'baselineVal', valVec);
                     end
                 end
+            end
+
+            % 3) Map runtime-tunable setupParams (springs, ARBs, aero, brakes, wind, vGain)
+            rtpMap.setupParams = batch_sim.RapidAccel.extractSetupRtpMap(raccelDir, mdl, params, entries, baseline);
+        end
+
+        function meta = ensureSetupRtpMapped(meta, mdl, baseline)
+            % Lazily populates rtpMap.setupParams on pre-existing cached Rapid targets
+            % (zero rebuild!) by reading their saved build_rtp_bak.mat + targ_data_map + xml.
+            if ~isstruct(meta) || ~isfield(meta, 'rtpMap') || ~isstruct(meta.rtpMap)
+                return;
+            end
+            if isfield(meta.rtpMap, 'setupParams') && isstruct(meta.rtpMap.setupParams) && ...
+                    ~isempty(fieldnames(meta.rtpMap.setupParams))
+                return;
+            end
+            if ~isfield(meta, 'targetDir') || isempty(meta.targetDir)
+                return;
+            end
+            raccelDir  = fullfile(meta.targetDir, 'slprj', 'raccel', char(mdl));
+            rtpBakPath = fullfile(raccelDir, 'build_rtp_bak.mat');
+            if exist(rtpBakPath, 'file') ~= 2
+                return;
+            end
+            S = load(rtpBakPath, '-mat');
+            if isfield(S, 'parameters')
+                params = S.parameters;
+            elseif isfield(S, 'rtp') && isfield(S.rtp, 'parameters')
+                params = S.rtp.parameters;
+            else
+                return;
+            end
+            tdmPath = fullfile(raccelDir, [char(mdl) '_targ_data_map.m']);
+            entries = batch_sim.RapidAccel.parseTargDataMap(tdmPath, params);
+            spMap   = batch_sim.RapidAccel.extractSetupRtpMap(raccelDir, mdl, params, entries, baseline);
+            meta.rtpMap.setupParams = spMap;
+            metaPath = fullfile(meta.targetDir, 'rapid_meta.json');
+            try
+                batch_sim.Util.writeJsonSafe(metaPath, meta);
+            catch
+            end
+        end
+
+        function spMap = extractSetupRtpMap(raccelDir, mdl, params, entries, baseline)
+            spMap = struct();
+            entryNames = {};
+            if ~isempty(entries)
+                entryNames = {entries.name};
+            end
+
+            % Helper: resolve a unique rtP name from targ_data_map + baseline cross-check
+            function mapNamed(fieldName, rtpSuffix, expectedVal, checkTol)
+                if isempty(entryNames)
+                    return;
+                end
+                hit = find(strcmp(entryNames, rtpSuffix) | endsWith(entryNames, ['_' rtpSuffix]) | ...
+                    endsWith(entryNames, ['.' rtpSuffix]), 1);
+                if isempty(hit)
+                    return;
+                end
+                ent = entries(hit);
+                nEl = numel(expectedVal);
+                idxVec = ent.offset1 : (ent.offset1 + nEl - 1);
+                if ~isnan(ent.elemLen) && ent.elemLen ~= nEl
+                    return;
+                end
+                if checkTol
+                    pIdx = batch_sim.RapidAccel.resolveParamSection(params, ent.sectionIdx, idxVec, expectedVal);
+                else
+                    pIdx = 0;
+                    if ent.sectionIdx >= 1 && ent.sectionIdx <= numel(params) && ...
+                            isnumeric(params(ent.sectionIdx).values) && numel(params(ent.sectionIdx).values) >= max(idxVec)
+                        pIdx = ent.sectionIdx;
+                    end
+                end
+                if pIdx > 0
+                    spMap.(fieldName) = struct( ...
+                        'paramIdx',    pIdx, ...
+                        'valIndices',  idxVec, ...
+                        'baselineVal', double(params(pIdx).values(idxVec)));
+                end
+            end
+
+            % A) Unique named rtP entries (ARBs, Aero, Brakes, Wind)
+            hasVeh = isstruct(baseline) && isfield(baseline, 'Vehicle') && isstruct(baseline.Vehicle);
+            if hasVeh
+                V = baseline.Vehicle;
+                try mapNamed('arbK_F',        'DroplinkRod_k',                        double(V.Chassis.SuspA1.AntiRollBar.k.Value),  true); catch, end
+                try mapNamed('arbK_R',        'DroplinkRodRear_k',                    double(V.Chassis.SuspA2.AntiRollBar.k.Value),  true); catch, end
+                try mapNamed('aeroCL',        'Aero_CL',                              double(V.Chassis.Aero.CL.Value),                 true); catch, end
+                try mapNamed('aeroCD',        'Aero_CD',                              double(V.Chassis.Aero.CD.Value),                 true); catch, end
+                try mapNamed('airDensity',    'Aero_rho',                             double(V.Chassis.Aero.rho_air.Value),            true); catch, end
+                try mapNamed('brakeMaxBar_F', 'PedalAbstractDiscDisc_brk_max_p_a1',   double(V.Brakes.Axle1.Caliper.pMax.Value),       true); catch, end
+                try mapNamed('brakeMaxBar_R', 'PedalAbstractDiscDisc_brk_max_p_a2',   double(V.Brakes.Axle2.Caliper.pMax.Value),       true); catch, end
+            end
+            mapNamed('windForceN',   'InputfWindCar_fWind', [0 0 0], false);
+            mapNamed('windDelay',    'InputfWindCar_dWind', 30000,   false);
+            mapNamed('windDuration', 'InputfWindCar_tWind', 10,      false);
+
+            % B) Block-path resolved entries from <mdl>_rtp_registry.xml (Springs L1/R1/L2/R2 + vGain)
+            xmlPath = fullfile(raccelDir, [char(mdl) '_rtp_registry.xml']);
+            xmlEntries = batch_sim.RapidAccel.parseRtpRegistryXml(xmlPath);
+            if isempty(xmlEntries)
+                return;
+            end
+
+            function mapByBlockPaths(fieldName, pathSuffixes, paramName, expectedVal, checkVal)
+                pIdxs = [];
+                vIdxs = [];
+                for s = 1:numel(pathSuffixes)
+                    suf = pathSuffixes{s};
+                    foundIdx = 0;
+                    for j = 1:numel(xmlEntries)
+                        if strcmp(xmlEntries(j).name, paramName) && endsWith(xmlEntries(j).blockPath, suf)
+                            foundIdx = j;
+                            break;
+                        end
+                    end
+                    if foundIdx == 0
+                        return;
+                    end
+                    xe = xmlEntries(foundIdx);
+                    pIdxs(end+1) = xe.paramIdx; %#ok<AGROW>
+                    vIdxs = [vIdxs, xe.valIndices]; %#ok<AGROW>
+                end
+                if isempty(pIdxs) || any(pIdxs ~= pIdxs(1))
+                    return;
+                end
+                pIdx = pIdxs(1);
+                if pIdx < 1 || pIdx > numel(params) || ~isnumeric(params(pIdx).values) || ...
+                        numel(params(pIdx).values) < max(vIdxs)
+                    return;
+                end
+                actual = double(params(pIdx).values(vIdxs));
+                if checkVal
+                    expVec = repmat(double(expectedVal), 1, numel(vIdxs));
+                    tol = 1e-5 * max(1, max(abs(expVec)));
+                    if any(abs(actual(:)' - expVec(:)') > tol)
+                        return;
+                    end
+                end
+                spMap.(fieldName) = struct( ...
+                    'paramIdx',    pIdx, ...
+                    'valIndices',  vIdxs, ...
+                    'baselineVal', actual);
+            end
+
+            if hasVeh
+                V = baseline.Vehicle;
+                try
+                    mapByBlockPaths('springK_F', ...
+                        {'Spring/Independent/Spring L1/Linear', 'Spring/Independent/Spring R1/Linear'}, ...
+                        'spr_k', double(V.Chassis.Spring.Axle1.K.Value), true);
+                catch
+                end
+                try
+                    mapByBlockPaths('springK_R', ...
+                        {'Spring/Independent/Spring L2/Linear', 'Spring/Independent/Spring R2/Linear'}, ...
+                        'spr_k', double(V.Chassis.Spring.Axle2.K.Value), true);
+                catch
+                end
+                try
+                    mapByBlockPaths('springPreload_F', ...
+                        {'Spring/Independent/Spring L1/Linear', 'Spring/Independent/Spring R1/Linear'}, ...
+                        'spr_def0', double(V.Chassis.Spring.Axle1.xPreload.Value), true);
+                catch
+                end
+                try
+                    mapByBlockPaths('springPreload_R', ...
+                        {'Spring/Independent/Spring L2/Linear', 'Spring/Independent/Spring R2/Linear'}, ...
+                        'spr_def0', double(V.Chassis.Spring.Axle2.xPreload.Value), true);
+                catch
+                end
+            end
+            mapByBlockPaths('vGain', {'Driver/Closed Loop/Maneuver/Target Speed Gain'}, 'Value', NaN, false);
+        end
+
+        function xmlEntries = parseRtpRegistryXml(xmlPath)
+            % Lightweight pure-MATLAB parser for Simulink <mdl>_rtp_registry.xml
+            % returning exact (blockPath, name, paramIdx, valIndices) for BlockParameterId nodes.
+            xmlEntries = struct('blockPath', {}, 'name', {}, 'paramIdx', {}, 'valIndices', {});
+            if exist(xmlPath, 'file') ~= 2
+                return;
+            end
+            txt = fileread(xmlPath);
+
+            % 1) Map Parameter uuid -> (paramIdx, valIndices) from RtpLocation blocks
+            locTokens = regexp(txt, ...
+                '<slsa\.mm\.param\.rtp\.RtpLocation[^>]*>(.*?)</slsa\.mm\.param\.rtp\.RtpLocation>', 'tokens');
+            locMap = containers.Map('KeyType', 'char', 'ValueType', 'any');
+            for k = 1:numel(locTokens)
+                blk = locTokens{k}{1};
+                pu  = regexp(blk, '<parameter[^>]*uuid="([^"]+)"', 'tokens', 'once');
+                seg = regexp(blk, '<segmentIndex>(\d+)</segmentIndex>', 'tokens', 'once');
+                vis = regexp(blk, '<valueIndices>(\d+)</valueIndices>', 'tokens');
+                if ~isempty(pu) && ~isempty(seg) && ~isempty(vis)
+                    v0 = str2double(vis{1}{1});
+                    v1 = str2double(vis{end}{1});
+                    locMap(pu{1}) = struct( ...
+                        'paramIdx',   str2double(seg{1}) + 1, ...
+                        'valIndices', (v0 + 1) : (v1 + 1));
+                end
+            end
+
+            % 2) Map BlockParameterId uuid -> Parameter uuid from Parameter blocks
+            parTokens = regexp(txt, ...
+                '<slsa\.mm\.param\.rtp\.Parameter[^>]*uuid="([^"]+)"[^>]*>(.*?)</slsa\.mm\.param\.rtp\.Parameter>', 'tokens');
+            idToParam = containers.Map('KeyType', 'char', 'ValueType', 'char');
+            for k = 1:numel(parTokens)
+                pu  = parTokens{k}{1};
+                blk = parTokens{k}{2};
+                idu = regexp(blk, '<id[^>]*type="slsa\.mm\.param\.rtp\.BlockParameterId"[^>]*uuid="([^"]+)"', 'tokens', 'once');
+                if ~isempty(idu)
+                    idToParam(idu{1}) = pu;
+                end
+            end
+
+            % 3) Collect BlockParameterId blocks
+            bpTokens = regexp(txt, ...
+                '<slsa\.mm\.param\.rtp\.BlockParameterId[^>]*uuid="([^"]+)"[^>]*>(.*?)</slsa\.mm\.param\.rtp\.BlockParameterId>', 'tokens');
+            for k = 1:numel(bpTokens)
+                idu = bpTokens{k}{1};
+                if ~isKey(idToParam, idu)
+                    continue;
+                end
+                pu = idToParam(idu);
+                if ~isKey(locMap, pu)
+                    continue;
+                end
+                blk = bpTokens{k}{2};
+                bp  = regexp(blk, '<blockPath>(.*?)</blockPath>', 'tokens', 'once');
+                nm  = regexp(blk, '<name>(.*?)</name>', 'tokens', 'once');
+                if isempty(bp) || isempty(nm)
+                    continue;
+                end
+                loc = locMap(pu);
+                xmlEntries(end+1) = struct( ...
+                    'blockPath',  bp{1}, ...
+                    'name',       nm{1}, ...
+                    'paramIdx',   loc.paramIdx, ...
+                    'valIndices', loc.valIndices); %#ok<AGROW>
             end
         end
 

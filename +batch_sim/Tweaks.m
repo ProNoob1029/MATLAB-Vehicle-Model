@@ -92,6 +92,15 @@ classdef Tweaks
                 parts{end+1} = sprintf('tvParams(%s)', strjoin(tvFields, ',')); %#ok<AGROW>
             end
 
+            % 3b) Runtime-tunable vehicle setup & environment overrides (setupParams)
+            if isfield(runSpec, 'setupParams') && isstruct(runSpec.setupParams) && ...
+                    ~isempty(fieldnames(runSpec.setupParams))
+                setupDesc = batch_sim.Tweaks.applySetupParams(mdl, runSpec.setupParams);
+                if ~isempty(setupDesc)
+                    parts{end+1} = setupDesc;
+                end
+            end
+
             % 4) Optional StopTime override
             if ~isempty(runSpec.stopTime)
                 set_param(mdl, 'StopTime', num2str(runSpec.stopTime, '%.6g'));
@@ -144,6 +153,16 @@ classdef Tweaks
                 parts{end+1} = sprintf('tvParams(%s)', strjoin(tvFields, ',')); %#ok<AGROW>
             end
             assignin('base', 'Control', Control);
+
+            % Reset tunable setup fields to baseline (preserving active Tire class/.tir), then re-apply
+            batch_sim.Tweaks.resetTunableSetupParams(mdl, baseline);
+            if isfield(runSpec, 'setupParams') && isstruct(runSpec.setupParams) && ...
+                    ~isempty(fieldnames(runSpec.setupParams))
+                setupDesc = batch_sim.Tweaks.applySetupParams(mdl, runSpec.setupParams);
+                if ~isempty(setupDesc)
+                    parts{end+1} = setupDesc;
+                end
+            end
 
             if ~isempty(runSpec.stopTime)
                 parts{end+1} = sprintf('stopTime=%.3gs', runSpec.stopTime); %#ok<AGROW>
@@ -408,6 +427,164 @@ classdef Tweaks
                 end
             end
             newTxt = strjoin(lines, newline);
+        end
+
+        function desc = applySetupParams(mdl, sp)
+            % Applies runtime-tunable vehicle setup & environment overrides to base
+            % workspace (Vehicle, Maneuver) and block params (Road/Input fWindCar).
+            desc = '';
+            if ~isstruct(sp) || isempty(fieldnames(sp))
+                return;
+            end
+            fns = fieldnames(sp);
+            Vehicle = evalin('base', 'Vehicle');
+            vehDirty = false;
+            appliedNames = {};
+
+            for k = 1:numel(fns)
+                fn  = fns{k};
+                val = sp.(fn);
+                if isempty(val)
+                    continue;
+                end
+                switch fn
+                    case 'springK_F'
+                        Vehicle.Chassis.Spring.Axle1.K.Value = double(val);
+                        vehDirty = true;
+                    case 'springK_R'
+                        Vehicle.Chassis.Spring.Axle2.K.Value = double(val);
+                        vehDirty = true;
+                    case 'springPreload_F'
+                        Vehicle.Chassis.Spring.Axle1.xPreload.Value = double(val);
+                        vehDirty = true;
+                    case 'springPreload_R'
+                        Vehicle.Chassis.Spring.Axle2.xPreload.Value = double(val);
+                        vehDirty = true;
+                    case 'arbK_F'
+                        Vehicle.Chassis.SuspA1.AntiRollBar.k.Value = double(val);
+                        vehDirty = true;
+                    case 'arbK_R'
+                        Vehicle.Chassis.SuspA2.AntiRollBar.k.Value = double(val);
+                        vehDirty = true;
+                    case 'aeroCL'
+                        Vehicle.Chassis.Aero.CL.Value = double(val);
+                        vehDirty = true;
+                    case 'aeroCD'
+                        Vehicle.Chassis.Aero.CD.Value = double(val);
+                        vehDirty = true;
+                    case 'airDensity'
+                        Vehicle.Chassis.Aero.rho_air.Value = double(val);
+                        vehDirty = true;
+                    case 'brakeMaxBar_F'
+                        Vehicle.Brakes.Axle1.Caliper.pMax.Value = double(val);
+                        vehDirty = true;
+                    case 'brakeMaxBar_R'
+                        Vehicle.Brakes.Axle2.Caliper.pMax.Value = double(val);
+                        vehDirty = true;
+                    case 'windForceN'
+                        wVec = batch_sim.Tweaks.normalizeWindForce(val);
+                        windBlk = batch_sim.Tweaks.findWindCarBlock(mdl);
+                        if isempty(windBlk)
+                            error('sm_car_batch_sim:MissingWindBlock', ...
+                                'Could not find "Input fWindCar" block in %s.', mdl);
+                        end
+                        if any(abs(wVec) > 0)
+                            set_param(windBlk, ...
+                                'fWind', sprintf('[%.6g %.6g %.6g]', wVec(1), wVec(2), wVec(3)), ...
+                                'dWind', '0', ...
+                                'tWind', '10000');
+                        else
+                            set_param(windBlk, 'fWind', '[0 0 0]', 'dWind', '30000');
+                        end
+                    case 'vGain'
+                        if evalin('base', 'exist(''Maneuver'', ''var'')')
+                            Maneuver = evalin('base', 'Maneuver');
+                            if isstruct(Maneuver) && isfield(Maneuver, 'vGain')
+                                Maneuver.vGain.Value = double(val);
+                                assignin('base', 'Maneuver', Maneuver);
+                            end
+                        end
+                    otherwise
+                        error('sm_car_batch_sim:UnknownSetupParam', ...
+                            'Unknown setupParams field "%s".', fn);
+                end
+                appliedNames{end+1} = fn; %#ok<AGROW>
+            end
+
+            if vehDirty
+                assignin('base', 'Vehicle', Vehicle);
+            end
+            if ~isempty(appliedNames)
+                desc = sprintf('setup(%s)', strjoin(appliedNames, ','));
+            end
+        end
+
+        function resetTunableSetupParams(mdl, baseline)
+            % Restores only runtime-tunable setup fields without clobbering active Tire class/.tir.
+            if evalin('base', 'exist(''Vehicle'', ''var'')') && isfield(baseline, 'Vehicle')
+                Vehicle = evalin('base', 'Vehicle');
+                bV = baseline.Vehicle;
+                try Vehicle.Chassis.Spring.Axle1.K.Value          = bV.Chassis.Spring.Axle1.K.Value;          catch, end
+                try Vehicle.Chassis.Spring.Axle2.K.Value          = bV.Chassis.Spring.Axle2.K.Value;          catch, end
+                try Vehicle.Chassis.Spring.Axle1.xPreload.Value   = bV.Chassis.Spring.Axle1.xPreload.Value;   catch, end
+                try Vehicle.Chassis.Spring.Axle2.xPreload.Value   = bV.Chassis.Spring.Axle2.xPreload.Value;   catch, end
+                try Vehicle.Chassis.SuspA1.AntiRollBar.k.Value    = bV.Chassis.SuspA1.AntiRollBar.k.Value;    catch, end
+                try Vehicle.Chassis.SuspA2.AntiRollBar.k.Value    = bV.Chassis.SuspA2.AntiRollBar.k.Value;    catch, end
+                try Vehicle.Chassis.Aero.CL.Value                 = bV.Chassis.Aero.CL.Value;                 catch, end
+                try Vehicle.Chassis.Aero.CD.Value                 = bV.Chassis.Aero.CD.Value;                 catch, end
+                try Vehicle.Chassis.Aero.rho_air.Value            = bV.Chassis.Aero.rho_air.Value;            catch, end
+                try Vehicle.Brakes.Axle1.Caliper.pMax.Value       = bV.Brakes.Axle1.Caliper.pMax.Value;       catch, end
+                try Vehicle.Brakes.Axle2.Caliper.pMax.Value       = bV.Brakes.Axle2.Caliper.pMax.Value;       catch, end
+                assignin('base', 'Vehicle', Vehicle);
+            end
+            windBlk = batch_sim.Tweaks.findWindCarBlock(mdl);
+            if ~isempty(windBlk) && isfield(baseline, 'windCar') && isstruct(baseline.windCar)
+                batch_sim.Tweaks.restoreWindCar(windBlk, baseline.windCar);
+            end
+            if evalin('base', 'exist(''Maneuver'', ''var'')') && isfield(baseline, 'MDatabase')
+                Maneuver = evalin('base', 'Maneuver');
+                if isstruct(Maneuver) && isfield(Maneuver, 'Type') && isfield(Maneuver, 'Instance') && ...
+                        isfield(Maneuver, 'vGain')
+                    try
+                        Maneuver.vGain.Value = baseline.MDatabase.(Maneuver.Type).(Maneuver.Instance).vGain.Value;
+                        assignin('base', 'Maneuver', Maneuver);
+                    catch
+                    end
+                end
+            end
+        end
+
+        function wVec = normalizeWindForce(rawWind)
+            wVec = double(rawWind(:)');
+            if numel(wVec) == 2
+                wVec = [wVec(1), wVec(2), 0];
+            elseif numel(wVec) ~= 3
+                error('sm_car_batch_sim:InvalidWindForce', ...
+                    'windForceN must be a 2-element [Fx Fy] or 3-element [Fx Fy Fz] vector in Newtons.');
+            end
+            if any(~isfinite(wVec))
+                error('sm_car_batch_sim:InvalidWindForce', ...
+                    'windForceN values must be finite.');
+            end
+        end
+
+        function windBlk = findWindCarBlock(mdl)
+            windBlk = '';
+            if ~bdIsLoaded(mdl)
+                return;
+            end
+            f = Simulink.FindOptions('LookUnderMasks', 'all');
+            h = Simulink.findBlocks(mdl, 'Name', 'Input fWindCar', f);
+            if ~isempty(h)
+                windBlk = getfullname(h(1));
+            end
+        end
+
+        function restoreWindCar(windBlk, baseWind)
+            set_param(windBlk, ...
+                'fWind', char(baseWind.fWind), ...
+                'dWind', char(baseWind.dWind), ...
+                'tWind', char(baseWind.tWind));
         end
 
         function muBlk = findMuScalingBlock(mdl)

@@ -122,6 +122,16 @@ classdef Workspace
                     baseline.muScaling = {'1', '1', '1', '1', '1', '1', '1', '1'};
                 end
 
+                windBlk = batch_sim.Tweaks.findWindCarBlock(mdl);
+                if ~isempty(windBlk)
+                    baseline.windCar = struct( ...
+                        'fWind', char(get_param(windBlk, 'fWind')), ...
+                        'dWind', char(get_param(windBlk, 'dWind')), ...
+                        'tWind', char(get_param(windBlk, 'tWind')));
+                else
+                    baseline.windCar = struct('fWind', '[0 0 0]', 'dWind', '30000', 'tWind', '10');
+                end
+
                 baseline.simMechanicsOpenEditor = get_param(mdl, 'SimMechanicsOpenEditorOnUpdate');
                 baseline.simscapeLogType        = get_param(mdl, 'SimscapeLogType');
                 baseline.fastRestart            = get_param(mdl, 'FastRestart');
@@ -141,6 +151,7 @@ classdef Workspace
                 % Defaults when client skipped loading sm_car in lowMemoryMode
                 baseline.popup_control           = 'Default';
                 baseline.muScaling               = {'1', '1', '1', '1', '1', '1', '1', '1'};
+                baseline.windCar                 = struct('fWind', '[0 0 0]', 'dWind', '30000', 'tWind', '10');
                 baseline.simMechanicsOpenEditor  = 'on';
                 baseline.simscapeLogType         = 'all';
                 baseline.fastRestart             = 'off';
@@ -168,6 +179,11 @@ classdef Workspace
             muBlk = batch_sim.Tweaks.findMuScalingBlock(mdl);
             if ~isempty(muBlk)
                 batch_sim.Tweaks.restoreMuScaling(muBlk, baseline.muScaling);
+            end
+
+            windBlk = batch_sim.Tweaks.findWindCarBlock(mdl);
+            if ~isempty(windBlk) && isfield(baseline, 'windCar') && isstruct(baseline.windCar)
+                batch_sim.Tweaks.restoreWindCar(windBlk, baseline.windCar);
             end
 
             % Restore OutBus / SignalLogging settings (may be toggled for MFMbody CRG tracks)
