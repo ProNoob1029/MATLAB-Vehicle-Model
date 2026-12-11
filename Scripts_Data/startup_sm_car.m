@@ -1,7 +1,10 @@
 % Startup file for sm_car.slx Example
 % Copyright 2019-2024 The MathWorks, Inc.
-clc
-clear
+is_headless = batchStartupOptionUsed || strcmp(getenv('SM_CAR_HEADLESS'), '1');
+if ~is_headless
+    clc
+    clear
+end
 curr_proj = simulinkproject;
 
 % Add folders with Simscape Multibody tire subsystem to path
@@ -38,19 +41,24 @@ Control.TrqVec = Control.Ideal_L1_R1_L2_R2_achilles;
 assignin('base','Control',Control);
 
 %% Create custom components for drag calculation
-custom_code = dir('**/custom_abs.ssc');
-cd(custom_code.folder)
-ssc_build
-cd(fileparts(which('sm_car.slx')))
+custom_lib = fullfile(curr_proj.RootFolder, 'Libraries', 'Vehicle', 'Utilities', 'Custom_lib.slx');
+if ~isfile(custom_lib)
+    custom_code = dir(fullfile(curr_proj.RootFolder, '**', 'custom_abs.ssc'));
+    if ~isempty(custom_code)
+        old_dir = cd(custom_code(1).folder);
+        ssc_build
+        cd(old_dir)
+    end
+end
 
 %% Modify solver settings - patch from development
 limitDerivativePerturbations()
 daesscSetMultibody()
 
-% If running in a parallel pool
+% If running headless or in a parallel pool,
 % do not open model or demo script
-open_start_content = 1;
-if(~isempty(ver('parallel')))
+open_start_content = ~is_headless;
+if(open_start_content && ~isempty(ver('parallel')))
     if(~isempty(getCurrentTask()))
         open_start_content = 0;
     end
