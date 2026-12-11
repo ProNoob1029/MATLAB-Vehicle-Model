@@ -59,8 +59,8 @@ Benchmarked on `DESKTOP-DRAGOS` (R2026b + MSVC 2026) on `WOT Braking` (`MFEval`,
 | *(Reference, deferred)* Normal `fixed step` (`2 ms BE + ode1`) | `100.8 s` cold | `34.9 s` warm | `5.81` (**2.8×**) | `+0.056%` (`15.903139 m/s`) | Deferred (sticking to `ode23t` default; strong future opt-in lever) |
 
 ### Locked Phase 0 Decisions
-- **Engine:** **Lean Rapid Accelerator (`raccel.tlc`)** with `Simulink.BlockDiagram.buildRapidAcceleratorTarget`, `RapidAcceleratorUpToDateCheck = 'off'`, native `Simulink.BlockDiagram.modifyTunableParameters` / `RapidAcceleratorParameterSets`, and `SimCompilerOptimization = 'off'` default (identical speed, faster builds).
-- **RAM & Concurrency:** Already proven on `DESKTOP-DRAGOS` (3w Rapid Accel cuts active working set to `~0.18 GB` MATLAB + `~0.07 GB` `matlab_sim_host.exe` vs `8.45 GB` Normal+FR, keeping `5.4–7.8 GB` free RAM). Default `workers = 3` on 4-core machines (`N - 1`, leaving 1 core free for Windows + editor).
+- **Engine:** **Lean Rapid Accelerator (`raccel.tlc`)** with `Simulink.BlockDiagram.buildRapidAcceleratorTarget`, `RapidAcceleratorUpToDateCheck = 'off'`, native `Simulink.BlockDiagram.modifyTunableParameters` / `RapidAcceleratorParameterSets`, and **`SimCompilerOptimization = 'on'`** set in memory during target builds (1 line: `set_param(mdl, 'SimCompilerOptimization', 'on')`; only `+41 s` / `+3.4%` one-time build cost, bit-identical physics, immediate break-even on long runs and heavier Simulink/MFEval C blocks, while keeping `sm_car.slx` saved as `'off'` for teammates).
+- **RAM & Concurrency:** Already proven on `DESKTOP-DRAGOS` (3w Rapid Accel cuts active working set to `~0.18 GB` MATLAB + `~0.07 GB` `matlab_sim_host.exe` vs `8.45 GB` Normal+FR, keeping `5.4–7.8 GB` free RAM). Default `workers = 3` on 4-core machines (`N - 1`, leaving 1 core free for Windows + editor); spawn/configure worker execution with OS responsiveness in mind (`BelowNormal` priority where applicable).
 - **Primary performance wins in v2:** Eliminating `~20 min` cold rebuilds across setup/alignment/friction sweeps via Phase 1 native Run-time parameters, removing v1 bloat (~80% LOC cut), and keeping worker setup lean (`TransferBaseWorkspaceVariables = 'off'`, optional `LoggingToFile = 'on'`, `metrics`-only mode).
 
 ---
@@ -242,3 +242,38 @@ res = sm_car_batch(mc.configPath);
 - **Custom Torque Vectoring / `FLC_DYC_V3` Support & Fast LUT Variant (`FLC_DYC_V3_LUT`):**
   - If the team later adopts `FLC_DYC_V3` for batch sweeps, add a separate pre-baked `n-D Lookup Table` variant (`FLC_DYC_V3_LUT`, ~2× speedup with `< 0.1–0.2%` parity while leaving stock `FLC_DYC_V3` untouched) and expose `Kp_Yaw`, `Kp_beta`, PID gains, `UndersteerGradient`, and `Control.TrqVec.*` as runtime-tunable parameters.
   - Fix the `Vehicle.Chassis.TireA1`/`TireA2` alias in `Torque Vector 4 Motor` if that variant is ever needed.
+- **Fixed-Step Local Solver Opt-In:**
+  - Phase 0B showed stock `sm_car_config_solver(mdl, 'fixed step')` (`2 ms` Backward Euler + `ode1`) runs **2.8× faster** on `WOT Braking` (`34.9 s` vs `97.3 s`, `+0.056%` `maxVx` parity). Deferred for now (sticking to `ode23t` default); worth benchmarking on `CRG Balkans` later as an opt-in speed mode.
+
+---
+
+## 10. Handoff Notes for Starting Phase 1 (New Thread)
+
+### Verified Environment & Baselines (`2436b43`, `DESKTOP-DRAGOS`)
+- **MATLAB / Compiler:** R2026b + MSVC 2026 (`MSVC180`). Verified licenses: `Simulink=1`, `SimMechanics=1`, `Real-Time_Workshop=1`, `RTW_Embedded_Coder=1`, `MATLAB_Coder=1`, `Simulink_Compiler=1`, `Compiler=1`, `Distrib_Computing_Toolbox=1`.
+- **Unmodified `WOT Braking` (`MFEval`, `Default`, `ode23t`, `6 s`) baselines:**
+  - Normal warm: `97.30 s` (`16.22 s/sim-s`), `maxVx = 15.894170 m/s`, `endXY = (48.3511, 0.0003) m`, `601` logged samples (`out.yout{1}.Values.VehBus`).
+  - Rapid Accel (`SimCompilerOptimization = 'on'`, `/O2 /Oy- /Og-`): build `20m 58s`, warm `96.49 s`, `maxVx = 15.894147 m/s` (`-0.00014%`), `endXY = (48.3510, 0.0003) m`.
+- **Current `sm_car.slx` saved config:** `Solver=ode23t`, `RelTol=1e-3`, `AbsTol=1e-3`, `MaxStep=0.4`, `SaveOutput=on`, `SaveFormat=Dataset`, `SignalLogging=off`, `SimCompilerOptimization=off`, `BuildConfiguration=Faster Builds`.
+
+### Practical Gotchas Learned in v1 & Phase 0
+1. **R2026b headless `-batch` shutdown deadlock:** Once `sm_car` is loaded in a serial `matlab -batch` session on Windows, normal exit can hang in `DllMain(DLL_PROCESS_DETACH)`. Use the `.NET` P/Invoke `kernel32.dll!TerminateProcess(IntPtr(-1), exitCode)` exit guard after flushing output (reference `git show legacy/batch-v1:sm_car_batch_sim.m`).
+2. **PowerShell 5.1 shell:** Never use `&&` / `||` chaining; use `;` and explicit `$LASTEXITCODE` checks.
+3. **Git cleanliness:**
+   - `work/` was cleaned on disk (note: upstream `2436b43` still tracks stale `work/.DS_Store` and `work/slprj/*` files, so avoid `git add -A` — always stage explicit files!).
+   - `sm_car_import_maneuver_data` may touch `Libraries/Event/Scene/Double_Lane_Change/Double_Lane_Change_trajectory_default.mat`; run `git checkout --` on it before committing.
+   - Use `~isfile(customLibPath)` (not `exist`, which returns `4` for `.slx`) in `startup_sm_car.m` before running `ssc_build`.
+4. **Silence tire warnings during headless `sim()`:** MFEval emits ~15 MB of inclination-angle saturation warnings if `warning('off', 'all')` isn't active during `sim()`.
+5. **`OutBus` dataset structure:** Root outport `out.yout` has 1 element (`out.yout{1}.Values.VehBus`, `.DrvBus`, `.CtrlBus`, `.RdBus`, `.PostBus`, `.TrlBus`).
+
+### Recommended Phase 1 Execution Order
+1. **Commit 1A:** Edit `Scripts_Data/startup_sm_car.m` (headless guard + `~isfile(Custom_lib.slx)` check) and verify both headless boot and normal MATLAB Desktop behavior.
+2. **Commit 1B:** Create `batch/` placeholder (`batch/README.md` or entry stub) and register `batch/` on the `SSVT_FSAE.prj` path (via MATLAB Project API so `resources/project/` XML stays valid).
+3. **Audit before editing `.slx`:** Run a read-only MATLAB inspection script on `sm_car.slx` and `Libraries/Vehicle/Tire/MFMbody/MFMbody/Tire_MFMbody.slx` to list exact block paths, Simscape `Run-time` vs `Compile-time` conf settings for every Group 1–3 parameter, `sm_car/Check` internals, and `MFMbody` `OutBus` bus-type mismatch details.
+4. **Commits 1C–1F (one clean commit each):**
+   - `1C`: Switch verified Group 1–3 setup & alignment parameters to Simscape Run-time + clean RTP exposure; verify `< 1%` speed impact and exact Normal-mode parity vs `2436b43`.
+   - `1D`: Add native runtime `[muFL muFR muRL muRR]` scaling (default `[1 1 1 1]`) inside `Tire_MFMbody.slx`.
+   - `1E`: Add opt-in `Batch Control` hook (`batchCtrlEnable = 0` default) inside `sm_car/Check` for `0.5 s` `progress.json` + `stop_now.flag` / `stop_lap.flag`.
+   - `1F`: Unify `MFMbody` tire bus into `Scripts_Data/sm_car_outbus.sldd` (if clean & non-breaking for both `MFEval` and `MFMbody`).
+5. **Phase 1 Exit Gate:** Verify Normal-mode `WOT Braking`, `Skidpad`, and `CRG Balkans` (`Default`) match `2436b43`, and verify Rapid Accelerator (`SimCompilerOptimization = 'on'`) tunes every newly exposed Run-time parameter with zero rebuild.
+
