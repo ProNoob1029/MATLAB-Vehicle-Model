@@ -46,30 +46,22 @@ The v1 toolkit grew organically to **~10,250 LOC across 22 files** because `sm_c
 
 ---
 
-## 3. Phase 0: Execution Engine Spike (Gate Before Implementation)
+## 3. Phase 0: Execution Engine Spike — **COMPLETED (Engine Locked: Rapid Accelerator `raccel.tlc`)**
 
-Before writing `batch/+batch_sim/Engine.m`, run a focused feasibility benchmark on `DESKTOP-DRAGOS` comparing two compiled execution engines on **`WOT Braking` (`MFEval`, `Default`)** and **`CRG Balkans` (`MFMbody`, `Default`)**:
+Benchmarked on `DESKTOP-DRAGOS` (R2026b + MSVC 2026) on `WOT Braking` (`MFEval`, `Default`, `6 s`, `ode23t` unless noted):
 
-### Candidate A (Primary Target): Standalone `rsim.tlc` (`sm_car.exe`)
-`rsim.tlc` is installed at `C:\Program Files\MATLAB\R2026b\rtw\c\rsim\rsim.tlc`.
-- **How it works:** Build `sm_car` once per structural target with `rsim.tlc` (variable-step solver + Simscape supported) to produce a standalone native executable `sm_car.exe` + template `rtp.mat`.
-- **Runtime execution:** A single lightweight controller modifies `rtp.mat` via `rsimgetrtp` / `rsimsetrtpparam` and spawns **4 concurrent `sm_car.exe -p run_rtp.mat -o run_out.mat -tf <T>` processes** directly.
-- **Expected payoff:**
-  - **~0.1–0.3 GB RAM per concurrent simulation** (vs ~6.0–6.3 GB/worker in v1 `parpool`), unlocking full **4/4 core saturation** on 16 GB RAM with `< 1.5 GB` total memory.
-  - **Zero `parpool` startup (~60 s saved), zero `WorkerCache`, zero `ResourceGate`, zero R2026b worker shutdown deadlocks.**
-  - Native OS-level process kill/monitoring and trivial work-stealing queue.
+| Candidate / Mode | Build Time | Runtime (6 s) | Rate (`s/sim-s`) | `maxVx` Parity | Verdict |
+|---|---:|---:|---:|---:|---|
+| `rsim.tlc` (`/O2` + `Jpattern`) | `15m 57s` | `19.3 s` for `0.1 s` (`~193 s/sim-s`) | `~193` | Drops `OutBus` (`rt_tout` only) | **Disqualified** — ~10× slower (missing `limitDerivativePerturbations()`), no `daessc`, drops `Dataset` bus logging, deprecated by MathWorks |
+| Normal warm (`ode23t`) | ~116 s (in-session) | `97.30 s` | `16.22` | Baseline (`15.894170 m/s`) | Baseline reference |
+| Rapid Accel `OFF` (`/Od /Oy-`) | `20m 17s` (`1,217 s`) | `98.97 s` cold / `97.42 s` warm | `16.24` | `-0.00014%` (`15.894147 m/s`) | **LOCKED ENGINE** (`raccel.tlc`) |
+| Rapid Accel `ON` (`/O2 /Oy- /Og-`) | `20m 58s` (`1,258 s`) | `104.75 s` cold / `96.49 s` warm | `16.08` | `-0.00014%` (`15.894147 m/s`) | Only `1.01×` faster (`~1%`); 95%+ of `ode23t` time is inside precompiled Simscape C++ libs |
+| *(Reference, deferred)* Normal `fixed step` (`2 ms BE + ode1`) | `100.8 s` cold | `34.9 s` warm | `5.81` (**2.8×**) | `+0.056%` (`15.903139 m/s`) | Deferred (sticking to `ode23t` default; strong future opt-in lever) |
 
-### Candidate B (Fallback Engine): Lean Rapid Accelerator (`raccel.tlc`)
-Used if `rsim.tlc` fails licensing, OpenCRG C-library linking, or Simscape variable-step parity.
-- **How it works:** Build once via `Simulink.BlockDiagram.buildRapidAcceleratorTarget` (with MSVC `/O2` verified), tune via native `Simulink.BlockDiagram.modifyTunableParameters` / `Simulink.SimulationInput` (clean because upstream params are native Run-time), and run with bounded worker concurrency (`RapidAcceleratorUpToDateCheck = 'off'`).
-
-### Phase 0 Go/No-Go Checklist
-- [ ] Verify Simulink Coder license + `rsim.tlc` build succeeds for both `WOT Braking` (`MFEval`, `Default`) and `CRG Balkans` (`MFMbody` + OpenCRG, `Default`).
-- [ ] Verify MSVC optimization flags (`/O2` default vs custom `OPT_OPTS`) and measure single-run wall time.
-- [ ] Verify physics parity (`maxVx`, `maxGy`, `endXY`, lap time) vs Normal-mode baseline (`< 0.1%`).
-- [ ] Verify 4-concurrent-process wall time and peak RAM on `DESKTOP-DRAGOS`.
-- [ ] Verify output `.mat` format from `rsim` (`rt_yout` / `logsout`) converts cleanly to SDI `Simulink.SimulationData.Dataset` compatible with `sm_car_plot_data(data)`.
-- **Decision:** Lock **Candidate A (`rsim.tlc`)** if all checks pass; otherwise lock **Candidate B (`raccel.tlc`)**. Record the decision and benchmark numbers directly in this plan.
+### Locked Phase 0 Decisions
+- **Engine:** **Lean Rapid Accelerator (`raccel.tlc`)** with `Simulink.BlockDiagram.buildRapidAcceleratorTarget`, `RapidAcceleratorUpToDateCheck = 'off'`, native `Simulink.BlockDiagram.modifyTunableParameters` / `RapidAcceleratorParameterSets`, and `SimCompilerOptimization = 'off'` default (identical speed, faster builds).
+- **RAM & Concurrency:** Already proven on `DESKTOP-DRAGOS` (3w Rapid Accel cuts active working set to `~0.18 GB` MATLAB + `~0.07 GB` `matlab_sim_host.exe` vs `8.45 GB` Normal+FR, keeping `5.4–7.8 GB` free RAM). Default `workers = 3` on 4-core machines (`N - 1`, leaving 1 core free for Windows + editor).
+- **Primary performance wins in v2:** Eliminating `~20 min` cold rebuilds across setup/alignment/friction sweeps via Phase 1 native Run-time parameters, removing v1 bloat (~80% LOC cut), and keeping worker setup lean (`TransferBaseWorkspaceVariables = 'off'`, optional `LoggingToFile = 'on'`, `metrics`-only mode).
 
 ---
 
