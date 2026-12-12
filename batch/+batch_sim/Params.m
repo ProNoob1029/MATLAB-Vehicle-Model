@@ -165,9 +165,11 @@ classdef Params
                 assignin('base', vNames{k}, defs.(vNames{k}));
             end
 
-            % Rebind block masks in memory
-            wState = warning('off', 'all');
-            cWarn  = onCleanup(@() warning(wState));
+            % Rebind block masks in memory (suppress only link-override chatter)
+            wIds = {'Simulink:Commands:SetParamLinkChangeWarn', ...
+                    'Simulink:Blocks:ParamOverrideInsideLibLink'};
+            wPrev = cellfun(@(id) warning('off', id), wIds, 'UniformOutput', false);
+            cWarn = onCleanup(@() cellfun(@warning, wPrev));
             bindings = batch_sim.Params.maskBindings(mdl);
             boundVars = {};
             for k = 1:size(bindings, 1)

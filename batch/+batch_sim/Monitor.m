@@ -14,6 +14,8 @@ classdef Monitor < handle
         logFid        double = -1
         lastPrintTime containers.Map
         lastSimTime   containers.Map
+        simStartWall  containers.Map
+        simStartT     containers.Map
     end
 
     methods
@@ -25,6 +27,8 @@ classdef Monitor < handle
             obj.errorsDir    = fullfile(cfg.outputDir, 'errors');
             obj.lastPrintTime = containers.Map('KeyType', 'char', 'ValueType', 'double');
             obj.lastSimTime   = containers.Map('KeyType', 'char', 'ValueType', 'double');
+            obj.simStartWall  = containers.Map('KeyType', 'char', 'ValueType', 'double');
+            obj.simStartT     = containers.Map('KeyType', 'char', 'ValueType', 'double');
 
             if ~isfolder(obj.outputDir), mkdir(obj.outputDir); end
             if ~isfolder(obj.errorsDir), mkdir(obj.errorsDir); end
@@ -66,6 +70,10 @@ classdef Monitor < handle
                 return;
             end
             key = sprintf('W%d_R%d', workerId, runSpec.index);
+            if ~isKey(obj.simStartWall, key)
+                obj.simStartWall(key) = wallElapsedS;
+                obj.simStartT(key)    = prog.t;
+            end
             nowS = wallElapsedS;
             prevWall = -inf;
             prevSim  = -inf;
@@ -81,8 +89,10 @@ classdef Monitor < handle
 
             if isfinite(targetStopTime) && targetStopTime > 0
                 stopStr = sprintf('%.0fs', targetStopTime);
-                if prog.t > 0.25 && wallElapsedS > 0.25
-                    etaS = max(0, wallElapsedS * (targetStopTime - prog.t) / prog.t);
+                dtSim  = prog.t - obj.simStartT(key);
+                dtWall = wallElapsedS - obj.simStartWall(key);
+                if dtSim > 0.25 && dtWall > 0.25
+                    etaS = max(0, dtWall * (targetStopTime - prog.t) / dtSim);
                     etaStr = batch_sim.Monitor.fmtDuration(etaS);
                 else
                     etaStr = '--:--';
@@ -92,8 +102,16 @@ classdef Monitor < handle
                 etaStr  = '--:--';
             end
 
-            obj.log('[W%d] #%02d %s | t=%.1f/%s | %.0fm | Lap %.0f | ETA %s', ...
-                workerId, runSpec.index, runSpec.tag, prog.t, stopStr, prog.dist, prog.nLap, etaStr);
+            if prog.dist >= 9999
+                distStr = '--';
+            else
+                distStr = sprintf('%.0fm', prog.dist);
+            end
+            lapVal = prog.nLap;
+            if lapVal >= 9999, lapVal = 0; end
+
+            obj.log('[W%d] #%02d %s | t=%.1f/%s | %s | Lap %.0f | ETA %s', ...
+                workerId, runSpec.index, runSpec.tag, prog.t, stopStr, distStr, lapVal, etaStr);
         end
 
         function errPath = recordError(obj, runSpec, errText)

@@ -109,7 +109,7 @@ classdef Outputs
                 end
             end
 
-            % Lap count and completed lap time (ignore open-loop 10000 sentinel)
+            % Lap count and completed lap time (ignore open-loop 10000 sentinel and <5s start-line crossings)
             if ~isempty(lp)
                 lpFloor = floor(lp + 1e-6);
                 if min(lpFloor) >= 9999 && max(lpFloor) >= 9999
@@ -118,11 +118,17 @@ classdef Outputs
                     kpi.nLap = double(lpFloor(end));
                     idxInc = find(diff(lpFloor) >= 1);
                     if ~isempty(idxInc)
-                        tCross = tLp(idxInc + 1);
+                        tAll   = tLp(idxInc + 1);
+                        early  = (tAll - tLp(1)) < 5.0;
+                        tLap0  = tLp(1);
+                        if any(early)
+                            tLap0 = tAll(find(early, 1, 'last'));
+                        end
+                        tCross = tAll(~early);
                         if numel(tCross) >= 2
-                            kpi.lapTime = min(diff([tLp(1); tCross]));
-                        else
-                            kpi.lapTime = double(tCross(1) - tLp(1));
+                            kpi.lapTime = min(diff([tLap0; tCross]));
+                        elseif isscalar(tCross)
+                            kpi.lapTime = double(tCross(1) - tLap0);
                         end
                     end
                 end

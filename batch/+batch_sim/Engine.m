@@ -5,22 +5,13 @@ classdef Engine
     methods (Static)
         function records = runBatch(cfg, monitor)
             %RUNBATCH Execute all runs in a normalized v2 config.
-            nRuns = numel(cfg.runs);
-            records = batch_sim.Engine.initRecords(cfg.runs);
+            records = arrayfun(@(r) batch_sim.Engine.newRecord(r, 'PENDING'), cfg.runs(:));
             monitor.updateManifest(records);
 
-            compiledIdx = [];
-            normalIdx   = [];
-            for i = 1:nRuns
-                useNormal = strcmp(cfg.mode, 'normal') || ~isempty(cfg.runs(i).preSimHook);
-                if useNormal
-                    normalIdx(end+1) = i; %#ok<AGROW>
-                else
-                    compiledIdx(end+1) = i; %#ok<AGROW>
-                end
-            end
+            isNormal    = arrayfun(@(r) strcmp(cfg.mode, 'normal') || ~isempty(r.preSimHook), cfg.runs(:));
+            compiledIdx = find(~isNormal)';
+            normalIdx   = find(isNormal)';
 
-            % --- 1. Compiled (Rapid Accelerator) runs ---
             if ~isempty(compiledIdx)
                 targetMap = batch_sim.Engine.prepareTargets(cfg, compiledIdx, monitor);
                 if cfg.workers <= 1 || isscalar(compiledIdx)
@@ -30,7 +21,6 @@ classdef Engine
                 end
             end
 
-            % --- 2. Normal-mode / custom-hook runs ---
             if ~isempty(normalIdx)
                 records = batch_sim.Engine.runNormalSerial(cfg, normalIdx, records, monitor);
             end
@@ -40,28 +30,22 @@ classdef Engine
             %WORKERMAIN Entry point for headless multi-process worker instances.
             exitCode = 0;
             try
-                rootDir = batch_sim.Config.projectRoot();
-                if isempty(which('sm_car_outbus.sldd')) || isempty(which('sm_car_config_maneuver'))
-                    openProject(fullfile(rootDir, 'SSVT_FSAE.prj'));
-                end
-                if ~bdIsLoaded('sm_car')
-                    load_system('sm_car');
-                end
-
-                qData = load(fullfile(queueDir, 'batch_jobs.mat'));
+                qData       = load(fullfile(queueDir, 'batch_jobs.mat'));
                 cfg         = qData.cfg;
                 compiledIdx = qData.compiledIdx;
                 targetDirs  = qData.targetDirs;
-                activeFile  = fullfile(queueDir, sprintf('active_W%d.json', workerId));
-                cClean = onCleanup(@() batch_sim.Engine.safeDelete(activeFile));
+
+                batch_sim.Engine.bootstrapWorker(qData);
+
+                activeFile = fullfile(queueDir, sprintf('active_W%d.json', workerId));
+                cClean     = onCleanup(@() batch_sim.Engine.safeDelete(activeFile));
 
                 for k = 1:numel(compiledIdx)
                     if batch_sim.Monitor.hasStopNow(cfg.outputDir)
                         break;
                     end
                     idx = compiledIdx(k);
-                    claimDir = fullfile(queueDir, sprintf('claim_%03d', idx));
-                    if ~batch_sim.Engine.atomicClaim(claimDir)
+                    if ~batch_sim.Engine.atomicClaim(fullfile(queueDir, sprintf('claim_%03d', idx)))
                         continue;
                     end
 
@@ -116,13 +100,11 @@ classdef Engine
             md.update(uint8(header));
 
             for i = 1:numel(fpFiles)
-                f = fpFiles{i};
-                if isfile(f)
-                    fid = fopen(f, 'r');
+                if isfile(fpFiles{i})
+                    fid = fopen(fpFiles{i}, 'r');
                     if fid ~= -1
-                        bytes = fread(fid, inf, '*uint8');
+                        md.update(fread(fid, inf, '*uint8'));
                         fclose(fid);
-                        md.update(bytes);
                     end
                 end
             end
@@ -134,9 +116,7 @@ classdef Engine
         function haltIfHeadless(exitCode)
             %HALTIFHEADLESS Terminate headless -batch MATLAB cleanly (avoids R2026b shutdown hang).
             if nargin < 1, exitCode = 0; end
-            if ~batchStartupOptionUsed
-                return;
-            end
+            if ~batchStartupOptionUsed, return; end
             try
                 if usejava('jvm')
                     java.lang.System.out.flush();
@@ -184,46 +164,94 @@ classdef Engine
     end
 
     methods (Static, Access = private)
-        function records = initRecords(runs)
-            n = numel(runs);
-            records = repmat(struct( ...
-                'runIndex',  0, ...
-                'tag',       '', ...
-                'maneuver',  '', ...
-                'status',    'PENDING', ...
-                'wallTimeS', NaN, ...
-                'metrics',   batch_sim.Outputs.emptyMetrics(), ...
-                'matFile',   '', ...
-                'matBytes',  0, ...
-                'errorMsg',  '', ...
-                'errorFile', ''), n, 1);
-            for i = 1:n
-                records(i).runIndex = runs(i).index;
-                records(i).tag      = runs(i).tag;
-                records(i).maneuver = runs(i).maneuver;
+        function rec = newRecord(runSpec, status, errMsg, errReport)
+            if nargin < 2, status    = 'PENDING'; end
+            if nargin < 3, errMsg    = ''; end
+            if nargin < 4, errReport = ''; end
+            rec = struct( ...
+                'runIndex',    runSpec.index, ...
+                'tag',         runSpec.tag, ...
+                'maneuver',    runSpec.maneuver, ...
+                'status',      status, ...
+                'wallTimeS',   NaN, ...
+                'metrics',     batch_sim.Outputs.emptyMetrics(), ...
+                'matFile',     '', ...
+                'matBytes',    0, ...
+                'errorMsg',    errMsg, ...
+                'errorFile',   '', ...
+                'errorReport', errReport);
+        end
+
+        function bootstrapWorker(qData)
+            %BOOTSTRAPWORKER Fast path: reuse parent path & minimal workspace vars instead
+            %   of re-running openProject / Excel database imports in every worker.
+            if isfield(qData, 'workerPath') && ~isempty(qData.workerPath)
+                path(qData.workerPath);
+            end
+            if isfield(qData, 'workerVars') && isstruct(qData.workerVars)
+                fns = fieldnames(qData.workerVars);
+                for i = 1:numel(fns)
+                    assignin('base', fns{i}, qData.workerVars.(fns{i}));
+                end
+            end
+            if isempty(which('sm_car_outbus.sldd')) || isempty(which('sm_car_config_maneuver')) || ...
+                    ~evalin('base', 'exist(''Vehicle'', ''var'')')
+                openProject(fullfile(batch_sim.Config.projectRoot(), 'SSVT_FSAE.prj'));
+            end
+            batch_sim.Engine.loadSmCarQuiet();
+        end
+
+        function wv = captureWorkerWorkspace()
+            %CAPTUREWORKERWORKSPACE Snapshot minimal base vars needed by load_system('sm_car').
+            wv = struct();
+            varNames = {'Vehicle', 'Control', 'Visual', 'Init', 'Maneuver', 'Driver'};
+            for i = 1:numel(varNames)
+                vn = varNames{i};
+                if evalin('base', sprintf('exist(''%s'', ''var'')', vn))
+                    wv.(vn) = evalin('base', vn);
+                end
             end
         end
 
+        function loadSmCarQuiet()
+            if bdIsLoaded('sm_car'), return; end
+            cWarn = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
+            load_system('sm_car');
+        end
+
+        function cWarn = quietSimWarnings()
+            %QUIETSIMWARNINGS Suppress only known benign Simulink/MFEval chatter;
+            %   intentionally keeps Rapid Accelerator "Unable to tune" warnings enabled.
+            wIds = { ...
+                'Simulink:Commands:SetParamLinkChangeWarn', ...
+                'Simulink:Blocks:ParamOverrideInsideLibLink', ...
+                'Simulink:Engine:OutputNotConnected', ...
+                'Simulink:blocks:TDelayTimeTooSmall', ...
+                'Simulink:SL_DataStoreNotRead', ...
+                'MATLAB:strrep:InvalidInputType', ...
+                'Simulink:Commands:FindSystemInvalidParamValue', ...
+                'mfeval:eval:OutOfBounds'};
+            prev = cellfun(@(id) warning('off', id), wIds, 'UniformOutput', false);
+            cWarn = onCleanup(@() cellfun(@warning, prev));
+        end
+
         function targetDirs = prepareTargets(cfg, compiledIdx, monitor)
-            rootDir    = batch_sim.Config.projectRoot();
-            targetsRoot = fullfile(rootDir, 'work', 'targets');
+            targetsRoot = fullfile(batch_sim.Config.projectRoot(), 'work', 'targets');
             if ~isfolder(targetsRoot), mkdir(targetsRoot); end
 
-            targetDirs = cell(numel(cfg.runs), 1);
-            seenKeys   = containers.Map('KeyType', 'char', 'ValueType', 'char');
+            targetDirs  = cell(numel(cfg.runs), 1);
+            seenKeys    = containers.Map('KeyType', 'char', 'ValueType', 'char');
             baseVehicle = [];
 
             for k = 1:numel(compiledIdx)
-                idx = compiledIdx(k);
-                r   = cfg.runs(idx);
-                st  = batch_sim.Params.structuralParams(r.params);
-                key = batch_sim.Engine.targetKeyHash(r.maneuver, st);
+                idx  = compiledIdx(k);
+                r    = cfg.runs(idx);
+                st   = batch_sim.Params.structuralParams(r.params);
+                key  = batch_sim.Engine.targetKeyHash(r.maneuver, st);
                 tDir = fullfile(targetsRoot, key);
                 targetDirs{idx} = tDir;
 
-                if isKey(seenKeys, key)
-                    continue;
-                end
+                if isKey(seenKeys, key), continue; end
                 seenKeys(key) = tDir;
 
                 if ~cfg.rebuild && batch_sim.Engine.isValidTarget(tDir)
@@ -239,8 +267,7 @@ classdef Engine
         end
 
         function tf = isValidTarget(tDir)
-            metaFile = fullfile(tDir, 'target_meta.mat');
-            if ~isfile(metaFile)
+            if ~isfile(fullfile(tDir, 'target_meta.mat'))
                 tf = false;
                 return;
             end
@@ -268,11 +295,14 @@ classdef Engine
                 key, maneuver, stParams.damperScale_F, stParams.damperScale_R);
             t0 = tic;
 
-            if ~isfolder(targetDir), mkdir(targetDir); end
-            % Invalidate meta upfront so an interrupted build can never masquerade as a valid cache hit
+            % Clean target directory upfront so stale slprj/ or interrupted builds never linger
             batch_sim.Engine.safeDelete(fullfile(targetDir, 'target_meta.mat'));
-            origDir = pwd;
-            origFgc = Simulink.fileGenControl('getConfig');
+            batch_sim.Engine.safeDelete(fullfile(targetDir, 'sm_car.slxc'));
+            batch_sim.Engine.safeRmdir(fullfile(targetDir, 'slprj'));
+            if ~isfolder(targetDir), mkdir(targetDir); end
+
+            origDir  = pwd;
+            origFgc  = Simulink.fileGenControl('getConfig');
             cRestore = onCleanup(@() batch_sim.Engine.restoreBuildEnv(origDir, origFgc, baseVehicle));
 
             Simulink.fileGenControl('set', 'CacheFolder', targetDir, ...
@@ -281,7 +311,7 @@ classdef Engine
 
             if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
             assignin('base', 'Vehicle', baseVehicle);
-            load_system('sm_car');
+            batch_sim.Engine.loadSmCarQuiet();
 
             sm_car_config_maneuver('sm_car', maneuver);
             nativeStopTime = str2double(get_param('sm_car', 'StopTime'));
@@ -293,9 +323,8 @@ classdef Engine
                 'SignalLogging', 'off', ...
                 'SaveOutput', 'on');
 
-            wState = warning('off', 'all');
-            cWarn = onCleanup(@() warning(wState));
-            rtp = Simulink.BlockDiagram.buildRapidAcceleratorTarget('sm_car');
+            cWarn = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
+            rtp   = Simulink.BlockDiagram.buildRapidAcceleratorTarget('sm_car');
             clear cWarn;
 
             buildTimeS = toc(t0);
@@ -325,7 +354,7 @@ classdef Engine
         end
 
         function records = runCompiledSerial(cfg, compiledIdx, targetDirs, records, monitor)
-            if ~bdIsLoaded('sm_car'), load_system('sm_car'); end
+            batch_sim.Engine.loadSmCarQuiet();
             for k = 1:numel(compiledIdx)
                 idx = compiledIdx(k);
                 if batch_sim.Monitor.hasStopNow(cfg.outputDir)
@@ -342,23 +371,12 @@ classdef Engine
                 runWorkDir = fullfile(cfg.outputDir, sprintf('.run_%03d', idx));
                 if ~isfolder(runWorkDir), mkdir(runWorkDir); end
 
-                tStart = tic;
-                tmr = timer('ExecutionMode', 'fixedSpacing', 'Period', 4.0, ...
-                    'TimerFcn', @(~,~) monitor.pollProgress(1, runSpec, runWorkDir, stopT, toc(tStart), 3.5));
-                cTmr = onCleanup(@() batch_sim.Engine.stopTimer(tmr));
-                start(tmr);
-
-                rec = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
+                cTmr = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
+                rec  = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
                 clear cTmr;
                 batch_sim.Engine.safeRmdir(runWorkDir);
 
-                records(idx) = batch_sim.Engine.finalizeRecord(rec, runSpec, monitor);
-                monitor.updateManifest(records);
-                monitor.updateMetrics(records, cfg.runs);
-
-                if strcmp(records(idx).status, 'ERROR') && ~cfg.continueOnError
-                    error('batch_sim:RunFailed', 'Run #%d (%s) failed: %s', idx, runSpec.tag, records(idx).errorMsg);
-                end
+                records = batch_sim.Engine.recordAndPersist(records, idx, rec, cfg, monitor);
             end
         end
 
@@ -367,7 +385,10 @@ classdef Engine
             if ~isfolder(queueDir), mkdir(queueDir); end
             cCleanQ = onCleanup(@() batch_sim.Engine.safeRmdir(queueDir));
 
-            save(fullfile(queueDir, 'batch_jobs.mat'), 'cfg', 'compiledIdx', 'targetDirs');
+            workerPath = path;
+            workerVars = batch_sim.Engine.captureWorkerWorkspace();
+            save(fullfile(queueDir, 'batch_jobs.mat'), ...
+                'cfg', 'compiledIdx', 'targetDirs', 'workerPath', 'workerVars');
 
             nWorkers = min(cfg.workers, numel(compiledIdx));
             monitor.log('[parallel] Spawning %d headless worker process(es) for %d compiled run(s)...', ...
@@ -378,10 +399,10 @@ classdef Engine
                 procs{w} = batch_sim.Engine.spawnWorker(queueDir, w);
             end
 
-            doneSet  = false(numel(cfg.runs), 1);
-            respawns = 0;
+            doneSet     = false(numel(cfg.runs), 1);
+            respawns    = 0;
             maxRespawns = nWorkers * 2;
-            cKill = onCleanup(@() batch_sim.Engine.cleanupWorkers(procs));
+            cKill       = onCleanup(@() batch_sim.Engine.cleanupWorkers(procs));
 
             while true
                 % 1. Harvest newly completed run results
@@ -391,19 +412,12 @@ classdef Engine
                     resFile = fullfile(queueDir, sprintf('result_%03d.mat', idx));
                     if isfile(resFile)
                         d = load(resFile);
-                        records(idx) = batch_sim.Engine.finalizeRecord(d.rec, cfg.runs(idx), monitor);
                         doneSet(idx) = true;
-                        monitor.updateManifest(records);
-                        monitor.updateMetrics(records, cfg.runs);
-                        if strcmp(records(idx).status, 'ERROR') && ~cfg.continueOnError
-                            batch_sim.Monitor.requestStopNow(cfg.outputDir);
-                            error('batch_sim:RunFailed', 'Run #%d (%s) failed: %s', ...
-                                idx, cfg.runs(idx).tag, records(idx).errorMsg);
-                        end
+                        records = batch_sim.Engine.recordAndPersist(records, idx, d.rec, cfg, monitor, true);
                     end
                 end
 
-                % 2. Poll active workers' progress.json & monitor crashes
+                % 2. Poll active workers' progress.json & handle unexpected exits
                 anyAlive = false;
                 for w = 1:nWorkers
                     alive = batch_sim.Engine.isWorkerAlive(procs{w});
@@ -419,7 +433,6 @@ classdef Engine
                             end
                         end
                     elseif isfile(activeFile)
-                        % Worker exited while holding an active run without writing result
                         try
                             a = jsondecode(fileread(activeFile));
                             idx = a.runIndex;
@@ -427,21 +440,17 @@ classdef Engine
                                 wLog = fullfile(queueDir, sprintf('worker_%d.log', w));
                                 logTxt = '';
                                 if isfile(wLog), logTxt = fileread(wLog); end
-                                rec = batch_sim.Engine.makeErrorRecord(cfg.runs(idx), ...
+                                rec = batch_sim.Engine.newRecord(cfg.runs(idx), 'ERROR', ...
                                     sprintf('Worker W%d terminated unexpectedly.', w), logTxt);
-                                records(idx) = batch_sim.Engine.finalizeRecord(rec, cfg.runs(idx), monitor);
                                 doneSet(idx) = true;
-                                monitor.updateManifest(records);
-                                monitor.updateMetrics(records, cfg.runs);
+                                records = batch_sim.Engine.recordAndPersist(records, idx, rec, cfg, monitor, true);
                             end
                         catch
                         end
                         batch_sim.Engine.safeDelete(activeFile);
 
-                        % Respawn if unclaimed runs remain and continueOnError
                         if cfg.continueOnError && respawns < maxRespawns && ...
-                                ~batch_sim.Monitor.hasStopNow(cfg.outputDir) && ...
-                                any(~doneSet(compiledIdx))
+                                ~batch_sim.Monitor.hasStopNow(cfg.outputDir) && any(~doneSet(compiledIdx))
                             respawns = respawns + 1;
                             monitor.log('[parallel] Respawning worker W%d (attempt %d)...', w, respawns);
                             procs{w} = batch_sim.Engine.spawnWorker(queueDir, w);
@@ -456,24 +465,31 @@ classdef Engine
                 pause(0.5);
             end
 
+            % Allow workers a brief moment to finish haltIfHeadless and release log handles
+            for wWait = 1:30
+                if ~any(cellfun(@(p) batch_sim.Engine.isWorkerAlive(p), procs))
+                    break;
+                end
+                pause(0.1);
+            end
+
             % Mark any remaining unstarted runs
             stopFlagActive = batch_sim.Monitor.hasStopNow(cfg.outputDir);
             for k = 1:numel(compiledIdx)
                 idx = compiledIdx(k);
-                if ~doneSet(idx)
-                    resFile = fullfile(queueDir, sprintf('result_%03d.mat', idx));
-                    if isfile(resFile)
-                        d = load(resFile);
-                        records(idx) = batch_sim.Engine.finalizeRecord(d.rec, cfg.runs(idx), monitor);
-                    elseif stopFlagActive
-                        records(idx).status = 'STOPPED';
-                        records(idx).metrics.stopReason = 'stop_now';
-                    else
-                        wLogTxt = batch_sim.Engine.collectWorkerLogs(queueDir, nWorkers);
-                        rec = batch_sim.Engine.makeErrorRecord(cfg.runs(idx), ...
-                            'Worker pool exited before completing run.', wLogTxt);
-                        records(idx) = batch_sim.Engine.finalizeRecord(rec, cfg.runs(idx), monitor);
-                    end
+                if doneSet(idx), continue; end
+                resFile = fullfile(queueDir, sprintf('result_%03d.mat', idx));
+                if isfile(resFile)
+                    d = load(resFile);
+                    records(idx) = batch_sim.Engine.finalizeRecord(d.rec, cfg.runs(idx), monitor);
+                elseif stopFlagActive
+                    records(idx).status = 'STOPPED';
+                    records(idx).metrics.stopReason = 'stop_now';
+                else
+                    wLogTxt = batch_sim.Engine.collectWorkerLogs(queueDir, nWorkers);
+                    rec = batch_sim.Engine.newRecord(cfg.runs(idx), 'ERROR', ...
+                        'Worker pool exited before completing run.', wLogTxt);
+                    records(idx) = batch_sim.Engine.finalizeRecord(rec, cfg.runs(idx), monitor);
                 end
             end
             monitor.updateManifest(records);
@@ -481,23 +497,12 @@ classdef Engine
         end
 
         function rec = executeCompiledRun(runSpec, targetDir, targetMeta, cfg, runWorkDir)
-            t0 = tic;
-            rec = struct( ...
-                'runIndex',  runSpec.index, ...
-                'tag',       runSpec.tag, ...
-                'maneuver',  runSpec.maneuver, ...
-                'status',    'OK', ...
-                'wallTimeS', NaN, ...
-                'metrics',   batch_sim.Outputs.emptyMetrics(), ...
-                'matFile',   '', ...
-                'matBytes',  0, ...
-                'errorMsg',  '', ...
-                'errorReport', '');
-
+            t0      = tic;
+            rec     = batch_sim.Engine.newRecord(runSpec, 'OK');
             origDir = pwd;
             origFgc = Simulink.fileGenControl('getConfig');
-            wState  = warning('off', 'all');
-            cRest   = onCleanup(@() batch_sim.Engine.restoreRunEnv(origDir, origFgc, wState));
+            cWarn   = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
+            cRest   = onCleanup(@() batch_sim.Engine.restoreRunEnv(origDir, origFgc));
 
             try
                 Simulink.fileGenControl('set', 'CacheFolder', targetDir, ...
@@ -507,6 +512,7 @@ classdef Engine
                 stopT  = batch_sim.Engine.resolveStopTime(runSpec, targetMeta.nativeStopTime);
                 rtpRun = batch_sim.Params.applyToRtp(targetMeta.rtp, runSpec.params, targetMeta, 1);
 
+                lastwarn('');
                 simOut = sim('sm_car', ...
                     'SimulationMode', 'rapid', ...
                     'RapidAcceleratorUpToDateCheck', 'off', ...
@@ -516,6 +522,11 @@ classdef Engine
                     'SaveOutput', 'on', ...
                     'SignalLogging', 'off', ...
                     'SimscapeLogType', 'none');
+
+                [wMsg, ~] = lastwarn;
+                if contains(wMsg, 'Unable to tune', 'IgnoreCase', true)
+                    error('batch_sim:ParamNotTunable', 'Rapid Accelerator rejected tuned parameter: %s', wMsg);
+                end
 
                 meta = struct( ...
                     'stopTime',        stopT, ...
@@ -533,12 +544,16 @@ classdef Engine
                 rec.errorMsg    = ME.message;
                 rec.errorReport = getReport(ME, 'extended', 'hyperlinks', 'off');
             end
+            clear cWarn cRest;
         end
 
         function records = runNormalSerial(cfg, normalIdx, records, monitor)
-            baseVehicle = batch_sim.Engine.captureBaseVehicle();
-            origDir = pwd;
-            cRest   = onCleanup(@() batch_sim.Engine.restoreNormalEnv(origDir, baseVehicle));
+            baseVehicle   = batch_sim.Engine.captureBaseVehicle();
+            origDir       = pwd;
+            cRest         = onCleanup(@() batch_sim.Engine.restoreNormalEnv(origDir, baseVehicle));
+            lastManeuver  = '';
+            dirtyFromHook = false;
+            nativeStop    = 40.0;
 
             for k = 1:numel(normalIdx)
                 idx = normalIdx(k);
@@ -554,26 +569,29 @@ classdef Engine
                 if ~isfolder(runWorkDir), mkdir(runWorkDir); end
 
                 t0  = tic;
-                rec = struct('runIndex', idx, 'tag', runSpec.tag, 'maneuver', runSpec.maneuver, ...
-                    'status', 'OK', 'wallTimeS', NaN, 'metrics', batch_sim.Outputs.emptyMetrics(), ...
-                    'matFile', '', 'matBytes', 0, 'errorMsg', '', 'errorReport', '');
-
+                rec = batch_sim.Engine.newRecord(runSpec, 'OK');
                 try
-                    if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
-                    assignin('base', 'Vehicle', baseVehicle);
-                    load_system('sm_car');
-                    sm_car_config_maneuver('sm_car', runSpec.maneuver);
-                    nativeStop = str2double(get_param('sm_car', 'StopTime'));
-                    stopT      = batch_sim.Engine.resolveStopTime(runSpec, nativeStop);
+                    needsReload = ~bdIsLoaded('sm_car') || ~strcmpi(lastManeuver, runSpec.maneuver) || dirtyFromHook;
+                    if needsReload
+                        if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
+                        assignin('base', 'Vehicle', baseVehicle);
+                        batch_sim.Engine.loadSmCarQuiet();
+                        sm_car_config_maneuver('sm_car', runSpec.maneuver);
+                        nativeStop    = str2double(get_param('sm_car', 'StopTime'));
+                        lastManeuver  = runSpec.maneuver;
+                        dirtyFromHook = false;
+                    end
+                    stopT = batch_sim.Engine.resolveStopTime(runSpec, nativeStop);
 
                     batch_sim.Params.applyNormal('sm_car', runSpec.params, struct('Vehicle', baseVehicle), 1);
                     if ~isempty(runSpec.preSimHook)
                         feval(runSpec.preSimHook, 'sm_car', runSpec);
+                        dirtyFromHook = true;
                     end
 
                     cd(runWorkDir);
-                    wState = warning('off', 'all');
-                    cWarn  = onCleanup(@() warning(wState));
+                    cTmr  = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
+                    cWarn = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
                     simOut = sim('sm_car', ...
                         'SimulationMode', 'normal', ...
                         'StopTime', num2str(stopT, 12), ...
@@ -581,7 +599,7 @@ classdef Engine
                         'SaveOutput', 'on', ...
                         'SignalLogging', 'off', ...
                         'SimscapeLogType', 'none');
-                    clear cWarn;
+                    clear cWarn cTmr;
                     cd(origDir);
 
                     meta = struct( ...
@@ -595,6 +613,7 @@ classdef Engine
                     rec.wallTimeS = toc(t0);
                 catch ME
                     cd(origDir);
+                    dirtyFromHook   = true;
                     rec.status      = 'ERROR';
                     rec.wallTimeS   = toc(t0);
                     rec.errorMsg    = ME.message;
@@ -602,43 +621,30 @@ classdef Engine
                 end
 
                 batch_sim.Engine.safeRmdir(runWorkDir);
-                records(idx) = batch_sim.Engine.finalizeRecord(rec, runSpec, monitor);
-                monitor.updateManifest(records);
-                monitor.updateMetrics(records, cfg.runs);
+                records = batch_sim.Engine.recordAndPersist(records, idx, rec, cfg, monitor);
+            end
+        end
 
-                if strcmp(records(idx).status, 'ERROR') && ~cfg.continueOnError
-                    error('batch_sim:RunFailed', 'Run #%d (%s) failed: %s', idx, runSpec.tag, records(idx).errorMsg);
+        function records = recordAndPersist(records, idx, rawRec, cfg, monitor, stopPoolOnFail)
+            if nargin < 6, stopPoolOnFail = false; end
+            records(idx) = batch_sim.Engine.finalizeRecord(rawRec, cfg.runs(idx), monitor);
+            monitor.updateManifest(records);
+            monitor.updateMetrics(records, cfg.runs);
+            if strcmp(records(idx).status, 'ERROR') && ~cfg.continueOnError
+                if stopPoolOnFail
+                    batch_sim.Monitor.requestStopNow(cfg.outputDir);
                 end
+                error('batch_sim:RunFailed', 'Run #%d (%s) failed: %s', ...
+                    idx, cfg.runs(idx).tag, records(idx).errorMsg);
             end
-        end
-
-        function restoreRunEnv(origDir, origFgc, wState)
-            try warning(wState); catch, end
-            try cd(origDir); catch, end
-            try Simulink.fileGenControl('setConfig', 'config', origFgc); catch, end
-        end
-
-        function restoreNormalEnv(origDir, baseVehicle)
-            try cd(origDir); catch, end
-            try
-                if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
-            catch
-            end
-            try assignin('base', 'Vehicle', baseVehicle); catch, end
         end
 
         function rec = finalizeRecord(rawRec, runSpec, monitor)
-            rec = struct( ...
-                'runIndex',  rawRec.runIndex, ...
-                'tag',       rawRec.tag, ...
-                'maneuver',  rawRec.maneuver, ...
-                'status',    rawRec.status, ...
-                'wallTimeS', rawRec.wallTimeS, ...
-                'metrics',   rawRec.metrics, ...
-                'matFile',   rawRec.matFile, ...
-                'matBytes',  rawRec.matBytes, ...
-                'errorMsg',  rawRec.errorMsg, ...
-                'errorFile', '');
+            rec = batch_sim.Engine.newRecord(runSpec, rawRec.status, rawRec.errorMsg, '');
+            rec.wallTimeS = rawRec.wallTimeS;
+            rec.metrics   = rawRec.metrics;
+            rec.matFile   = rawRec.matFile;
+            rec.matBytes  = rawRec.matBytes;
 
             if strcmp(rec.status, 'OK')
                 monitor.log('[OK] #%02d %s | wall=%.1fs | t=%.2fs | dist=%.1fm | maxVx=%.2fm/s | stop=%s', ...
@@ -654,18 +660,26 @@ classdef Engine
             end
         end
 
-        function rec = makeErrorRecord(runSpec, errMsg, errReport)
-            rec = struct( ...
-                'runIndex',    runSpec.index, ...
-                'tag',         runSpec.tag, ...
-                'maneuver',    runSpec.maneuver, ...
-                'status',      'ERROR', ...
-                'wallTimeS',   NaN, ...
-                'metrics',     batch_sim.Outputs.emptyMetrics(), ...
-                'matFile',     '', ...
-                'matBytes',    0, ...
-                'errorMsg',    errMsg, ...
-                'errorReport', errReport);
+        function cTmr = startProgressTimer(monitor, workerId, runSpec, runWorkDir, stopT)
+            tStart = tic;
+            tmr = timer('ExecutionMode', 'fixedSpacing', 'Period', 4.0, ...
+                'TimerFcn', @(~,~) monitor.pollProgress(workerId, runSpec, runWorkDir, stopT, toc(tStart), 3.5));
+            cTmr = onCleanup(@() batch_sim.Engine.stopTimer(tmr));
+            start(tmr);
+        end
+
+        function restoreRunEnv(origDir, origFgc)
+            try cd(origDir); catch, end
+            try Simulink.fileGenControl('setConfig', 'config', origFgc); catch, end
+        end
+
+        function restoreNormalEnv(origDir, baseVehicle)
+            try cd(origDir); catch, end
+            try
+                if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
+            catch
+            end
+            try assignin('base', 'Vehicle', baseVehicle); catch, end
         end
 
         function proc = spawnWorker(queueDir, workerId)
@@ -704,24 +718,20 @@ classdef Engine
             if isempty(proc), return; end
             if proc.isWin
                 try alive = ~logical(proc.handle.HasExited); catch, end
-            else
-                if isfinite(proc.pid) && proc.pid > 0
-                    [st, ~] = system(sprintf('kill -0 %d 2>/dev/null', round(proc.pid)));
-                    alive = (st == 0);
-                end
+            elseif isfinite(proc.pid) && proc.pid > 0
+                [st, ~] = system(sprintf('kill -0 %d 2>/dev/null', round(proc.pid)));
+                alive = (st == 0);
             end
         end
 
         function cleanupWorkers(procs)
             for i = 1:numel(procs)
                 p = procs{i};
-                if isempty(p), continue; end
-                if batch_sim.Engine.isWorkerAlive(p)
-                    if p.isWin
-                        try p.handle.Kill(); catch, end
-                    else
-                        try system(sprintf('kill -TERM %d 2>/dev/null', round(p.pid))); catch, end
-                    end
+                if isempty(p) || ~batch_sim.Engine.isWorkerAlive(p), continue; end
+                if p.isWin
+                    try p.handle.Kill(); catch, end
+                else
+                    try system(sprintf('kill -TERM %d 2>/dev/null', round(p.pid))); catch, end
                 end
             end
         end
