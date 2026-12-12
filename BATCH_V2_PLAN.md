@@ -325,8 +325,39 @@ res = sm_car_batch(mc.configPath);
 - **Rapid Accelerator E2E (`WOT Braking`, 6 s, 3 workers, `metrics` mode):** Target `9bf60de8f869` built in `1316.9 s` (**29 tunable `bp_*` vars**); 3/3 OK (`base = 15.8937 m/s` matching Phase 1 `15.8941 m/s`, `heavy_320 = 13.7571 m/s`, `wet_mu02 = 11.0660 m/s`), live `progress.json` polling logged, zero `.mat` files, `metrics.csv` verified. Cache-hit `stop_now.flag` cleanly stopped at `t = 2.00 s / 20.0 s` (`stopReason = 'stop_now'`, `1.29 MB` SDI `.mat` flushed).
 - **Rapid Accelerator E2E (`CRG Balkans` `MFMbody` + OpenCRG + Closed-Loop, 4 s, 3 workers):** Target `4ab7ef8d3db9` built in `1397.9 s` (**all 30 tunable `bp_*` vars** including `bp_vGain`); 3/3 OK (`dry_base = 14.6814 m/s`, `wet_mu045 = 14.7318 m/s` zero-rebuild `MFMbody` friction, `camber_heavy = 12.4572 m/s` with `mass=310, camber_F=-3, vGain=0.75`). Cache-hit `stop_lap.flag` mid-lap check completed cleanly and saved `MFMbody` `OutBus` passed `sm_car_plot_data` with `r_l` and `r_eff`.
 
-### Ready for Phase 3
-- Both `WOT Braking` (`work/targets/9bf60de8f869/`) and `CRG Balkans` (`work/targets/4ab7ef8d3db9/`) compiled targets are warm in `work/targets/` for fast Phase 3 verification!
-- Remaining Phase 3 deliverables: `batch/+batch_sim/MonteCarlo.m`, `batch/run_headless.bat` (ASCII + CRLF), `batch/run_headless.sh` (Unix LF), `batch/ui.html`, and `batch/README.md` (with Phase 4 v1 vs. v2 benchmark summary).
+### Phase 2 Polish Commit (`cac4f3d`)
+- **`Outputs.m`:** Guarded `lapTime` against `< 5 s` start-line crossings on closed circuits (e.g., `CRG Balkans` spawning slightly behind `s = 0` where `nLap` ticks `0→1` at `t = 0.5 s`).
+- **`Monitor.m`:** Anchored live ETA to simulation-stepping wall time (eliminating `matlab_sim_host` startup skew) and rendered open-loop `10000` distance/lap sentinels as `--` / `0`.
+- **`Params.m` & `Engine.m`:** Replaced blanket `warning('off','all')` with targeted warning suppression (`quietSimWarnings`), leaving Rapid Accelerator `"Unable to tune"` warnings enabled and elevating them to hard errors if triggered during `sim()`.
+- **`Engine.m`:** Added fast worker bootstrap (`bootstrapWorker` reusing parent's `path` + minimal workspace vars instead of re-importing Excel in every worker), Normal-mode model reuse + live `progress.json` timer across consecutive same-maneuver runs, clean `slprj/` + `.slxc` wipe on `rebuild = true`, record/persist deduplication, and a brief graceful worker-exit drain before `.queue/` cleanup.
+
+### Phase 3 Handoff Notes (New Thread)
+
+#### Current Branch State (`batch-v2`)
+- **Phase 0, Phase 1, and Phase 2 are 100% COMPLETED, verified E2E, and pushed** on `batch-v2`.
+- **Warm Compiled Targets on `DESKTOP-DRAGOS`:** Both `WOT Braking` (`work/targets/9bf60de8f869/`) and `CRG Balkans` (`work/targets/4ab7ef8d3db9/`) are already compiled and cached under `work/targets/` for instant Phase 3 E2E testing.
+
+#### Deferred Phase 2 Fixes — Address in Phase 3
+1. **Expand `Engine.targetKeyHash` fingerprint (`batch/+batch_sim/Engine.m`):**
+   - Currently hashes `sm_car.slx`, `Body_Utilities.slx`, `Tire_MFMbody.slx`, and `sm_car_ARTTU_*.xlsx`.
+   - Extend to also fingerprint `DWPUSH.slx`, `Damper_Nonlinear.slx`, active `.tir` files, and maneuver/driver scripts under `Scripts_Data/Data_Maneuver/` and `Scripts_Data/Configure_Event/` so edits to tire files, linkage libraries, or trajectories auto-invalidate cached targets without requiring `'rebuild', true`.
+   - *Execution tip:* Run quick Phase 3 CLI/MonteCarlo smoke tests against the warm `9bf60de8f869` / `4ab7ef8d3db9` targets first, or apply the hash expansion before the final Phase 3/4 E2E benchmark run (since changing the hash triggers a one-time ~22 min rebuild per maneuver).
+2. **Dynamic active-variant binding in `Params.maskBindings` (`batch/+batch_sim/Params.m`):**
+   - Currently hardcodes `Achilles_DWishbone` linkage/spring/brake paths (`DoubleWishbone Pushrod`, `DoubleWishbone Pushrod NoSteer`, `Spring/Independent`, `PedalAbstract DiscDisc`).
+   - Replace hardcoded variant names with active-variant discovery (`get_param(..., 'LabelModeActiveChoice')` / `Simulink.findBlocks` for `Transform Toe Camber`, `Anti Roll Bar`, `Spring`, `Brakes`) so non-`DWishbone` suspension variants (e.g., decoupled/pullrod) bind runtime `bp_*` parameters automatically while remaining 100% identical for `Achilles_DWishbone`.
+
+#### Recommended Phase 3 Execution Order
+1. **`batch/+batch_sim/MonteCarlo.m`** (~200 LOC, register in `SSVT_FSAE.prj`) — Constrained Maximin LHS generator (`MonteCarlo.generate(maneuver, varargin)`) sampling across all 3 runtime parameter groups (chassis/aero, suspension/alignment, tire/env/driver) using `Params.specs()` bounds, outputting a v2 JSON config + ML-ready `design.csv`.
+2. **`batch/run_headless.bat`** (~110 LOC, **strict ASCII + CRLF**) & **`batch/run_headless.sh`** (~110 LOC, **strict Unix LF**) — Clean v2 CLI wrappers (`--config`, `--workers`, `--mode`, `--output-mode`, `--output-dir`, `--rebuild`, `--zip`, `--stop-now <dir>`, `--stop-lap <dir>`, `--help`) delegating to `sm_car_batch(...)` and `batch_sim.Monitor.requestStop*`.
+3. **`batch/ui.html`** (~480 LOC) — Zero-dependency browser config builder aligned to the v2 JSON schema (~10–12 top-level fields), dynamic parameter table covering all 27 `Params.specs()` entries (bounds, units, tooltips), sweep/run builder, and JSON import/export.
+4. **Deferred Phase 2 fixes** (`Params.maskBindings` dynamic active-variant discovery + `Engine.targetKeyHash` expanded fingerprint).
+5. **`batch/README.md`** (~150 lines) — Concise user + developer guide covering MATLAB API, CLI launchers, UI workflow, `apply_model_patches.m`, and Phase 4 v1 vs. v2 benchmark numbers (LOC, wall time, RAM, concurrency).
+6. **Phase 3 Exit Verification Gate:**
+   - `checkcode` 0 warnings across all `batch/*.m` and `batch/+batch_sim/*.m` files.
+   - Line-ending & encoding checks: strict ASCII + CRLF for `batch/run_headless.bat`, strict Unix LF for `batch/run_headless.sh`.
+   - End-to-end headless CLI run via `batch/run_headless.bat` from a UI-exported v2 JSON (plus `--stop-now` / `--stop-lap` flag verification).
+   - 8-run `MonteCarlo.generate('CRG Balkans', 'nSamples', 8, 'outputMode', 'metrics', ...)` LHS sweep across 3 workers verifying joined `design.csv` + `metrics.csv`.
+   - Register all new files in `SSVT_FSAE.prj`, verify `apply_model_patches(struct('verifyOnly', true))` 10/10 PASS, and keep `git status` clean (never `git add -A`; discard stray `Double_Lane_Change_trajectory_default.mat` touches).
+
 
 
