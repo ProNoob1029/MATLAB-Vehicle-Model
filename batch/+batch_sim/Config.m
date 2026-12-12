@@ -12,10 +12,13 @@ classdef Config
                 'workers',         batch_sim.Config.defaultWorkers(), ...
                 'mode',            'compiled', ...
                 'rebuild',         false, ...
+                'resume',          false, ...
                 'outputMode',      'full', ...
                 'signals',         {{}}, ...
                 'zipOutput',       false, ...
                 'continueOnError', true, ...
+                'stallTimeoutS',   300, ...
+                'runTimeoutS',     0, ...
                 'defaults',        struct('maneuver', char(maneuver), 'stopTime', [], 'params', struct()), ...
                 'runs',            {{}});
 
@@ -159,10 +162,13 @@ classdef Config
             cfg.workers         = max(1, round(double(batch_sim.Config.getField(raw, 'workers', batch_sim.Config.defaultWorkers()))));
             cfg.mode            = lower(strtrim(char(batch_sim.Config.getField(raw, 'mode', 'compiled'))));
             cfg.rebuild         = logical(batch_sim.Config.getField(raw, 'rebuild', false));
+            cfg.resume          = logical(batch_sim.Config.getField(raw, 'resume', false));
             cfg.outputMode      = lower(strtrim(char(batch_sim.Config.getField(raw, 'outputMode', 'full'))));
             cfg.signals         = batch_sim.Config.toCellStr(batch_sim.Config.getField(raw, 'signals', {}));
             cfg.zipOutput       = logical(batch_sim.Config.getField(raw, 'zipOutput', false));
             cfg.continueOnError = logical(batch_sim.Config.getField(raw, 'continueOnError', true));
+            cfg.stallTimeoutS   = max(0, double(batch_sim.Config.getField(raw, 'stallTimeoutS', 300)));
+            cfg.runTimeoutS     = max(0, double(batch_sim.Config.getField(raw, 'runTimeoutS', 0)));
 
             if ~any(strcmp(cfg.mode, {'compiled', 'normal'}))
                 error('batch_sim:InvalidMode', 'mode must be ''compiled'' or ''normal'' (got ''%s'').', cfg.mode);
@@ -282,12 +288,29 @@ classdef Config
         end
 
         function n = defaultWorkers()
-            %DEFAULTWORKERS Return N-1 cores (minimum 1) to keep OS responsive.
+            %DEFAULTWORKERS Return core- and RAM-bounded worker count (leaves 1 core & ~4 GB for OS).
+            nCores = 1;
             try
-                n = max(1, feature('numcores') - 1);
+                nCores = max(1, feature('numcores') - 1);
             catch
-                n = 1;
             end
+            nRam = nCores;
+            try
+                ramBytes = NaN;
+                if ispc
+                    [~, sys] = memory;
+                    ramBytes = double(sys.PhysicalMemory.Total);
+                elseif usejava('jvm')
+                    osBean = java.lang.management.ManagementFactory.getOperatingSystemMXBean();
+                    ramBytes = double(osBean.getTotalPhysicalMemorySize());
+                end
+                if isfinite(ramBytes) && ramBytes > 0
+                    ramGB = ramBytes / (1024^3);
+                    nRam  = max(1, floor((ramGB - 4.0) / 2.5));
+                end
+            catch
+            end
+            n = max(1, min(nCores, nRam));
         end
 
         function s = slug(txt, fallback)

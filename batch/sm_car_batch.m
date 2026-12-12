@@ -35,7 +35,7 @@ function res = sm_car_batch(input, varargin)
 
         statuses = {records.status};
         nOk   = sum(strcmp(statuses, 'OK'));
-        nErr  = sum(strcmp(statuses, 'ERROR'));
+        nErr  = sum(strcmp(statuses, 'ERROR') | strcmp(statuses, 'TIMEOUT'));
         nStop = sum(strcmp(statuses, 'STOPPED'));
         wallS = toc(tBatch);
 

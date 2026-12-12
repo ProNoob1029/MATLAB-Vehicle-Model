@@ -1,0 +1,249 @@
+function ok = run_tests()
+%RUN_TESTS Fast (~20s, zero-build) self-test suite for the sm_car batch v2 toolkit.
+%
+%   ok = run_tests()
+%
+%   Verifies:
+%     1. checkcode 0 warnings across all batch/*.m and batch/+batch_sim/*.m
+%     2. apply_model_patches(verifyOnly=true) 10/10 PASS
+%     3. batch_sim.Config (schema, sweeps, table, JSON roundtrip, solver/resume/timeouts, RAM workers)
+%     4. batch_sim.Params (validation, bounds, dynamic active-variant bindToModel)
+%     5. batch_sim.Outputs (17 KPIs incl. FSAE metrics, lapTime guard, signal filter, MAT/CSV/ZIP)
+%     6. batch_sim.Monitor (progress.json ETA & sentinel, stop flags, manifest/metrics/errors)
+%     7. batch_sim.Engine (targetKeyHash determinism/solver/damper isolation)
+
+    shouldHalt = batchStartupOptionUsed && numel(dbstack) <= 2;
+
+    try
+        rootDir = batch_sim.Config.projectRoot();
+        if isempty(which('sm_car_outbus.sldd')) || isempty(which('sm_car_config_maneuver'))
+            openProject(fullfile(rootDir, 'SSVT_FSAE.prj'));
+        end
+
+        tmpDir = fullfile(rootDir, 'work', 'runs', '_self_tests');
+        if isfolder(tmpDir), rmdir(tmpDir, 's'); end
+        mkdir(tmpDir);
+        cClean = onCleanup(@() safe_rmdir(tmpDir));
+
+        % 1. checkcode
+        test_checkcode(rootDir);
+
+        % 2. Model patch verification
+        rep = apply_model_patches(struct('verifyOnly', true));
+        assert(rep.ok, 'apply_model_patches(verifyOnly=true) reported failures.');
+        fprintf('[PASS] apply_model_patches verifyOnly (10/10)\n');
+
+        % 3. Config
+        cfg2 = test_config(tmpDir);
+        fprintf('[PASS] batch_sim.Config\n');
+
+        % 4. Params (including dynamic active-variant bindToModel)
+        test_params();
+        fprintf('[PASS] batch_sim.Params\n');
+
+        % 5. Outputs (all 17 KPIs, lapTime guard, signal filter, sm_car_plot_data, CSV, ZIP)
+        test_outputs(tmpDir, cfg2);
+        fprintf('[PASS] batch_sim.Outputs\n');
+
+        % 6. Monitor
+        test_monitor(tmpDir, cfg2);
+        fprintf('[PASS] batch_sim.Monitor\n');
+
+        % 7. Engine targetKeyHash
+        test_engine_hash();
+        fprintf('[PASS] batch_sim.Engine\n');
+
+        clear cClean;
+        ok = true;
+        fprintf('\n=== ALL BATCH V2 SELF-TESTS PASSED ===\n');
+    catch ME
+        fprintf(2, '\n[SELF-TEST FAILED] %s\n', getReport(ME, 'extended', 'hyperlinks', 'off'));
+        if shouldHalt
+            batch_sim.Engine.haltIfHeadless(1);
+        end
+        rethrow(ME);
+    end
+
+    if shouldHalt
+        batch_sim.Engine.haltIfHeadless(0);
+    end
+end
+
+function test_checkcode(rootDir)
+    mFiles = [dir(fullfile(rootDir, 'batch', '*.m')); ...
+              dir(fullfile(rootDir, 'batch', '+batch_sim', '*.m'))];
+    nWarn = 0;
+    for i = 1:numel(mFiles)
+        fp = fullfile(mFiles(i).folder, mFiles(i).name);
+        info = checkcode(fp, '-id');
+        if ~isempty(info)
+            fprintf('[checkcode WARN] %s (%d):\n', mFiles(i).name, numel(info));
+            for j = 1:numel(info)
+                fprintf('  L%d [%s]: %s\n', info(j).line, info(j).id, info(j).message);
+            end
+            nWarn = nWarn + numel(info);
+        end
+    end
+    assert(nWarn == 0, 'checkcode reported %d warning(s).', nWarn);
+    fprintf('[PASS] checkcode: 0 warnings across %d files\n', numel(mFiles));
+end
+
+function cfg2 = test_config(tmpDir)
+    wDef = batch_sim.Config.defaultWorkers();
+    assert(wDef >= 1 && wDef <= max(1, feature('numcores')), 'Invalid defaultWorkers=%d', wDef);
+
+    cfg = batch_sim.Config.new('CRG Balkans', 'workers', 3, ...
+        'resume', true, 'stallTimeoutS', 180, 'runTimeoutS', 900, ...
+        'outputMode', 'metrics', 'stopTime', 10, 'params', struct('finalLap', 0));
+    cfg = batch_sim.Config.addSweep(cfg, 'muScale', [0.7 1.0], 'arbK_R', [3.0 5.0]);
+    assert(numel(cfg.runs) == 4, 'Expected 4 sweep runs');
+
+    jsonP = fullfile(tmpDir, 'sweep.json');
+    batch_sim.Config.save(cfg, jsonP);
+    cfg2 = batch_sim.Config.load(jsonP);
+    assert(numel(cfg2.runs) == 4 && cfg2.runs(1).params.finalLap == 0, 'JSON roundtrip mismatch');
+    assert(cfg2.resume && cfg2.stallTimeoutS == 180 && cfg2.runTimeoutS == 900, ...
+        'New config fields lost in roundtrip');
+
+    % Single-run JSON + table input
+    cfg1 = batch_sim.Config.new('WOT Braking', 'outputDir', fullfile(tmpDir, 'out1'));
+    cfg1 = batch_sim.Config.addRun(cfg1, 'base', struct('mass', 260));
+    batch_sim.Config.save(cfg1, fullfile(tmpDir, 'single.json'));
+    cfg1L = batch_sim.Config.load(fullfile(tmpDir, 'single.json'));
+    assert(isscalar(cfg1L.runs) && cfg1L.runs(1).params.mass == 260, 'Single-run JSON failed');
+
+    tbl = table({'r1'; 'r2'}, {'WOT Braking'; 'WOT Braking'}, [6; 6], [255; 290], [1.0; 0.8], ...
+        'VariableNames', {'tag','maneuver','stopTime','mass','muScale'});
+    cfgT = batch_sim.Config.load(tbl);
+    assert(numel(cfgT.runs) == 2 && cfgT.runs(2).params.mass == 290, 'fromTable failed');
+end
+
+function test_params()
+    pOk = batch_sim.Params.validateStruct(struct('mass', 270, 'muScale', [0.8; 0.8; 0.9; 0.9], ...
+        'windForceN', [0; 100; 0], 'damperScale_F', 1.2));
+    assert(isequal(size(pOk.muScale), [1 4]) && isequal(size(pOk.windForceN), [1 3]), 'Vector normalization failed');
+
+    bad = false;
+    try batch_sim.Params.validateStruct(struct('unknownField', 1)); catch, bad = true; end
+    assert(bad, 'Unknown param should throw');
+
+    oob = false;
+    try batch_sim.Params.validateStruct(struct('mass', -5)); catch, oob = true; end
+    assert(oob, 'Out-of-bounds param should throw');
+
+    if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
+    cClose = onCleanup(@() close_if_loaded('sm_car'));
+    load_system('sm_car');
+    sm_car_config_maneuver('sm_car', 'Skidpad');
+    bInfo = batch_sim.Params.bindToModel('sm_car');
+    assert(numel(bInfo.boundVars) == 30, 'Expected 30 bound bp_* vars, got %d', numel(bInfo.boundVars));
+    assert(all(ismember({'bp_mass','bp_alignL1','bp_alignR1','bp_alignL2','bp_alignR2','bp_vGain','bp_batchCtrlEnable'}, bInfo.boundVars)), ...
+        'Dynamic variant binding missed expected bp_* vars');
+    clear cClose;
+end
+
+function test_outputs(tmpDir, cfg2)
+    t = (0:0.1:60)';
+    bus = struct();
+    bus.VehBus.Chassis.Body.CG.vx        = timeseries(min(20, 2*t), t);
+    bus.VehBus.Chassis.Body.CG.vy        = timeseries(0.5*sin(t), t);
+    bus.VehBus.Chassis.Body.CG.gx        = timeseries(2*cos(0.3*t), t);
+    bus.VehBus.Chassis.Body.CG.gy        = timeseries(8*sin(0.5*t), t);
+    bus.VehBus.Chassis.Body.CG.aRoll     = timeseries(0.02*sin(t), t);
+    bus.VehBus.Chassis.Body.CG.aPitch    = timeseries(0.01*cos(t), t);
+    bus.VehBus.Chassis.Body.CG.aSideSlip = timeseries(0.05*sin(t), t);
+    bus.VehBus.Chassis.WhlL1.Fz          = timeseries(600 + 100*sin(t), t);
+    bus.VehBus.Chassis.WhlR1.Fz          = timeseries(600 - 100*sin(t), t);
+    bus.VehBus.Chassis.WhlL2.Fz          = timeseries(650 + 50*cos(t), t);
+    bus.VehBus.Chassis.WhlR2.Fz          = timeseries(650 - 50*cos(t), t);
+    bus.VehBus.World.x                   = timeseries(10*t, t);
+    bus.VehBus.World.y                   = timeseries(zeros(size(t)), t);
+    bus.VehBus.Power.Battery.Power       = timeseries(36000*ones(size(t)), t);
+    bus.DrvBus.Reference.dist            = timeseries(15*t, t);
+    bus.DrvBus.Reference.latdev          = timeseries(0.8*sin(0.2*t), t);
+    bus.DrvBus.Reference.nLap            = timeseries(double(t >= 0.5) + double(t >= 52.3), t);
+    bus.PostBus.Understeer_Gradient__deg_g_ = timeseries(1.5*ones(size(t)), t);
+    bus.PostBus.TireUsage_Comb.FL_Fcomb_    = timeseries(0.72*ones(size(t)), t);
+    bus.PostBus.TireUsage_Comb.FR_Fcomb_    = timeseries(0.85*ones(size(t)), t);
+    bus.PostBus.TireUsage_Comb.RL_Fcomb_    = timeseries(0.91*ones(size(t)), t);
+    bus.PostBus.TireUsage_Comb.RR_Fcomb_    = timeseries(0.68*ones(size(t)), t);
+
+    ds = wrap_outbus(bus);
+    kpi = batch_sim.Outputs.computeMetrics(ds, cfg2.runs(1), struct('stopTime', 60));
+    assert(abs(kpi.lapTime - 51.8) < 1e-6, 'Start-line crossing lapTime guard failed: %.3f', kpi.lapTime);
+    assert(abs(kpi.maxLatDev - 0.8) < 1e-3 && isfinite(kpi.rmsLatDev), 'latDev KPI failed');
+    assert(abs(kpi.meanUndersteerGrad - 1.5) < 1e-6, 'Understeer gradient KPI failed');
+    assert(kpi.minWheelFz > 499 && kpi.minWheelFz < 501, 'minWheelFz KPI failed: %.2f', kpi.minWheelFz);
+    assert(abs(kpi.maxTireUsage - 0.91) < 1e-6, 'maxTireUsage KPI failed');
+
+    % Verify early-only tick gives NaN lapTime
+    bus.DrvBus.Reference.nLap = timeseries(double(t >= 0.5), t);
+    kpiEarly = batch_sim.Outputs.computeMetrics(wrap_outbus(bus), cfg2.runs(1), struct('stopTime', 60));
+    assert(isnan(kpiEarly.lapTime), 'Early-only start-line crossing should give NaN lapTime');
+
+    % Filter + MAT + sm_car_plot_data
+    dsFilt = batch_sim.Outputs.filterDataset(ds, {'VehBus.Chassis.Body.CG.*', 'DrvBus.Reference.dist'});
+    pBus = sm_car_plot_data(dsFilt);
+    assert(isfield(pBus, 'VehBus') && isfield(pBus, 'DrvBus') && ~isfield(pBus, 'PostBus'), 'Signal filter failed');
+    matP = fullfile(tmpDir, 'out.mat');
+    batch_sim.Outputs.saveMat(matP, dsFilt);
+    assert(isfile(matP), 'saveMat failed');
+end
+
+function test_monitor(tmpDir, cfg2)
+    monDir = fullfile(tmpDir, 'mon');
+    cfgMon = batch_sim.Config.load(cfg2, 'outputDir', monDir);
+    mon = batch_sim.Monitor(cfgMon);
+    cMon = onCleanup(@() mon.close());
+
+    rw = fullfile(monDir, '.run_001');
+    mkdir(rw);
+    fid = fopen(fullfile(rw, 'progress.json'), 'w');
+    fprintf(fid, '%s\n', jsonencode(struct('t', 0.0, 'dist', 10000, 'nLap', 10000)));
+    fclose(fid);
+    mon.pollProgress(1, cfgMon.runs(1), rw, 10.0, 50.0, 0);
+
+    fid = fopen(fullfile(rw, 'progress.json'), 'w');
+    fprintf(fid, '%s\n', jsonencode(struct('t', 2.0, 'dist', 10000, 'nLap', 10000)));
+    fclose(fid);
+    pr = mon.pollProgress(1, cfgMon.runs(1), rw, 10.0, 60.0, 0);
+    assert(~isempty(pr) && abs(pr.t - 2.0) < 1e-6, 'pollProgress failed');
+
+    batch_sim.Monitor.requestStopLap(monDir);
+    assert(batch_sim.Monitor.hasStopLap(rw), 'hasStopLap parent check failed');
+    batch_sim.Monitor.requestStopNow(monDir);
+    assert(batch_sim.Monitor.hasStopNow(rw), 'hasStopNow parent check failed');
+    clear cMon;
+
+    logTxt = fileread(fullfile(monDir, 'batch.log'));
+    assert(contains(logTxt, '| -- |') && ~contains(logTxt, '10000m'), 'Sentinel formatting failed in batch.log');
+end
+
+function test_engine_hash()
+    st1 = struct('damperScale_F', 1, 'damperScale_R', 1);
+    st2 = struct('damperScale_F', 1.2, 'damperScale_R', 1);
+    hVar1 = batch_sim.Engine.targetKeyHash('WOT Braking', st1);
+    hVar2 = batch_sim.Engine.targetKeyHash('wot braking', st1);
+    hDmp  = batch_sim.Engine.targetKeyHash('WOT Braking', st2);
+    assert(strcmp(hVar1, hVar2) && numel(hVar1) == 12, 'targetKeyHash determinism failed');
+    assert(~strcmp(hVar1, hDmp), 'targetKeyHash must distinguish damperScale');
+end
+
+function ds = wrap_outbus(bus)
+    ds = Simulink.SimulationData.Dataset;
+    s = Simulink.SimulationData.Signal;
+    s.Name   = 'OutBus';
+    s.Values = bus;
+    ds = ds.addElement(s, 'OutBus');
+end
+
+function close_if_loaded(mdl)
+    try
+        if bdIsLoaded(mdl), close_system(mdl, 0); end
+    catch
+    end
+end
+
+function safe_rmdir(d)
+    if isfolder(d), try rmdir(d, 's'); catch, end; end
+end

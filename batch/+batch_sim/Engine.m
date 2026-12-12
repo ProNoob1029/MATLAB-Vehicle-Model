@@ -6,11 +6,16 @@ classdef Engine
         function records = runBatch(cfg, monitor)
             %RUNBATCH Execute all runs in a normalized v2 config.
             records = arrayfun(@(r) batch_sim.Engine.newRecord(r, 'PENDING'), cfg.runs(:));
+
+            if cfg.resume
+                records = batch_sim.Engine.loadResumedRecords(cfg, records, monitor);
+            end
             monitor.updateManifest(records);
 
+            pending     = arrayfun(@(r) ~strcmp(r.status, 'OK'), records);
             isNormal    = arrayfun(@(r) strcmp(cfg.mode, 'normal') || ~isempty(r.preSimHook), cfg.runs(:));
-            compiledIdx = find(~isNormal)';
-            normalIdx   = find(isNormal)';
+            compiledIdx = find(pending & ~isNormal)';
+            normalIdx   = find(pending &  isNormal)';
 
             if ~isempty(compiledIdx)
                 targetMap = batch_sim.Engine.prepareTargets(cfg, compiledIdx, monitor);
@@ -235,6 +240,76 @@ classdef Engine
             cWarn = onCleanup(@() cellfun(@warning, prev));
         end
 
+        function records = loadResumedRecords(cfg, records, monitor)
+            %LOADRESUMEDRECORDS Restore previously completed OK runs when cfg.resume is true.
+            for fl = {'stop_now.flag', 'stop_lap.flag'}
+                fp = fullfile(cfg.outputDir, fl{1});
+                if isfile(fp)
+                    batch_sim.Engine.safeDelete(fp);
+                    monitor.log('[resume] Cleared stale %s', fl{1});
+                end
+            end
+            if ~isfile(monitor.manifestPath), return; end
+            try
+                manTbl = readtable(monitor.manifestPath, 'TextType', 'string');
+            catch
+                return;
+            end
+            metTbl = table();
+            if isfile(monitor.metricsPath)
+                try metTbl = readtable(monitor.metricsPath, 'TextType', 'string'); catch, end
+            end
+
+            nResumed = 0;
+            kpiNames = fieldnames(batch_sim.Outputs.emptyMetrics());
+            for i = 1:numel(records)
+                match = find(manTbl.tag == string(records(i).tag) & ...
+                             manTbl.maneuver == string(records(i).maneuver) & ...
+                             manTbl.status == "OK", 1, 'last');
+                if isempty(match), continue; end
+
+                matF = '';
+                if any(strcmp(manTbl.Properties.VariableNames, 'matFile'))
+                    matF = strtrim(char(manTbl.matFile(match)));
+                end
+                if strcmp(cfg.outputMode, 'full') && (isempty(matF) || ~isfile(matF))
+                    continue; % Re-run if required .mat artifact is missing
+                end
+
+                records(i).status    = 'OK';
+                records(i).wallTimeS = double(manTbl.wallTimeS(match));
+                records(i).matFile   = matF;
+                if ~isempty(matF) && isfile(matF)
+                    d = dir(matF);
+                    if ~isempty(d), records(i).matBytes = d(1).bytes; end
+                end
+                if ~isempty(metTbl)
+                    mIdx = find(metTbl.tag == string(records(i).tag) & ...
+                                metTbl.maneuver == string(records(i).maneuver), 1, 'last');
+                    if ~isempty(mIdx)
+                        mVars = metTbl.Properties.VariableNames;
+                        for j = 1:numel(kpiNames)
+                            kn = kpiNames{j};
+                            if ~any(strcmp(mVars, kn)), continue; end
+                            val = metTbl.(kn)(mIdx);
+                            if strcmp(kn, 'completed')
+                                records(i).metrics.(kn) = logical(val);
+                            elseif strcmp(kn, 'stopReason')
+                                records(i).metrics.(kn) = char(string(val));
+                            else
+                                records(i).metrics.(kn) = double(val);
+                            end
+                        end
+                    end
+                end
+                nResumed = nResumed + 1;
+            end
+            if nResumed > 0
+                monitor.log('[resume] Restored %d/%d previously completed run(s); %d remaining.', ...
+                    nResumed, numel(records), numel(records) - nResumed);
+            end
+        end
+
         function targetDirs = prepareTargets(cfg, compiledIdx, monitor)
             targetsRoot = fullfile(batch_sim.Config.projectRoot(), 'work', 'targets');
             if ~isfolder(targetsRoot), mkdir(targetsRoot); end
@@ -320,6 +395,7 @@ classdef Engine
             set_param('sm_car', ...
                 'SimCompilerOptimization', 'on', ...
                 'SimscapeLogType', 'none', ...
+                'SimMechanicsOpenEditorOnUpdate', 'off', ...
                 'SignalLogging', 'off', ...
                 'SaveOutput', 'on');
 
@@ -396,13 +472,17 @@ classdef Engine
 
             procs = cell(1, nWorkers);
             for w = 1:nWorkers
+                if w > 1, pause(2.0); end % Stagger JVM/Simulink boot to reduce I/O contention
                 procs{w} = batch_sim.Engine.spawnWorker(queueDir, w);
             end
 
-            doneSet     = false(numel(cfg.runs), 1);
-            respawns    = 0;
-            maxRespawns = nWorkers * 2;
-            cKill       = onCleanup(@() batch_sim.Engine.cleanupWorkers(procs));
+            doneSet       = false(numel(cfg.runs), 1);
+            respawns      = 0;
+            maxRespawns   = nWorkers * 2;
+            wLastRunIdx   = zeros(1, nWorkers);
+            wLastProgT    = nan(1, nWorkers);
+            wLastProgWall = nan(1, nWorkers);
+            cKill         = onCleanup(@() batch_sim.Engine.cleanupWorkers(procs));
 
             while true
                 % 1. Harvest newly completed run results
@@ -417,8 +497,9 @@ classdef Engine
                     end
                 end
 
-                % 2. Poll active workers' progress.json & handle unexpected exits
+                % 2. Poll active workers' progress.json, enforce stall/run timeouts & handle exits
                 anyAlive = false;
+                nowUtc   = posixtime(datetime('now', 'TimeZone', 'UTC'));
                 for w = 1:nWorkers
                     alive = batch_sim.Engine.isWorkerAlive(procs{w});
                     activeFile = fullfile(queueDir, sprintf('active_W%d.json', w));
@@ -426,9 +507,50 @@ classdef Engine
                         anyAlive = true;
                         if isfile(activeFile)
                             try
-                                a = jsondecode(fileread(activeFile));
-                                wallEl = posixtime(datetime('now', 'TimeZone', 'UTC')) - double(a.startedAt);
-                                monitor.pollProgress(w, cfg.runs(a.runIndex), a.runWorkDir, a.stopTime, wallEl, 4.0);
+                                a      = jsondecode(fileread(activeFile));
+                                wallEl = nowUtc - double(a.startedAt);
+                                if wLastRunIdx(w) ~= a.runIndex
+                                    wLastRunIdx(w)   = a.runIndex;
+                                    wLastProgT(w)    = NaN;
+                                    wLastProgWall(w) = nowUtc;
+                                end
+                                prog = monitor.pollProgress(w, cfg.runs(a.runIndex), a.runWorkDir, a.stopTime, wallEl, 4.0);
+                                if ~isempty(prog) && (isnan(wLastProgT(w)) || prog.t > wLastProgT(w) + 1e-4)
+                                    wLastProgT(w)    = prog.t;
+                                    wLastProgWall(w) = nowUtc;
+                                end
+
+                                % Check hard wall timeout or simulation stall timeout
+                                hitRunCap = cfg.runTimeoutS > 0 && wallEl > cfg.runTimeoutS;
+                                hitStall  = cfg.stallTimeoutS > 0 && isfinite(wLastProgT(w)) && ...
+                                            (nowUtc - wLastProgWall(w)) > cfg.stallTimeoutS;
+                                if (hitRunCap || hitStall) && ~doneSet(a.runIndex)
+                                    if hitStall
+                                        reasonMsg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', ...
+                                            w, wLastProgT(w), cfg.stallTimeoutS);
+                                    else
+                                        reasonMsg = sprintf('Worker W%d exceeded runTimeoutS (%.0fs).', ...
+                                            w, cfg.runTimeoutS);
+                                    end
+                                    batch_sim.Engine.killWorker(procs{w});
+                                    batch_sim.Engine.safeDelete(activeFile);
+                                    wLog = fullfile(queueDir, sprintf('worker_%d.log', w));
+                                    logTxt = '';
+                                    if isfile(wLog), logTxt = fileread(wLog); end
+                                    rec = batch_sim.Engine.newRecord(cfg.runs(a.runIndex), 'TIMEOUT', ...
+                                        reasonMsg, sprintf('%s\n\n%s', reasonMsg, logTxt));
+                                    rec.wallTimeS          = wallEl;
+                                    rec.metrics.stopReason = 'timeout';
+                                    doneSet(a.runIndex)    = true;
+                                    wLastRunIdx(w)         = 0;
+                                    records = batch_sim.Engine.recordAndPersist(records, a.runIndex, rec, cfg, monitor, true);
+                                    if cfg.continueOnError && respawns < maxRespawns && ...
+                                            ~batch_sim.Monitor.hasStopNow(cfg.outputDir) && any(~doneSet(compiledIdx))
+                                        respawns = respawns + 1;
+                                        monitor.log('[parallel] Respawning worker W%d after timeout (attempt %d)...', w, respawns);
+                                        procs{w} = batch_sim.Engine.spawnWorker(queueDir, w);
+                                    end
+                                end
                             catch
                             end
                         end
@@ -577,6 +699,7 @@ classdef Engine
                         assignin('base', 'Vehicle', baseVehicle);
                         batch_sim.Engine.loadSmCarQuiet();
                         sm_car_config_maneuver('sm_car', runSpec.maneuver);
+                        set_param('sm_car', 'SimMechanicsOpenEditorOnUpdate', 'off');
                         nativeStop    = str2double(get_param('sm_car', 'StopTime'));
                         lastManeuver  = runSpec.maneuver;
                         dirtyFromHook = false;
@@ -590,15 +713,17 @@ classdef Engine
                     end
 
                     cd(runWorkDir);
-                    cTmr  = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
-                    cWarn = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
+                    cTmr   = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
+                    wState = warning('off', 'all');
+                    cWarn  = onCleanup(@() warning(wState));
                     simOut = sim('sm_car', ...
                         'SimulationMode', 'normal', ...
                         'StopTime', num2str(stopT, 12), ...
                         'ReturnWorkspaceOutputs', 'on', ...
                         'SaveOutput', 'on', ...
                         'SignalLogging', 'off', ...
-                        'SimscapeLogType', 'none');
+                        'SimscapeLogType', 'none', ...
+                        'SimMechanicsOpenEditorOnUpdate', 'off');
                     clear cWarn cTmr;
                     cd(origDir);
 
@@ -630,7 +755,7 @@ classdef Engine
             records(idx) = batch_sim.Engine.finalizeRecord(rawRec, cfg.runs(idx), monitor);
             monitor.updateManifest(records);
             monitor.updateMetrics(records, cfg.runs);
-            if strcmp(records(idx).status, 'ERROR') && ~cfg.continueOnError
+            if any(strcmp(records(idx).status, {'ERROR', 'TIMEOUT'})) && ~cfg.continueOnError
                 if stopPoolOnFail
                     batch_sim.Monitor.requestStopNow(cfg.outputDir);
                 end
@@ -724,15 +849,18 @@ classdef Engine
             end
         end
 
+        function killWorker(p)
+            if isempty(p) || ~batch_sim.Engine.isWorkerAlive(p), return; end
+            if p.isWin
+                try p.handle.Kill(); catch, end
+            else
+                try system(sprintf('kill -TERM %d 2>/dev/null', round(p.pid))); catch, end
+            end
+        end
+
         function cleanupWorkers(procs)
             for i = 1:numel(procs)
-                p = procs{i};
-                if isempty(p) || ~batch_sim.Engine.isWorkerAlive(p), continue; end
-                if p.isWin
-                    try p.handle.Kill(); catch, end
-                else
-                    try system(sprintf('kill -TERM %d 2>/dev/null', round(p.pid))); catch, end
-                end
+                batch_sim.Engine.killWorker(procs{i});
             end
         end
 
