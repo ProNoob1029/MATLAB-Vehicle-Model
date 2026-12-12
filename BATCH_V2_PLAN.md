@@ -14,14 +14,14 @@ The v1 toolkit grew organically to **~10,250 LOC across 22 files** because `sm_c
 
 ### Core Targets
 1. **Maximum compiled-simulation throughput (`Default` controller):**
-   - Attack multi-core RAM ceiling (Phase 0 spike testing standalone `rsim.tlc` executables at ~0.1–0.3 GB/process to saturate all 4 cores on 16 GB RAM without `parpool`).
-   - Attack per-run wall time (MSVC `/O2` optimization, minimal output logging in `metrics` mode).
+   - Bounded multi-process Rapid Accelerator (`raccel.tlc`) workers with RAM-aware concurrency (`Config.defaultWorkers()`, defaulting to `3` on 4c/16 GB machines) and `BelowNormal` priority (`rsim.tlc` was benchmarked and disqualified in Phase 0).
+   - Attack per-run wall time (`SimCompilerOptimization = 'on'`, `SimscapeLogType = 'none'`, minimal output logging in `metrics` mode).
    - Eliminate cold rebuilds by exposing all vehicle setup, alignment, friction, and lap-limit parameters as native run-time parameters in a single compiled target.
 2. **Ease of use:**
    - Single `batch/` folder (repo root stays identical to upstream), registered on the MATLAB Project path.
-   - Minimal v2 config schema (~10–12 fields instead of ~35), ergonomic MATLAB API, slim `.bat`/`.sh` CLI launchers, trimmed `batch/ui.html`, and first-class `MonteCarlo` LHS + ML `metrics.csv` export.
+   - Minimal v2 config schema (13 top-level fields with strict key validation instead of ~35), ergonomic MATLAB API, slim `.bat`/`.sh` CLI launchers, trimmed `batch/ui.html`, and first-class `MonteCarlo` LHS + ML `metrics.csv` export.
 3. **Aggressive bloat reduction:**
-   - Target **`< 2,200 LOC`** total (down from ~10,250 LOC — **~78% smaller**).
+   - ~66% smaller runtime/CLI/UI/docs footprint than v1 (`~3,490 LOC` projected vs ~10,250 LOC + 2 `.docx` in v1, plus 735 LOC of automated patch & self-test tooling).
    - Drop v1 compatibility, `FLC_DYC_V3` custom plumbing (deferred to Future Enhancements), legacy Normal+FastRestart orchestration, `WorkerCache`, `ResourceGate` K-slot semaphores, custom non-native fallback maneuvers, and Word `.docx` maintenance.
 4. **Zero behavior change for teammates:**
    - Every upstream edit defaults to the exact existing behavior when teammates open `SSVT_FSAE.prj` / `sm_car.slx` in MATLAB Desktop and run normal simulations.
@@ -73,7 +73,7 @@ All 6 isolated upstream commits + idempotent re-patch helper are committed on `b
 |---|---|---|
 | `790546d` (**1A**) | `Scripts_Data/startup_sm_car.m` | Headless guard (`batchStartupOptionUsed \|\| SM_CAR_HEADLESS=1`), skips `clc`/`clear` & GUI when headless, skips `ssc_build` when `Custom_lib.slx` exists (`~20.6 s` headless boot, `Custom_lib.slx` untouched). |
 | `decab2a` (**1B**) | `batch/README.md`, `resources/project/` | Registered `batch/` on the `SSVT_FSAE.prj` MATLAB Project path via Project API. |
-| `8302860` (**1C**) | `sm_car.slx`, `Libraries/Vehicle/Utilities/Body_Utilities.slx` | Exposed Body `mass` (`promote->edit`), `inertia`, `sCG`, and Aero `sPressureCentre` as Simscape Run-time (0% overhead; 1-by-1 bisect proved `mass` `-1.3%`, `sCG` `-0.7%`, `CoP` `~0%`, while making `Damper_Nonlinear` 101-pt TLU runtime added `+17.6%`, so `Damper_Nonlinear.slx` was kept Compile-time and treated as a structural key / Normal fallback). Camber, toe, springs, preload, ARBs, aero `CL`/`CD`/`rho`, brakes, wind, `vGain`, and `Final_lap` were already Run-time. |
+| `8302860` / `fe2ac09` (**1C**) | `sm_car.slx`, `Libraries/Vehicle/Utilities/Body_Utilities.slx`, `batch/apply_model_patches.m` | Exposed Body `mass`, `inertia`, `sCG`, and Aero `sPressureCentre` as Simscape Run-time (0% overhead; 1-by-1 bisect proved `mass` `-1.3%`, `sCG` `-0.7%`, `CoP` `~0%`, while making `Damper_Nonlinear` 101-pt TLU runtime added `+17.6%`, so `Damper_Nonlinear.slx` was kept Compile-time and treated as a structural key / Normal fallback). Commit `fe2ac09` refined 1C for R2026b Rapid Accelerator: kept `Body Mass and Inertia` (`Spherical Solid`) as zero-mass CG visual graphic and added sibling `Chassis Inertia` (`sm_lib/Body Elements/Inertia`, where `Mass.Tunable='on'` and `MomentsOfInertia.Tunable='on'`). Camber, toe, springs, preload, ARBs, aero `CL`/`CD`/`rho`, brakes, wind, `vGain`, and `Final_lap` were already Run-time. |
 | `017a660` (**1D**) | `Libraries/Vehicle/Tire/MFMbody/MFMbody/Tire_MFMbody.slx` | Wired existing `RdBus.TyreScaling` (`[muX, muY] * [tire_lmux, tire_lmuy]`) into `Magic Formula Tire Force and Torque` `LMUX`/`LMUY` PS inputs + case-insensitive `TYRESIDE` normalization (`'RIGHT'`/`'LEFT'` -> `'Right'`/`'Left'` for v3 `.tir`). Verified `CRG Balkans` zero-recompile `mu=0.45` tuning (`init=3.92 s`, `0%` exec overhead). |
 | `551e6ea` (**1E**) | `sm_car.slx` (`sm_car/Check`) | Added opt-in `Batch Control` subsystem (`batchCtrlEnable = 0` default, discrete `0.5 s` ZOH + C-codegen-safe `MATLAB Function` using `fopen`/`fprintf`/`fclose`). Verified zero file I/O when `0`, `progress.json` every `0.5 s` when `1`, and clean early stop via `stop_now.flag` / `../stop_now.flag` (and `stop_lap.flag` / `../stop_lap.flag`). |
 | `bf107de` (**1F**) | `Libraries/Vehicle/Tire/MFMbody/MFMbody/Tire_MFMbody.slx` | Aligned `MFMbody` OutBus elements with `Tire_MFEval` / `sm_car_outbus.sldd` (`mLR->r_l`, `mER->r_eff`; disabled unused `FreeRadius`/`RadialDeflection`). Verified `CRG Balkans` runs cleanly with stock `out.yout` (`Rate Transition` uncommented, `SaveOutput=on`, `SignalLogging=off`). |
@@ -91,21 +91,21 @@ All 6 isolated upstream commits + idempotent re-patch helper are committed on `b
 
 ---
 
-## 5. Phase 2: Slim `batch/` Architecture (`< 2,200 LOC`) — **COMPLETED**
+## 5. Phase 2: Slim `batch/` Architecture — **COMPLETED**
 
 Everything lives in a single `batch/` directory so the repository root remains identical to upstream.
 
 ```text
 batch/
 ├── sm_car_batch.m              (61 LOC)    Public entry point: struct, JSON file, or run table
-├── run_tests.m                 (209 LOC)   Fast zero-build self-test suite (checkcode + patches + unit tests)
+├── run_tests.m                 (228 LOC)   Fast zero-build self-test suite (checkcode + patches + unit tests)
 ├── apply_model_patches.m       (507 LOC)   Idempotent .slx patch re-applier & verifier (10/10 checks)
 ├── run_headless.bat            (~110 LOC)  Slim Windows CLI launcher (strict ASCII + CRLF) [Phase 3]
 ├── run_headless.sh             (~110 LOC)  Slim Linux/macOS CLI launcher (strict Unix LF) [Phase 3]
 ├── ui.html                     (~480 LOC)  Zero-dependency browser config builder (v2 schema) [Phase 3]
 ├── README.md                   (~150 lines) Concise user + developer docs (replaces .docx) [Phase 3]
 └── +batch_sim/
-    ├── Config.m                (380 LOC)   v2 schema, defaults, sweeps/table, JSON load/save, project bootstrap
+    ├── Config.m                (395 LOC)   v2 schema, strict key validation, defaults, sweeps/table, JSON I/O, project bootstrap
     ├── Params.m                (494 LOC)   Single source of truth for 27 params, bounds, dynamic bp_* binding
     ├── Engine.m                (465 LOC)   Target cache/build, native RTP patch, serial/Normal execution, resume
     ├── WorkerPool.m            (354 LOC)   Multi-process worker pool, atomic file queue, stall/timeout watchdog, exit guard
@@ -118,34 +118,37 @@ batch/
 
 | Area | v1 (`legacy/batch-v1`) | v2 (`batch-v2`) | How Bloat Is Eliminated |
 |---|---:|---:|---|
-| Core MATLAB (`+batch_sim/` + entry) | ~8,010 LOC (18 files) | ~1,390 LOC (7 files) | Native RTP + `rsim`/lean Rapid + upstream runtime params + `Default` controller focus; drop `WorkerCache`, `ResourceGate`, FR grouping, fallback maneuvers, custom XML/map parser |
-| Headless Launchers (`.bat` + `.sh`) | 616 LOC | ~220 LOC | Thin wrappers forwarding clean v2 CLI flags |
-| Browser Config UI | 1,601 LOC | ~480 LOC | Synced to ~10–12 v2 config fields + dynamic param table |
-| Documentation | 31 pp Word `.docx` (binary XML) | ~150 lines `batch/README.md` | Plain Markdown, trivial to keep current |
-| **Total** | **~10,250 LOC + 2 `.docx`** | **~2,090 LOC** | **~80% reduction** |
+| Core MATLAB (`+batch_sim/` + entry) | ~8,010 LOC (18 files) | 2,443 LOC (7 files) + ~200 LOC `MonteCarlo.m` | Native RTP + lean Rapid Accel + upstream runtime params + `Default` controller focus; dropped `WorkerCache`, `ResourceGate`, FR grouping, fallback maneuvers, custom XML/map parser (while adding pause/resume, stall/wall watchdog, and 5 FSAE KPIs) |
+| Headless Launchers (`.bat` + `.sh`) | 616 LOC | ~220 LOC [Phase 3] | Thin wrappers forwarding clean v2 CLI flags |
+| Browser Config UI | 1,601 LOC | ~480 LOC [Phase 3] | Synced to 13 v2 config fields + dynamic 27-param table |
+| Documentation | 31 pp Word `.docx` (binary XML) | ~150 lines `batch/README.md` [Phase 3] | Plain Markdown, trivial to keep current |
+| **Runtime / CLI / UI / Docs Subtotal** | **~10,250 LOC + 2 `.docx`** | **~3,490 LOC** | **~66% reduction** *(plus 735 LOC new `apply_model_patches.m` + `run_tests.m` tooling not present in v1)* |
 
 ### Explicitly Dropped from v1
 - All v1 backward compatibility (JSON schema, `work/rapid_targets/` layout, legacy CLI flags).
 - `FLC_DYC_V3` / `FLC_DYC_V3_LUT` and custom controller gain plumbing (moved to Section 9 Future Enhancements; v2 focuses on the stock `Default` controller).
 - Custom non-native fallback maneuvers (`ISO3888`, `Low Speed Steer`, `Mallory Park` fallbacks) — only native `sm_car_config_maneuver` events are supported.
-- Legacy Normal+FastRestart multi-worker grouping, `WorkerCache` slot leases, and `ResourceGate` K-slot RAM semaphores (replaced by low-RAM standalone processes or simple bounded concurrency, plus a ~80 LOC simple Normal fallback for custom hooks).
+- Legacy Normal+FastRestart multi-worker grouping, `WorkerCache` slot leases, and `ResourceGate` K-slot RAM semaphores (replaced by bounded headless Rapid Accelerator workers with RAM-aware `defaultWorkers()` + a slim Normal fallback for custom hooks).
 - Word `.docx` maintenance (`Batch_Simulation_User_Guide.docx`, `Batch_Simulation_Technical_Reference.docx`).
 
 ---
 
-## 6. Phase 3: Clean v2 Config Schema, Outputs & MATLAB API
+## 6. v2 Config Schema, Outputs & MATLAB API (Implemented in Phase 2; Consumed by Phase 3)
 
-### Minimal v2 JSON Schema (~10–12 Top-Level Fields)
+### Minimal v2 JSON Schema (13 Top-Level Fields, Strict Key Validation)
 ```json
 {
   "outputDir": "work/runs/balkans_mc_01",
-  "workers": 4,
+  "workers": 3,
   "mode": "compiled",
   "rebuild": false,
+  "resume": false,
   "outputMode": "metrics",
   "signals": [],
   "zipOutput": false,
   "continueOnError": true,
+  "stallTimeoutS": 300,
+  "runTimeoutS": 0,
   "defaults": {
     "maneuver": "CRG Balkans",
     "stopTime": 120,
@@ -174,7 +177,7 @@ batch/
 
 ### Output Modes (`outputMode`)
 1. **`"full"`** — Saves SDI-compatible `Simulink.SimulationData.Dataset` (`data` variable, `-v7` auto-upgrading to `-v7.3` > 2 GB, compatible with `sm_car_plot_data(data)`), optionally filtered by `signals` wildcards, **plus** appends summary metrics to `metrics.csv`.
-2. **`"metrics"`** (lightweight ML / Monte Carlo mode) — Extracts scalar KPIs in memory immediately after each run (`lapTime`, `endTime`, `distance`, `nLap`, `maxVx`, `maxAx`, `minAx`, `maxAbsGy`, `rmsRoll`, `rmsPitch`, `maxSlipAngle`, `energyWh`, `completed`, `stopReason`), appends a row to `metrics.csv` joined with run `params`, and discards raw time-series (keeping a 500-run Monte Carlo sweep to `< 5 MB` on disk).
+2. **`"metrics"`** (lightweight ML / Monte Carlo mode) — Extracts **19 scalar KPIs** in memory immediately after each run (`lapTime`, `endTime`, `distance`, `nLap`, `maxVx`, `maxAx`, `minAx`, `maxAbsGy`, `rmsRoll`, `rmsPitch`, `maxSlipAngle`, `energyWh`, `maxLatDev`, `rmsLatDev`, `meanUndersteerGrad`, `minWheelFz`, `maxTireUsage`, `completed`, `stopReason`), appends a row to `metrics.csv` joined with run `params`, and discards raw time-series (keeping a 500-run Monte Carlo sweep to `< 5 MB` on disk).
 
 ### Ergonomic MATLAB API
 ```matlab
@@ -182,11 +185,11 @@ batch/
 res = sm_car_batch('my_sweep.json');
 
 % 2. Quick inline parameter sweep
-cfg = batch_sim.Config.new('CRG Balkans', 'workers', 4);
+cfg = batch_sim.Config.new('CRG Balkans', 'workers', 3);
 cfg = batch_sim.Config.addSweep(cfg, 'muScale', [0.70 0.85 1.00], 'arbK_R', [300 450]);
 res = sm_car_batch(cfg);
 
-% 3. Monte Carlo LHS sweep -> v2 JSON + design.csv -> run -> metrics.csv
+% 3. Monte Carlo LHS sweep -> v2 JSON + design.csv -> run -> metrics.csv [Phase 3]
 mc = batch_sim.MonteCarlo.generate('CRG Balkans', 'nSamples', 200, 'outputMode', 'metrics');
 res = sm_car_batch(mc.configPath);
 ```
@@ -199,25 +202,25 @@ res = sm_car_batch(mc.configPath);
 
 ## 7. Implementation Roadmap & Verification Matrix
 
-| Phase | Deliverable | Verification Gate |
-|---|---|---|
-| **Phase 0** | `rsim.tlc` vs `raccel.tlc` spike benchmark | Both `WOT Braking` & `CRG Balkans` (`Default`) compile, pass `< 0.1%` physics parity, measure 4-core RAM & wall time; lock engine choice |
-| **Phase 1** | Isolated upstream commits (`startup_sm_car.m`, `sm_car.slx` runtime params & `Batch Control`, `Tire_MFMbody.slx` `muScale`, `OutBus`, `SSVT_FSAE.prj`) | Normal MATLAB Desktop runs (`WOT Braking`, `Skidpad`, `CRG Balkans`) match unmodified `main` (`2436b43`); every new runtime param changes physics accurately with zero rebuild |
-| **Phase 2** | Core `batch/` package (`Config`, `Params`, `Engine`, `Outputs`, `Monitor`, `sm_car_batch.m`) | `checkcode` 0 warnings; unit tests on config/param mapping/metrics; live 4-process `WOT Braking` + `CRG Balkans` E2E sweep; `stop_lap.flag` & `stop_now.flag` graceful stop verified; Normal fallback verified |
-| **Phase 3** | `MonteCarlo.m`, `run_headless.bat`/`.sh`, `ui.html`, `batch/README.md` | End-to-end headless CLI run from UI-exported v2 JSON; 8-run `MonteCarlo` LHS sweep in `metrics` mode produces joined `design.csv` + `metrics.csv`; ASCII+CRLF / Unix LF line-ending checks pass |
-| **Phase 4** | Final benchmark & docs | Document v1 vs. v2 wall-time, RAM, concurrency, and LOC numbers in `batch/README.md` |
+| Phase | Status | Deliverable | Verification Gate |
+|---|---|---|---|
+| **Phase 0** | **Done** | `rsim.tlc` vs `raccel.tlc` spike benchmark | `WOT Braking` compiled, `< 0.1%` physics parity, RAM & wall time measured; locked `raccel.tlc` |
+| **Phase 1** | **Done** | Isolated upstream commits (`startup_sm_car.m`, `sm_car.slx` runtime params & `Batch Control`, `Tire_MFMbody.slx` `muScale`, `OutBus`, `SSVT_FSAE.prj`, `apply_model_patches.m`) | Normal MATLAB Desktop runs (`WOT Braking`, `Skidpad`, `CRG Balkans`) match unmodified `main` (`2436b43`); every new runtime param changes physics accurately with zero rebuild |
+| **Phase 2** | **Done** | Core `batch/` package (`Config`, `Params`, `Engine`, `WorkerPool`, `Outputs`, `Monitor`, `sm_car_batch.m`, `run_tests.m`) | `checkcode` 0 warnings across 9 files; unit tests green; live 3-worker `WOT Braking` + `CRG Balkans` E2E sweeps; `stop_lap.flag`, `stop_now.flag`, pause/resume, and Normal fallback verified |
+| **Phase 3** | **Next** | `MonteCarlo.m`, `run_headless.bat`/`.sh`, `ui.html`, `batch/README.md`, `targetKeyHash` expansion | End-to-end headless CLI run from UI-exported v2 JSON; 8-run `MonteCarlo` LHS sweep in `metrics` mode produces joined `design.csv` + `metrics.csv`; ASCII+CRLF / Unix LF line-ending checks pass |
+| **Phase 4** | **Pending** | Final benchmark & docs | Document v1 vs. v2 wall-time, RAM, concurrency, and LOC numbers in `batch/README.md` |
 
 ---
 
-## 8. Key Risks & Mitigations
+## 8. Key Risks & Mitigations (Resolved Status)
 
-| Risk | Mitigation |
+| Risk | Resolution / Current Mitigation |
 |---|---|
-| **`rsim.tlc` incompatible with OpenCRG C-Mex S-functions or Simscape variable-step** | Phase 0 spike tests `CRG Balkans` (`MFMbody` + OpenCRG) first before any v2 code is written; clean fallback to Candidate B (`raccel.tlc` + native `modifyTunableParameters`). |
-| **Some alignment/geometry params (e.g., `aCamber`/`aToe` or `sCG`) fail Simscape Run-time conversion or hurt step speed** | Test each parameter group individually in Phase 1C; keep any problematic geometric parameter Compile-time (structural target key / Normal fallback) rather than compromising solver speed. |
-| **Windows 260-char `MAX_PATH` during C codegen** | Stage builds in a short repo-relative directory (`work/.b_<pid>/`, ~65 chars on `D:\Formula`, falling back to `%TEMP%\smb_<pid>` if repo path is long). |
-| **R2026b headless `-batch` shutdown deadlock** | Retain the tiny ~25 LOC clean exit guard when running headless serial MATLAB (`TerminateProcess` / `Runtime.halt` after flushing logs and restoring workspace); if `rsim.tlc` runs standalone `.exe` children, worker processes never hit MATLAB shutdown hangs at all. |
-| **Stray MATLAB binary touches (`Custom_lib.slx`, `Double_Lane_Change_trajectory_default.mat`)** | Fixed at source in Phase 1A (`startup_sm_car.m` skips `ssc_build` if `Custom_lib.slx` exists); verify `git status` clean before every commit. |
+| **`rsim.tlc` incompatible with OpenCRG / Simscape variable-step** | **Resolved (Phase 0):** `rsim.tlc` disqualified (~10× slower, drops `OutBus`); locked `raccel.tlc` + native `modifyTunableParameters`. |
+| **Alignment/geometry params fail Simscape Run-time conversion or hurt step speed** | **Resolved (Phases 1–2):** Bisected 1-by-1; `Damper_Nonlinear.slx` kept compile-time (structural target key), `Chassis Inertia` (`sm_lib/Body Elements/Inertia`) used for runtime `bp_mass`/`bp_inertia`, and `bp_alignL1/R1/L2/R2` bound directly to `Transform Toe Camber`. |
+| **Windows 260-char `MAX_PATH` during C codegen** | **Mitigated:** Targets build under short `work/targets/<12hex>/` paths (`~85` chars on `D:\Formula`). |
+| **R2026b headless `-batch` shutdown deadlock** | **Mitigated:** `WorkerPool.haltIfHeadless(exitCode)` flushes streams and calls `kernel32.dll!TerminateProcess(IntPtr(-1), exitCode)` (with JVM `Runtime.halt` fallback on non-Windows) for both top-level runs and worker processes. |
+| **Stray MATLAB binary touches (`Custom_lib.slx`, `Double_Lane_Change_trajectory_default.mat`)** | **Mitigated:** `startup_sm_car.m` skips `ssc_build` if `Custom_lib.slx` exists; never run `git add -A` and `git checkout --` `Double_Lane_Change_trajectory_default.mat` before committing. |
 
 ---
 
@@ -227,46 +230,38 @@ res = sm_car_batch(mc.configPath);
   - If the team later adopts `FLC_DYC_V3` for batch sweeps, add a separate pre-baked `n-D Lookup Table` variant (`FLC_DYC_V3_LUT`, ~2× speedup with `< 0.1–0.2%` parity while leaving stock `FLC_DYC_V3` untouched) and expose `Kp_Yaw`, `Kp_beta`, PID gains, `UndersteerGradient`, and `Control.TrqVec.*` as runtime-tunable parameters.
   - Fix the `Vehicle.Chassis.TireA1`/`TireA2` alias in `Torque Vector 4 Motor` if that variant is ever needed.
 - **Fixed-Step Local Solver Opt-In:**
-  - Phase 0B showed stock `sm_car_config_solver(mdl, 'fixed step')` (`2 ms` Backward Euler + `ode1`) runs **2.8× faster** on `WOT Braking` (`34.9 s` vs `97.3 s`, `+0.056%` `maxVx` parity). Deferred for now (sticking to `ode23t` default); worth benchmarking on `CRG Balkans` later as an opt-in speed mode.
+  - Phase 0B showed stock `2 ms` Backward Euler + `ode1` ran `2.8×` faster on an earlier vehicle config, but Phase 2 live testing on `Achilles_DWishbone` showed explicit `ode1` and `ode3` at `2 ms` both hit Simscape Multibody kinematic constraint violations on the stiff pushrod suspension (and upstream `sm_car_config_solver` calls `switchTarget`, re-enabling Mechanics Explorer). Keep `ode23t` (`variable step`) as default; any future opt-in study should evaluate implicit `ode14x` or smaller step sizes (`<= 0.5–1 ms`) with `SimMechanicsOpenEditorOnUpdate = 'off'` on both `WOT Braking` and `CRG Balkans`.
 
 ---
 
-## 10. Handoff Notes for Starting Phase 2 (New Thread)
+## 10. Historical Phase 2 Implementation Reference (`bp_*` Binding & Runtime Rules)
 
-### Current Branch State (`batch-v2`)
-- **Phase 0 & Phase 1 are 100% COMPLETED and committed** on `batch-v2` (head after `8df25a8`).
-- **Environment:** R2026b + MSVC 2026 (`MSVC180`) on `DESKTOP-DRAGOS` (4c/4t i3-8100, 16 GB RAM). Default concurrency: `workers = 3` (`N - 1`).
-- **Upstream `.slx` merge protection:** Maintain `batch/apply_model_patches.m` whenever any `.slx` patch changes; after pulling new upstream `.slx` files, run `apply_model_patches()` to re-apply all 1C–1F edits idempotently.
+*(Original Phase 2 handoff — updated below to match the actual implemented Phase 2 behavior so there are no contradictions with Section 11.)*
 
-### Critical Technical Findings for Phase 2 (`Engine.m` & `Params.m`)
+### Implemented Technical Rules (`Engine.m`, `WorkerPool.m` & `Params.m`)
 1. **In-Memory `bp_*` Variable Binding (Eliminates ALL v1 RTP/XML Parsing!):**
-   - Phase 1 proved two Simulink Rapid Accelerator rules when `RapidAcceleratorUpToDateCheck = 'off'`:
-     - `Simulink.BlockDiagram.modifyTunableParameters(rtp, 'Vehicle', VehMod)` / `SimulationInput.setVariable('Vehicle', ...)` rejects `Vehicle` because it contains mixed string/char fields.
-     - `SimulationInput.setBlockParameter(...)` is forbidden when `RapidAcceleratorUpToDateCheck = 'off'`.
-     - Direct indexing into `rtp.parameters(2).values` is fragile (hung `matlab_sim_host`).
-   - **Clean v2 solution (never saved to `sm_car.slx`):** Right before `Simulink.BlockDiagram.buildRapidAcceleratorTarget('sm_car')`, `Engine.m` seeds plain scalar/vector `double` base-workspace variables `bp_*` from the configured baseline and rebinds the ~12 block masks **in memory only**:
+   - Simulink Rapid Accelerator with `RapidAcceleratorUpToDateCheck = 'off'` rejects struct tuning of `Vehicle` (mixed char/numeric fields), forbids `setBlockParameter`, and hangs on raw `rtp.parameters` index hacks.
+   - **Implemented v2 solution (never saved to `sm_car.slx`):** Right before `Simulink.BlockDiagram.buildRapidAcceleratorTarget('sm_car')`, `Params.bindToModel('sm_car')` seeds 30 plain scalar/vector `double` base-workspace variables `bp_*` from the configured baseline and dynamically discovers & rebinds active-variant block masks **in memory only**:
 
-| v2 Param Name | Workspace Var (`double`) | In-Memory Block Path & Mask Param(s) | Baseline Source |
+| v2 Param Name | Workspace Var (`double`) | In-Memory Target Block & Mask Param(s) (Dynamic Active Variant) | Baseline Source |
 |---|---|---|---|
-| `mass` | `bp_mass` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/Body` → `chassis_mass` | `Vehicle.Chassis.Body.m.Value` |
+| `mass` | `bp_mass` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/Body` → `chassis_mass` (drives `Chassis Inertia`) | `Vehicle.Chassis.Body.m.Value` |
 | `inertia` | `bp_inertia` (1×3) | `sm_car/Vehicle/Vehicle/Chassis/Body` → `chassis_inertia` | `Vehicle.Chassis.Body.J.Value` |
-| `cgPos` | `bp_cgPos` (1×3) | `sm_car/Vehicle/Vehicle/Chassis/Body` → `hp_chassis_cg`; `sm_car/Vehicle/Vehicle/Chassis/SuspA2/Linkage/Steer/None/Body Sensor` → `offset_body_sensor` | `Vehicle.Chassis.Body.sCG.Value` |
+| `cgPos` | `bp_cgPos` (1×3) | `sm_car/Vehicle/Vehicle/Chassis/Body` → `hp_chassis_cg`; active `Body Sensor` → `offset_body_sensor` | `Vehicle.Chassis.Body.sCG.Value` |
 | `copPos` | `bp_copPos` (1×3) | `sm_car/Vehicle/Vehicle/Chassis/Aero` → `sCentreOfPressure` | `Vehicle.Chassis.Aero.sPressureCentre.Value` |
 | `aeroCL` | `bp_aeroCL` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/Aero` → `CL` | `Vehicle.Chassis.Aero.CL.Value` |
 | `aeroCD` | `bp_aeroCD` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/Aero` → `CD` | `Vehicle.Chassis.Aero.CD.Value` |
 | `airDensity` | `bp_airDensity` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/Aero` → `rho` | `Vehicle.Chassis.Aero.rho_air.Value` |
-| `springK_F` | `bp_springK_F` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/Spring/Independent/Spring L1/Linear` & `R1/Linear` → `spr_k` | `Vehicle.Chassis.Spring.Axle1.K.Value` |
-| `springK_R` | `bp_springK_R` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/Spring/Independent/Spring L2/Linear` & `R2/Linear` → `spr_k` | `Vehicle.Chassis.Spring.Axle2.K.Value` |
-| `springPreload_F` | `bp_springPreload_F` (1×1) | `.../Spring L1/Linear` & `R1/Linear` → `spr_def0` | `Vehicle.Chassis.Spring.Axle1.xPreload.Value` |
-| `springPreload_R` | `bp_springPreload_R` (1×1) | `.../Spring L2/Linear` & `R2/Linear` → `spr_def0` | `Vehicle.Chassis.Spring.Axle2.xPreload.Value` |
-| `arbK_F` | `bp_arbK_F` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/SuspA1/Linkage/Anti Roll Bar/Droplink Rod` → `k` | `Vehicle.Chassis.SuspA1.AntiRollBar.k.Value` |
-| `arbK_R` | `bp_arbK_R` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/SuspA2/Linkage/Anti Roll Bar/Droplink Rod Rear` → `k` | `Vehicle.Chassis.SuspA2.AntiRollBar.k.Value` |
-| `camber_F` | `bp_camber_F` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/SuspA1/Linkage/Linkage L/DoubleWishbone Pushrod` & `Linkage R/...` → `acamber` | `Vehicle.Chassis.SuspA1.Linkage.Upright.aCamber.Value` |
-| `camber_R` | `bp_camber_R` (1×1) | `sm_car/Vehicle/Vehicle/Chassis/SuspA2/Linkage/Linkage L/DoubleWishbone Pushrod NoSteer` & `Linkage R/...` → `acamber` | `Vehicle.Chassis.SuspA2.Linkage.Upright.aCamber.Value` |
-| `toe_F` | `bp_toe_F` (1×1) | `.../SuspA1/.../Linkage L & R/DoubleWishbone Pushrod` → `atoe` | `Vehicle.Chassis.SuspA1.Linkage.Upright.aToe.Value` |
-| `toe_R` | `bp_toe_R` (1×1) | `.../SuspA2/.../Linkage L & R/DoubleWishbone Pushrod NoSteer` → `atoe` | `Vehicle.Chassis.SuspA2.Linkage.Upright.aToe.Value` |
-| `brakeMaxBar_F` | `bp_brakeMaxBar_F` (1×1) | `sm_car/Vehicle/Vehicle/Brakes/PedalAbstract DiscDisc` → `brk_max_p_a1` | `Vehicle.Brakes.Axle1.Caliper.pMax.Value` |
-| `brakeMaxBar_R` | `bp_brakeMaxBar_R` (1×1) | `sm_car/Vehicle/Vehicle/Brakes/PedalAbstract DiscDisc` → `brk_max_p_a2` | `Vehicle.Brakes.Axle2.Caliper.pMax.Value` |
+| `springK_F` | `bp_springK_F` (1×1) | Active `Spring L1` & `R1` → `spr_k` | `Vehicle.Chassis.Spring.Axle1.K.Value` |
+| `springK_R` | `bp_springK_R` (1×1) | Active `Spring L2` & `R2` → `spr_k` | `Vehicle.Chassis.Spring.Axle2.K.Value` |
+| `springPreload_F` | `bp_springPreload_F` (1×1) | Active `Spring L1` & `R1` → `spr_def0` | `Vehicle.Chassis.Spring.Axle1.xPreload.Value` |
+| `springPreload_R` | `bp_springPreload_R` (1×1) | Active `Spring L2` & `R2` → `spr_def0` | `Vehicle.Chassis.Spring.Axle2.xPreload.Value` |
+| `arbK_F` | `bp_arbK_F` (1×1) | Active `SuspA1/.../Anti Roll Bar` → `k` | `Vehicle.Chassis.SuspA1.AntiRollBar.k.Value` |
+| `arbK_R` | `bp_arbK_R` (1×1) | Active `SuspA2/.../Anti Roll Bar` → `k` | `Vehicle.Chassis.SuspA2.AntiRollBar.k.Value` |
+| `camber_F`, `toe_F` | `bp_alignL1`, `bp_alignR1` (1×3 each) | Active `SuspA1` L/R `Transform Toe Camber` → `RotationSequenceAngles` (`[toe,-camber,0]` / `[-toe,camber,0]`) | `Vehicle.Chassis.SuspA1.Linkage.Upright.aCamber/aToe.Value` |
+| `camber_R`, `toe_R` | `bp_alignL2`, `bp_alignR2` (1×3 each) | Active `SuspA2` L/R `Transform Toe Camber` → `RotationSequenceAngles` (`[toe,-camber,0]` / `[-toe,camber,0]`) | `Vehicle.Chassis.SuspA2.Linkage.Upright.aCamber/aToe.Value` |
+| `brakeMaxBar_F` | `bp_brakeMaxBar_F` (1×1) | Active `Brakes` variant → `brk_max_p_a1` | `Vehicle.Brakes.Axle1.Caliper.pMax.Value` |
+| `brakeMaxBar_R` | `bp_brakeMaxBar_R` (1×1) | Active `Brakes` variant → `brk_max_p_a2` | `Vehicle.Brakes.Axle2.Caliper.pMax.Value` |
 | `muScale` (`[FL FR RL RR]`) | `bp_muFL/FR/RL/RR` (1×1 each) | `sm_car/Road/Mu Scaling by Position` → `muFL_in/out`, `muFR_in/out`, `muRL_in/out`, `muRR_in/out` (scales BOTH `MFEval` & `MFMbody`!) | `1` each |
 | `windForceN` | `bp_windForceN` (1×3) | `sm_car/Road/Input fWindCar` → `fWind` | `[0 0 0]` |
 | `windDelay` | `bp_windDelay` (1×1) | `sm_car/Road/Input fWindCar` → `dWind` | `30000` |
@@ -275,32 +270,23 @@ res = sm_car_batch(mc.configPath);
 | `finalLap` | `bp_finalLap` (1×1) | `sm_car/Check` → `Final_lap` (plus `bp_timeLapFinal` → `Time_Lap_Final`) | maneuver default |
 | *(internal)* | `bp_batchCtrlEnable` (1×1) | `sm_car/Check` → `batchCtrlEnable` | `0` at build, `1` during batch runs |
 
-   - **Note on `damperScale_F/R`:** Kept compile-time (`Damper_Nonlinear.slx` 101-pt TLU) to preserve 0% solver overhead. Include `damperScale_F/R` in the structural target fingerprint (or route runs overriding `damperScale_F/R` through a separate cached target / Normal fallback).
-   - After `buildRapidAcceleratorTarget('sm_car')`, every `bp_*` variable appears natively by name in `rtp` and tunes cleanly via `Simulink.BlockDiagram.modifyTunableParameters(rtp, 'bp_mass', ..., 'bp_batchCtrlEnable', 1)` with `RapidAcceleratorUpToDateCheck = 'off'`.
+   - **Note on `damperScale_F/R`:** Kept compile-time (`Damper_Nonlinear.slx` 101-pt TLU) to preserve 0% solver overhead; included in `Engine.targetKeyHash`.
+   - After `buildRapidAcceleratorTarget('sm_car')`, every `bp_*` variable appears natively by name in `rtp` and tunes cleanly via `Simulink.BlockDiagram.modifyTunableParameters(rtp, ...)` with `RapidAcceleratorUpToDateCheck = 'off'`.
 
-2. **Rapid Accelerator Staging & Working Directory Rules (Verified in Phase 1):**
-   - Always set `Simulink.fileGenControl('set', 'CacheFolder', targetDir, 'CodeGenFolder', targetDir, 'createDir', true)` **and `cd(targetDir)`** BEFORE calling `Simulink.BlockDiagram.buildRapidAcceleratorTarget('sm_car')` — otherwise Simulink rejects the build because root `work/` artifacts shadow `CacheFolder`.
-   - Set `set_param('sm_car', 'SimCompilerOptimization', 'on')` in memory right before `buildRapidAcceleratorTarget` (never save `sm_car.slx`).
-   - During worker execution, keep `CacheFolder`/`CodeGenFolder` pointed at `targetDir`, `cd(runWorkDir)` so `BatchControlFcn` writes `<runWorkDir>/progress.json` and checks `stop_now.flag` / `../stop_now.flag` / `stop_lap.flag` / `../stop_lap.flag`, and run `sim('sm_car', 'SimulationMode', 'rapid', 'RapidAcceleratorUpToDateCheck', 'off', 'RapidAcceleratorParameterSets', rtpRun, 'StopTime', ...)`.
-   - Remember `TransferBaseWorkspaceVariables = 'off'` (or minimal worker workspace) and `warning('off', 'all')` during `sim()` to silence MFEval inclination-angle saturation spam.
+2. **Rapid Accelerator Staging & Working Directory Rules:**
+   - Set `Simulink.fileGenControl('set', 'CacheFolder', targetDir, 'CodeGenFolder', targetDir, 'createDir', true)` **and `cd(targetDir)`** before calling `Simulink.BlockDiagram.buildRapidAcceleratorTarget('sm_car')`.
+   - Set `SimCompilerOptimization = 'on'`, `SimscapeLogType = 'none'`, `SignalLogging = 'off'`, and `SimMechanicsOpenEditorOnUpdate = 'off'` in memory before building (never save `sm_car.slx`).
+   - During worker execution, keep `CacheFolder`/`CodeGenFolder` pointed at `targetDir`, `cd(runWorkDir)` so `BatchControlFcn` writes `<runWorkDir>/progress.json` and checks `stop_now.flag` / `../stop_now.flag` / `stop_lap.flag` / `../stop_lap.flag`, and run `sim('sm_car', 'SimulationMode', 'rapid', 'RapidAcceleratorUpToDateCheck', 'off', 'RapidAcceleratorParameterSets', rtpRun, 'SimscapeLogType', 'none', 'StopTime', ...)`.
+   - Use targeted `Engine.quietSimWarnings()` (never blanket `warning('off', 'all')`) and fail hard if Rapid Accelerator emits `"Unable to tune"`.
 
 3. **Unified `OutBus` Everywhere:**
-   - Because Commit **1F** aligned `Tire_MFMbody.slx` with `sm_car_outbus.sldd`, **both `MFEval` and `MFMbody` output native `out.yout{1}.Values.VehBus` / `.DrvBus` / `.CtrlBus` / `.RdBus` / `.PostBus`**. Zero `Rate Transition` commenting or `logsout_sm_car` fallback needed!
+   - Because Commit **1F** aligned `Tire_MFMbody.slx` with `sm_car_outbus.sldd`, **both `MFEval` and `MFMbody` output native `out.yout{1}.Values.VehBus` / `.DrvBus` / `.CtrlBus` / `.RdBus` / `.PostBus`**. Zero `Rate Transition` commenting or `logsout_sm_car` fallback needed.
 
 4. **Practical Gotchas (Carry Forward):**
-   - **R2026b headless `-batch` shutdown deadlock:** Keep the ~25 LOC `.NET` P/Invoke `kernel32.dll!TerminateProcess(IntPtr(-1), exitCode)` exit guard for serial headless `-batch` runs (reference `git show legacy/batch-v1:sm_car_batch_sim.m`).
+   - **R2026b headless `-batch` shutdown deadlock:** Handled centrally by `WorkerPool.haltIfHeadless(exitCode)` (`kernel32.dll!TerminateProcess(IntPtr(-1), exitCode)` via `System.Reflection.Emit.AssemblyBuilderAccess.Run`).
    - **PowerShell 5.1 shell:** Never use `&&` / `||`; use `;` and `$LASTEXITCODE`.
    - **Git cleanliness:** Never `git add -A` (upstream `2436b43` tracks stale `work/slprj/*` and `Libraries/Vehicle/Tire/MFMbody/MFMbody/Tire_MFMbody.slx.r2025a`); `sm_car_import_maneuver_data` may touch `Double_Lane_Change_trajectory_default.mat` (`git checkout --` before committing).
-   - **Multi-core spawning:** Spawn independent headless MATLAB worker processes (or `parpool` / OS background `matlab -batch` workers with `BelowNormal` priority, default `workers = 3` on 4c/16 GB machines) sharing the read-only compiled `work/targets/<hash>/` directory while writing to isolated per-run subdirectories under `work/runs/<timestamp>_<name>/`.
-
-### Recommended Phase 2 Execution Order
-1. **`batch/+batch_sim/Config.m`** — Minimal v2 config schema (~10–12 fields), JSON load/save, defaults, `Config.new` / `Config.addSweep`, validation.
-2. **`batch/+batch_sim/Params.m`** — Single source of truth for all ~25 tunable `bp_*` params (plus compile-time `damperScale_F/R`), bounds, validation, `bindToModel(mdl)` (in-memory `bp_*` binding), and `applyToRtp(rtp, runParams)` / `applyNormal(mdl, runParams)`.
-3. **`batch/+batch_sim/Outputs.m`** — Extract `out.yout`, compute scalar KPIs (`metrics.csv`), signal wildcard filter, SDI `.mat` export (`-v7` / `-v7.3`), optional ZIP.
-4. **`batch/+batch_sim/Monitor.m`** — Poll `<runDir>/progress.json`, live status lines, `batch.log`, incremental `manifest.csv`, `errors/`, `stop_now.flag` / `stop_lap.flag` helpers.
-5. **`batch/+batch_sim/Engine.m`** — Structural target cache (`work/targets/<hash>/`), `bp_*` in-memory bind + `buildRapidAcceleratorTarget`, multi-worker runner (`workers` bounded processes), and slim Normal fallback (`mode = 'normal'` or custom hooks).
-6. **`batch/sm_car_batch.m`** — Public entry point (struct, JSON file, or run table) + headless exit guard.
-7. **Phase 2 Exit Gate:** `checkcode` 0 warnings across `batch/`, unit tests on `Config`/`Params`/`Outputs`, first live `bp_*` Rapid build + 3-worker E2E sweep (`WOT Braking` + `CRG Balkans`) verifying `progress.json`, `stop_now.flag` / `stop_lap.flag`, `metrics.csv`, and Normal fallback. Also register all new `batch/` files in `SSVT_FSAE.prj`.
+   - **Multi-core spawning:** `WorkerPool` spawns independent `BelowNormal` headless `matlab -batch` processes sharing the read-only compiled `work/targets/<hash>/` directory (default RAM-bounded `Config.defaultWorkers()`, `3` on 4c/16 GB) while writing to isolated `.run_NNN` working directories under `outputDir`.
 
 ---
 
@@ -322,7 +308,7 @@ res = sm_car_batch(mc.configPath);
 4. **R2026b compiled target filename:** Rapid Accelerator builds `slprj/raccel/sm_car/sm_car.dll` on Windows (not `.exe`); `Engine.isValidTarget` checks `.dll`/`.exe`/`.so`/`.dylib`.
 
 ### Phase 2 Exit Verification Results (`DESKTOP-DRAGOS`, R2026b + MSVC 2026)
-- **`checkcode`:** 0 warnings across all 7 `.m` files in `batch/`.
+- **`checkcode`:** 0 warnings across all 9 `.m` files in `batch/`.
 - **`apply_model_patches(struct('verifyOnly', true))`:** 10/10 `[PASS]`.
 - **Unit tests:** `Config`, `Params`, `Outputs`, `Monitor`, `Engine.targetKeyHash` all PASS.
 - **Normal fallback E2E (`WOT Braking`, 3 s, 2 runs):** 2/2 OK (`base maxVx = 7.0248 m/s` vs `heavy 320 kg maxVx = 6.0806 m/s`), `preSimHook`, wildcard signal filter, `sm_car_plot_data`, `metrics.csv`, and ZIP verified.
@@ -332,7 +318,7 @@ res = sm_car_batch(mc.configPath);
 ### Phase 2 Polish & Reliability Enhancements (`cac4f3d` + follow-up)
 - **`Outputs.m`:** Guarded `lapTime` against `< 5 s` start-line crossings on closed circuits; added 5 FSAE setup/stability KPIs (`maxLatDev`, `rmsLatDev`, `meanUndersteerGrad`, `minWheelFz`, `maxTireUsage`) to `computeMetrics` and `metrics.csv`.
 - **`Monitor.m`:** Anchored live ETA to simulation-stepping wall time (eliminating `matlab_sim_host` startup skew) and rendered open-loop `10000` distance/lap sentinels as `--` / `0`.
-- **`Config.m`:** Added `resume`, `stallTimeoutS` (default `300 s`), `runTimeoutS` (default `0` = off), and RAM-bounded `defaultWorkers()` (`min(numCores-1, floor((ramGB-4)/2.5))`).
+- **`Config.m`:** Added `resume`, `stallTimeoutS` (default `300 s`), `runTimeoutS` (default `0` = off), RAM-bounded `defaultWorkers()` (`min(numCores-1, floor((ramGB-4)/2.5))`), and strict top-level/override/run field validation (`batch_sim:UnknownOption` / `batch_sim:UnknownRunField`).
 - **`Params.m`:** Replaced blanket warning suppression with targeted link-override suppression and upgraded `maskBindings` to dynamic active-variant discovery (`activeChild` / `findChildByName` for springs, ARBs, linkages, `Transform Toe Camber`, brakes, and `Body Sensor`).
 - **`Engine.m`, `WorkerPool.m` & `sm_car_batch.m`:** Split process orchestration, atomic file queue, stall/wall-time watchdog (`TIMEOUT` + single-worker kill & respawn), and R2026b `TerminateProcess` exit guard out of `Engine.m` (928 → 465 LOC) into dedicated `WorkerPool.m` (354 LOC); centralized project loading in `Config.ensureProjectLoaded()`, `vehFieldMap()` in `Params.m`, and `kpiFields` derivation in `Outputs.m`; targeted `quietSimWarnings` + hard error if Rapid Accelerator emits `"Unable to tune"`, fast `bootstrapWorker`, 2 s worker launch stagger, pause/resume (`loadResumedRecords`), Normal-mode model reuse + `SimMechanicsOpenEditorOnUpdate='off'` + live timer, clean `slprj/` + `.slxc` wipe on `rebuild=true`, and graceful worker-exit drain before `.queue/` removal.
 - **`batch/run_tests.m`:** Checked-in fast (~25 s, zero-build) self-test suite registered in `SSVT_FSAE.prj` (`checkcode` 0 warnings across all 9 files, `apply_model_patches(verifyOnly=true)` 10/10, and unit tests for `Config`, `Params`, `Outputs`, `Monitor`, `Engine`).
@@ -340,7 +326,7 @@ res = sm_car_batch(mc.configPath);
 ### Phase 3 Handoff Notes (New Thread)
 
 #### Current Branch State (`batch-v2`)
-- **Phase 0, Phase 1, and Phase 2 (including reliability & FSAE KPI enhancements) are 100% COMPLETED, verified E2E, and pushed** on `batch-v2`.
+- **Phase 0, Phase 1, and Phase 2 (including reliability, FSAE KPIs, `WorkerPool` split, and strict config validation) are 100% COMPLETED, verified E2E, and pushed** on `batch-v2` (through `f697e0d`).
 - **Warm Compiled Targets on `DESKTOP-DRAGOS`:** Both `WOT Braking` (`work/targets/9bf60de8f869/`) and `CRG Balkans` (`work/targets/4ab7ef8d3db9/`) are already compiled and cached under `work/targets/` for instant Phase 3 E2E testing.
 
 #### Deferred Fixes — Address in Phase 3 / Phase 4
