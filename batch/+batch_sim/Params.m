@@ -114,31 +114,25 @@ classdef Params
         function info = bindToModel(mdl)
             %BINDTOMODEL Seed scalar/vector double bp_* base vars and rebind block masks in memory.
             %   Never saves the model; call right before buildRapidAcceleratorTarget.
-            V = evalin('base', 'Vehicle');
+            V    = evalin('base', 'Vehicle');
+            vMap = batch_sim.Params.vehFieldMap();
+            rawV = struct();
+            for k = 1:size(vMap, 1)
+                pPath = vMap{k, 2};
+                val   = double(getfield(V, pPath{:}));
+                rawV.(vMap{k, 1}) = val(:)';
+            end
+
             defs = struct();
-            defs.bp_mass            = double(V.Chassis.Body.m.Value);
-            defs.bp_inertia         = double(V.Chassis.Body.J.Value(:)');
-            defs.bp_cgPos           = double(V.Chassis.Body.sCG.Value(:)');
-            defs.bp_copPos          = double(V.Chassis.Aero.sPressureCentre.Value(:)');
-            defs.bp_aeroCL          = double(V.Chassis.Aero.CL.Value);
-            defs.bp_aeroCD          = double(V.Chassis.Aero.CD.Value);
-            defs.bp_airDensity      = double(V.Chassis.Aero.rho_air.Value);
-            defs.bp_springK_F       = double(V.Chassis.Spring.Axle1.K.Value);
-            defs.bp_springK_R       = double(V.Chassis.Spring.Axle2.K.Value);
-            defs.bp_springPreload_F = double(V.Chassis.Spring.Axle1.xPreload.Value);
-            defs.bp_springPreload_R = double(V.Chassis.Spring.Axle2.xPreload.Value);
-            defs.bp_arbK_F          = double(V.Chassis.SuspA1.AntiRollBar.k.Value);
-            defs.bp_arbK_R          = double(V.Chassis.SuspA2.AntiRollBar.k.Value);
-            cF = double(V.Chassis.SuspA1.Linkage.Upright.aCamber.Value);
-            cR = double(V.Chassis.SuspA2.Linkage.Upright.aCamber.Value);
-            tF = double(V.Chassis.SuspA1.Linkage.Upright.aToe.Value);
-            tR = double(V.Chassis.SuspA2.Linkage.Upright.aToe.Value);
-            defs.bp_alignL1         = [ tF, -cF, 0];
-            defs.bp_alignR1         = [-tF,  cF, 0];
-            defs.bp_alignL2         = [ tR, -cR, 0];
-            defs.bp_alignR2         = [-tR,  cR, 0];
-            defs.bp_brakeMaxBar_F   = double(V.Brakes.Axle1.Caliper.pMax.Value);
-            defs.bp_brakeMaxBar_R   = double(V.Brakes.Axle2.Caliper.pMax.Value);
+            directNames = setdiff(vMap(:, 1), {'camber_F','camber_R','toe_F','toe_R'}, 'stable');
+            for k = 1:numel(directNames)
+                fn = directNames{k};
+                defs.(['bp_' fn]) = rawV.(fn);
+            end
+            defs.bp_alignL1         = [ rawV.toe_F, -rawV.camber_F, 0];
+            defs.bp_alignR1         = [-rawV.toe_F,  rawV.camber_F, 0];
+            defs.bp_alignL2         = [ rawV.toe_R, -rawV.camber_R, 0];
+            defs.bp_alignR2         = [-rawV.toe_R,  rawV.camber_R, 0];
             defs.bp_muFL            = 1.0;
             defs.bp_muFR            = 1.0;
             defs.bp_muRL            = 1.0;
@@ -222,25 +216,14 @@ classdef Params
             p = runParams;
             if isempty(p) || ~isstruct(p), p = struct(); end
 
-            if isfield(p, 'mass'),            V.Chassis.Body.m.Value                            = p.mass; end
-            if isfield(p, 'inertia'),         V.Chassis.Body.J.Value                            = p.inertia; end
-            if isfield(p, 'cgPos'),           V.Chassis.Body.sCG.Value                          = p.cgPos; end
-            if isfield(p, 'copPos'),          V.Chassis.Aero.sPressureCentre.Value              = p.copPos; end
-            if isfield(p, 'aeroCL'),          V.Chassis.Aero.CL.Value                           = p.aeroCL; end
-            if isfield(p, 'aeroCD'),          V.Chassis.Aero.CD.Value                           = p.aeroCD; end
-            if isfield(p, 'airDensity'),      V.Chassis.Aero.rho_air.Value                      = p.airDensity; end
-            if isfield(p, 'springK_F'),       V.Chassis.Spring.Axle1.K.Value                    = p.springK_F; end
-            if isfield(p, 'springK_R'),       V.Chassis.Spring.Axle2.K.Value                    = p.springK_R; end
-            if isfield(p, 'springPreload_F'), V.Chassis.Spring.Axle1.xPreload.Value             = p.springPreload_F; end
-            if isfield(p, 'springPreload_R'), V.Chassis.Spring.Axle2.xPreload.Value             = p.springPreload_R; end
-            if isfield(p, 'arbK_F'),          V.Chassis.SuspA1.AntiRollBar.k.Value              = p.arbK_F; end
-            if isfield(p, 'arbK_R'),          V.Chassis.SuspA2.AntiRollBar.k.Value              = p.arbK_R; end
-            if isfield(p, 'camber_F'),        V.Chassis.SuspA1.Linkage.Upright.aCamber.Value    = p.camber_F; end
-            if isfield(p, 'camber_R'),        V.Chassis.SuspA2.Linkage.Upright.aCamber.Value    = p.camber_R; end
-            if isfield(p, 'toe_F'),           V.Chassis.SuspA1.Linkage.Upright.aToe.Value       = p.toe_F; end
-            if isfield(p, 'toe_R'),           V.Chassis.SuspA2.Linkage.Upright.aToe.Value       = p.toe_R; end
-            if isfield(p, 'brakeMaxBar_F'),   V.Brakes.Axle1.Caliper.pMax.Value                 = p.brakeMaxBar_F; end
-            if isfield(p, 'brakeMaxBar_R'),   V.Brakes.Axle2.Caliper.pMax.Value                 = p.brakeMaxBar_R; end
+            vMap = batch_sim.Params.vehFieldMap();
+            for k = 1:size(vMap, 1)
+                fn = vMap{k, 1};
+                if isfield(p, fn)
+                    pPath = vMap{k, 2};
+                    V = setfield(V, pPath{:}, p.(fn));
+                end
+            end
             assignin('base', 'Vehicle', V);
 
             st = batch_sim.Params.structuralParams(p);
@@ -320,6 +303,31 @@ classdef Params
     end
 
     methods (Static, Access = private)
+        function tbl = vehFieldMap()
+            %VEHFIELDMAP Single source of truth mapping v2 param names to Vehicle struct paths.
+            tbl = { ...
+                'mass',            {'Chassis','Body','m','Value'}; ...
+                'inertia',         {'Chassis','Body','J','Value'}; ...
+                'cgPos',           {'Chassis','Body','sCG','Value'}; ...
+                'copPos',          {'Chassis','Aero','sPressureCentre','Value'}; ...
+                'aeroCL',          {'Chassis','Aero','CL','Value'}; ...
+                'aeroCD',          {'Chassis','Aero','CD','Value'}; ...
+                'airDensity',      {'Chassis','Aero','rho_air','Value'}; ...
+                'springK_F',       {'Chassis','Spring','Axle1','K','Value'}; ...
+                'springK_R',       {'Chassis','Spring','Axle2','K','Value'}; ...
+                'springPreload_F', {'Chassis','Spring','Axle1','xPreload','Value'}; ...
+                'springPreload_R', {'Chassis','Spring','Axle2','xPreload','Value'}; ...
+                'arbK_F',          {'Chassis','SuspA1','AntiRollBar','k','Value'}; ...
+                'arbK_R',          {'Chassis','SuspA2','AntiRollBar','k','Value'}; ...
+                'camber_F',        {'Chassis','SuspA1','Linkage','Upright','aCamber','Value'}; ...
+                'camber_R',        {'Chassis','SuspA2','Linkage','Upright','aCamber','Value'}; ...
+                'toe_F',           {'Chassis','SuspA1','Linkage','Upright','aToe','Value'}; ...
+                'toe_R',           {'Chassis','SuspA2','Linkage','Upright','aToe','Value'}; ...
+                'brakeMaxBar_F',   {'Brakes','Axle1','Caliper','pMax','Value'}; ...
+                'brakeMaxBar_R',   {'Brakes','Axle2','Caliper','pMax','Value'} ...
+            };
+        end
+
         function bindings = maskBindings(mdl)
             %MASKBINDINGS Active-variant-aware block path -> mask parameter -> bp_* mapping.
             v  = [mdl '/Vehicle/Vehicle'];

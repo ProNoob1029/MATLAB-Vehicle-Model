@@ -324,9 +324,8 @@ classdef Outputs
                 end
             end
 
-            kpiFields = {'lapTime','endTime','distance','nLap','maxVx','maxAx','minAx', ...
-                         'maxAbsGy','rmsRoll','rmsPitch','maxSlipAngle','energyWh', ...
-                         'maxLatDev','rmsLatDev','meanUndersteerGrad','minWheelFz','maxTireUsage'};
+            kpiFields = setdiff(fieldnames(batch_sim.Outputs.emptyMetrics()), ...
+                {'completed', 'stopReason'}, 'stable')';
 
             runIndex  = zeros(n, 1);
             tag       = strings(n, 1);

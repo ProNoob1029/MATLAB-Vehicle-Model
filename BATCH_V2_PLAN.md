@@ -97,18 +97,21 @@ Everything lives in a single `batch/` directory so the repository root remains i
 
 ```text
 batch/
-├── sm_car_batch.m              (~140 LOC)  Public entry point: struct, JSON file, or run table
-├── run_headless.bat            (~110 LOC)  Slim Windows CLI launcher (strict ASCII + CRLF)
-├── run_headless.sh             (~110 LOC)  Slim Linux/macOS CLI launcher (strict Unix LF)
-├── ui.html                     (~480 LOC)  Zero-dependency browser config builder (v2 schema)
-├── README.md                   (~150 lines) Concise user + developer docs (replaces .docx)
+├── sm_car_batch.m              (61 LOC)    Public entry point: struct, JSON file, or run table
+├── run_tests.m                 (209 LOC)   Fast zero-build self-test suite (checkcode + patches + unit tests)
+├── apply_model_patches.m       (507 LOC)   Idempotent .slx patch re-applier & verifier (10/10 checks)
+├── run_headless.bat            (~110 LOC)  Slim Windows CLI launcher (strict ASCII + CRLF) [Phase 3]
+├── run_headless.sh             (~110 LOC)  Slim Linux/macOS CLI launcher (strict Unix LF) [Phase 3]
+├── ui.html                     (~480 LOC)  Zero-dependency browser config builder (v2 schema) [Phase 3]
+├── README.md                   (~150 lines) Concise user + developer docs (replaces .docx) [Phase 3]
 └── +batch_sim/
-    ├── Config.m                (~140 LOC)  Minimal v2 schema (~10-12 fields), defaults, validation
-    ├── Params.m                (~200 LOC)  Single source of truth for all tunable params & bounds
-    ├── Engine.m                (~330 LOC)  Target cache/build, native RTP patch, multi-process runner + tiny Normal fallback
-    ├── Outputs.m               (~200 LOC)  SDI .mat export, lightweight metrics-only mode, signal filter, opt-in ZIP
-    ├── Monitor.m               (~180 LOC)  Live progress.json polling, stop_now/stop_lap, batch.log, manifest.csv, errors/
-    └── MonteCarlo.m            (~200 LOC)  Constrained Maximin LHS across all 3 param groups -> v2 JSON + design.csv
+    ├── Config.m                (380 LOC)   v2 schema, defaults, sweeps/table, JSON load/save, project bootstrap
+    ├── Params.m                (494 LOC)   Single source of truth for 27 params, bounds, dynamic bp_* binding
+    ├── Engine.m                (465 LOC)   Target cache/build, native RTP patch, serial/Normal execution, resume
+    ├── WorkerPool.m            (354 LOC)   Multi-process worker pool, atomic file queue, stall/timeout watchdog, exit guard
+    ├── Outputs.m               (461 LOC)   SDI .mat export, 19 KPIs (incl. FSAE), wildcard signal filter, opt-in ZIP
+    ├── Monitor.m               (213 LOC)   Live progress.json polling, stop_now/stop_lap, batch.log, manifest.csv, errors/
+    └── MonteCarlo.m            (~200 LOC)  Constrained Maximin LHS across all 3 param groups -> v2 JSON + design.csv [Phase 3]
 ```
 
 ### Codebase Reduction Summary (v1 vs. v2)
@@ -304,12 +307,13 @@ res = sm_car_batch(mc.configPath);
 ## 11. Phase 2 Completion Summary & Phase 3 Handoff Notes
 
 ### Phase 2 Deliverables (All Completed, Registered in `SSVT_FSAE.prj`, 0 `checkcode` Warnings)
-- **`batch/+batch_sim/Config.m`** — Minimal v2 JSON schema, `Config.new`, `Config.addRun`, `Config.addSweep` (Cartesian product), `Config.fromTable`, `Config.load`/`save`, validation & relative `outputDir` resolution.
-- **`batch/+batch_sim/Params.m`** — Single source of truth for all 27 parameters (25 runtime-tunable via 30 `bp_*` base variables + 2 compile-time `damperScale_F/R` structural keys), in-memory `bp_*` binding, RTP patching, and Normal-mode overrides.
-- **`batch/+batch_sim/Outputs.m`** — Unified `out.yout` extraction (`MFEval` & `MFMbody`), 14 scalar KPIs (`metrics.csv` joined with run params), recursive wildcard signal pruning preserving `OutBus` (`sm_car_plot_data` compatible), `-v7`/`-v7.3` SDI `.mat` export, optional ZIP.
+- **`batch/+batch_sim/Config.m`** — Minimal v2 JSON schema, `Config.new`, `Config.addRun`, `Config.addSweep` (Cartesian product), `Config.fromTable`, `Config.load`/`save`, `Config.ensureProjectLoaded`, validation & relative `outputDir` resolution.
+- **`batch/+batch_sim/Params.m`** — Single source of truth for all 27 parameters (25 runtime-tunable via 30 `bp_*` base variables + 2 compile-time `damperScale_F/R` structural keys), unified `vehFieldMap()`, dynamic active-variant `bp_*` binding, RTP patching, and Normal-mode overrides.
+- **`batch/+batch_sim/Outputs.m`** — Unified `out.yout` extraction (`MFEval` & `MFMbody`), 19 scalar KPIs (`metrics.csv` joined with run params), recursive wildcard signal pruning preserving `OutBus` (`sm_car_plot_data` compatible), `-v7`/`-v7.3` SDI `.mat` export, optional ZIP.
 - **`batch/+batch_sim/Monitor.m`** — Live `progress.json` polling (`[W1] #01 ... | t=... | ETA ...`), `batch.log`, atomic incremental `manifest.csv` & `metrics.csv`, `errors/`, `stop_now.flag` / `stop_lap.flag` helpers.
-- **`batch/+batch_sim/Engine.m`** — SHA-256 structural target cache (`work/targets/<12hex>/`, hashing maneuver, damper scales, `.slx` & `sm_car_ARTTU_*.xlsx` bytes, MATLAB release, C compiler), `SimCompilerOptimization='on'` + `SimscapeLogType='none'` in-memory Rapid build, dynamic atomic-queue multi-process `BelowNormal` headless workers, single-worker in-process runner, slim Normal fallback (`mode='normal'` / `preSimHook`), and R2026b `TerminateProcess` exit guard.
-- **`batch/sm_car_batch.m`** — Public entry point accepting struct, JSON path, or MATLAB `table` + top-level Name-Value overrides.
+- **`batch/+batch_sim/Engine.m`** — SHA-256 structural target cache (`work/targets/<12hex>/`, hashing maneuver, damper scales, `.slx` & `sm_car_ARTTU_*.xlsx` bytes, MATLAB release, C compiler), `SimCompilerOptimization='on'` + `SimscapeLogType='none'` in-memory Rapid build, single-worker compiled runner, slim Normal fallback (`mode='normal'` / `preSimHook`), and pause/resume record restoration.
+- **`batch/+batch_sim/WorkerPool.m`** — Multi-process `BelowNormal` headless worker pool, atomic file queue, fast `bootstrapWorker`, per-run stall/wall-time watchdog (`TIMEOUT` + single-worker kill & respawn), graceful worker-exit drain, and R2026b `TerminateProcess` headless exit guard.
+- **`batch/sm_car_batch.m`** — Thin (61 LOC) public entry point accepting struct, JSON path, or MATLAB `table` + top-level Name-Value overrides.
 
 ### Key R2026b Discoveries Resolved in Phase 2
 1. **`sm_lib/Body Elements/Inertia` for runtime `bp_mass`:** R2026b's built-in `Spherical Solid` leaves `Mass.Tunable = 'off'` even when `Mass_conf = 'runtime'`, causing `rapid_accel_target_utils` to ignore tuned `bp_mass`. Updated Patch 1C in `sm_car.slx` and `batch/apply_model_patches.m` (10/10 PASS) to keep `Body Mass and Inertia` as a zero-mass CG visual graphic and add sibling `Chassis Inertia` (`sm_lib/Body Elements/Inertia`, the only body element where `Mass.Tunable = 'on'` and `MomentsOfInertia.Tunable = 'on'`).
@@ -330,8 +334,8 @@ res = sm_car_batch(mc.configPath);
 - **`Monitor.m`:** Anchored live ETA to simulation-stepping wall time (eliminating `matlab_sim_host` startup skew) and rendered open-loop `10000` distance/lap sentinels as `--` / `0`.
 - **`Config.m`:** Added `resume`, `stallTimeoutS` (default `300 s`), `runTimeoutS` (default `0` = off), and RAM-bounded `defaultWorkers()` (`min(numCores-1, floor((ramGB-4)/2.5))`).
 - **`Params.m`:** Replaced blanket warning suppression with targeted link-override suppression and upgraded `maskBindings` to dynamic active-variant discovery (`activeChild` / `findChildByName` for springs, ARBs, linkages, `Transform Toe Camber`, brakes, and `Body Sensor`).
-- **`Engine.m` & `sm_car_batch.m`:** Targeted `quietSimWarnings` + hard error if Rapid Accelerator emits `"Unable to tune"`, fast worker bootstrap (`bootstrapWorker` reusing parent's `path` + minimal workspace vars), 2 s worker launch stagger, per-run stall & hard wall-time watchdog (`TIMEOUT` status + single-worker kill & respawn), pause/resume (`loadResumedRecords` restoring prior `OK` runs + clearing stale stop flags), Normal-mode model reuse + `SimMechanicsOpenEditorOnUpdate='off'` + live timer, clean `slprj/` + `.slxc` wipe on `rebuild=true`, and graceful worker-exit drain before `.queue/` removal.
-- **`batch/run_tests.m`:** Checked-in fast (~25 s, zero-build) self-test suite registered in `SSVT_FSAE.prj` (`checkcode` 0 warnings across 8 files, `apply_model_patches(verifyOnly=true)` 10/10, and unit tests for `Config`, `Params`, `Outputs`, `Monitor`, `Engine`).
+- **`Engine.m`, `WorkerPool.m` & `sm_car_batch.m`:** Split process orchestration, atomic file queue, stall/wall-time watchdog (`TIMEOUT` + single-worker kill & respawn), and R2026b `TerminateProcess` exit guard out of `Engine.m` (928 → 465 LOC) into dedicated `WorkerPool.m` (354 LOC); centralized project loading in `Config.ensureProjectLoaded()`, `vehFieldMap()` in `Params.m`, and `kpiFields` derivation in `Outputs.m`; targeted `quietSimWarnings` + hard error if Rapid Accelerator emits `"Unable to tune"`, fast `bootstrapWorker`, 2 s worker launch stagger, pause/resume (`loadResumedRecords`), Normal-mode model reuse + `SimMechanicsOpenEditorOnUpdate='off'` + live timer, clean `slprj/` + `.slxc` wipe on `rebuild=true`, and graceful worker-exit drain before `.queue/` removal.
+- **`batch/run_tests.m`:** Checked-in fast (~25 s, zero-build) self-test suite registered in `SSVT_FSAE.prj` (`checkcode` 0 warnings across all 9 files, `apply_model_patches(verifyOnly=true)` 10/10, and unit tests for `Config`, `Params`, `Outputs`, `Monitor`, `Engine`).
 
 ### Phase 3 Handoff Notes (New Thread)
 

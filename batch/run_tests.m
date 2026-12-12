@@ -12,18 +12,16 @@ function ok = run_tests()
 %     6. batch_sim.Monitor (progress.json ETA & sentinel, stop flags, manifest/metrics/errors)
 %     7. batch_sim.Engine (targetKeyHash determinism/solver/damper isolation)
 
-    shouldHalt = batchStartupOptionUsed && numel(dbstack) <= 2;
+    shouldHalt = batch_sim.WorkerPool.isTopLevelHeadless();
 
     try
         rootDir = batch_sim.Config.projectRoot();
-        if isempty(which('sm_car_outbus.sldd')) || isempty(which('sm_car_config_maneuver'))
-            openProject(fullfile(rootDir, 'SSVT_FSAE.prj'));
-        end
+        batch_sim.Config.ensureProjectLoaded();
 
         tmpDir = fullfile(rootDir, 'work', 'runs', '_self_tests');
         if isfolder(tmpDir), rmdir(tmpDir, 's'); end
         mkdir(tmpDir);
-        cClean = onCleanup(@() safe_rmdir(tmpDir));
+        cClean = onCleanup(@() batch_sim.WorkerPool.safeRmdir(tmpDir));
 
         % 1. checkcode
         test_checkcode(rootDir);
@@ -59,13 +57,13 @@ function ok = run_tests()
     catch ME
         fprintf(2, '\n[SELF-TEST FAILED] %s\n', getReport(ME, 'extended', 'hyperlinks', 'off'));
         if shouldHalt
-            batch_sim.Engine.haltIfHeadless(1);
+            batch_sim.WorkerPool.haltIfHeadless(1);
         end
         rethrow(ME);
     end
 
     if shouldHalt
-        batch_sim.Engine.haltIfHeadless(0);
+        batch_sim.WorkerPool.haltIfHeadless(0);
     end
 end
 
@@ -242,8 +240,4 @@ function close_if_loaded(mdl)
         if bdIsLoaded(mdl), close_system(mdl, 0); end
     catch
     end
-end
-
-function safe_rmdir(d)
-    if isfolder(d), try rmdir(d, 's'); catch, end; end
 end

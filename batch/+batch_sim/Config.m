@@ -7,21 +7,10 @@ classdef Config
             if nargin < 1 || isempty(maneuver)
                 maneuver = 'CRG Balkans';
             end
-            cfg = struct( ...
-                'outputDir',       '', ...
-                'workers',         batch_sim.Config.defaultWorkers(), ...
-                'mode',            'compiled', ...
-                'rebuild',         false, ...
-                'resume',          false, ...
-                'outputMode',      'full', ...
-                'signals',         {{}}, ...
-                'zipOutput',       false, ...
-                'continueOnError', true, ...
-                'stallTimeoutS',   300, ...
-                'runTimeoutS',     0, ...
-                'defaults',        struct('maneuver', char(maneuver), 'stopTime', [], 'params', struct()), ...
-                'runs',            {{}});
-
+            cfg = batch_sim.Config.defaultOptions();
+            cfg.outputDir = '';
+            cfg.defaults  = struct('maneuver', char(maneuver), 'stopTime', [], 'params', struct());
+            cfg.runs      = {};
             cfg = batch_sim.Config.applyOverrides(cfg, varargin{:});
         end
 
@@ -158,17 +147,18 @@ classdef Config
 
             raw = batch_sim.Config.applyOverrides(raw, varargin{:});
 
+            d   = batch_sim.Config.defaultOptions();
             cfg = struct();
-            cfg.workers         = max(1, round(double(batch_sim.Config.getField(raw, 'workers', batch_sim.Config.defaultWorkers()))));
-            cfg.mode            = lower(strtrim(char(batch_sim.Config.getField(raw, 'mode', 'compiled'))));
-            cfg.rebuild         = logical(batch_sim.Config.getField(raw, 'rebuild', false));
-            cfg.resume          = logical(batch_sim.Config.getField(raw, 'resume', false));
-            cfg.outputMode      = lower(strtrim(char(batch_sim.Config.getField(raw, 'outputMode', 'full'))));
-            cfg.signals         = batch_sim.Config.toCellStr(batch_sim.Config.getField(raw, 'signals', {}));
-            cfg.zipOutput       = logical(batch_sim.Config.getField(raw, 'zipOutput', false));
-            cfg.continueOnError = logical(batch_sim.Config.getField(raw, 'continueOnError', true));
-            cfg.stallTimeoutS   = max(0, double(batch_sim.Config.getField(raw, 'stallTimeoutS', 300)));
-            cfg.runTimeoutS     = max(0, double(batch_sim.Config.getField(raw, 'runTimeoutS', 0)));
+            cfg.workers         = max(1, round(double(batch_sim.Config.getField(raw, 'workers', d.workers))));
+            cfg.mode            = lower(strtrim(char(batch_sim.Config.getField(raw, 'mode', d.mode))));
+            cfg.rebuild         = logical(batch_sim.Config.getField(raw, 'rebuild', d.rebuild));
+            cfg.resume          = logical(batch_sim.Config.getField(raw, 'resume', d.resume));
+            cfg.outputMode      = lower(strtrim(char(batch_sim.Config.getField(raw, 'outputMode', d.outputMode))));
+            cfg.signals         = batch_sim.Config.toCellStr(batch_sim.Config.getField(raw, 'signals', d.signals));
+            cfg.zipOutput       = logical(batch_sim.Config.getField(raw, 'zipOutput', d.zipOutput));
+            cfg.continueOnError = logical(batch_sim.Config.getField(raw, 'continueOnError', d.continueOnError));
+            cfg.stallTimeoutS   = max(0, double(batch_sim.Config.getField(raw, 'stallTimeoutS', d.stallTimeoutS)));
+            cfg.runTimeoutS     = max(0, double(batch_sim.Config.getField(raw, 'runTimeoutS', d.runTimeoutS)));
 
             if ~any(strcmp(cfg.mode, {'compiled', 'normal'}))
                 error('batch_sim:InvalidMode', 'mode must be ''compiled'' or ''normal'' (got ''%s'').', cfg.mode);
@@ -287,6 +277,19 @@ classdef Config
             root = fileparts(fileparts(fileparts(mfilename('fullpath'))));
         end
 
+        function ensureProjectLoaded()
+            %ENSUREPROJECTLOADED Open SSVT_FSAE.prj if sm_car path or Vehicle workspace is missing.
+            rootDir = batch_sim.Config.projectRoot();
+            if isempty(which('sm_car_outbus.sldd')) || isempty(which('sm_car_config_maneuver')) || ...
+                    ~evalin('base', 'exist(''Vehicle'', ''var'')')
+                prjPath = fullfile(rootDir, 'SSVT_FSAE.prj');
+                if ~isfile(prjPath)
+                    error('batch_sim:MissingProject', 'Could not locate SSVT_FSAE.prj at %s.', prjPath);
+                end
+                openProject(prjPath);
+            end
+        end
+
         function n = defaultWorkers()
             %DEFAULTWORKERS Return core- and RAM-bounded worker count (leaves 1 core & ~4 GB for OS).
             nCores = 1;
@@ -323,6 +326,20 @@ classdef Config
     end
 
     methods (Static, Access = private)
+        function d = defaultOptions()
+            d = struct( ...
+                'workers',         batch_sim.Config.defaultWorkers(), ...
+                'mode',            'compiled', ...
+                'rebuild',         false, ...
+                'resume',          false, ...
+                'outputMode',      'full', ...
+                'signals',         {{}}, ...
+                'zipOutput',       false, ...
+                'continueOnError', true, ...
+                'stallTimeoutS',   300, ...
+                'runTimeoutS',     0);
+        end
+
         function s = applyOverrides(s, varargin)
             if mod(numel(varargin), 2) ~= 0
                 error('batch_sim:InvalidArgs', 'Overrides must be Name-Value pairs.');

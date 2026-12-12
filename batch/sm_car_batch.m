@@ -8,12 +8,14 @@ function res = sm_car_batch(input, varargin)
 %
 %   See also batch_sim.Config, batch_sim.Params, batch_sim.Engine, batch_sim.Monitor.
 
-    tBatch = tic;
-    shouldHalt = is_top_level_headless();
+    tBatch     = tic;
+    shouldHalt = batch_sim.WorkerPool.isTopLevelHeadless();
     exitCode   = 0;
 
     try
-        ensure_project_loaded();
+        batchDir = fileparts(mfilename('fullpath'));
+        if isempty(which('batch_sim.Config')), addpath(batchDir); end
+        batch_sim.Config.ensureProjectLoaded();
 
         cfg     = batch_sim.Config.load(input, varargin{:});
         monitor = batch_sim.Monitor(cfg);
@@ -55,47 +57,16 @@ function res = sm_car_batch(input, varargin)
             'nStopped',     nStop);
 
         clear cMon;
-        if nErr > 0
-            exitCode = 1;
-        end
+        if nErr > 0, exitCode = 1; end
     catch ME
         fprintf(2, '[sm_car_batch FATAL] %s\n', getReport(ME, 'extended', 'hyperlinks', 'off'));
         if shouldHalt
-            batch_sim.Engine.haltIfHeadless(1);
+            batch_sim.WorkerPool.haltIfHeadless(1);
         end
         rethrow(ME);
     end
 
     if shouldHalt
-        batch_sim.Engine.haltIfHeadless(exitCode);
+        batch_sim.WorkerPool.haltIfHeadless(exitCode);
     end
-end
-
-function ensure_project_loaded()
-    batchDir = fileparts(mfilename('fullpath'));
-    rootDir  = fileparts(batchDir);
-    if isempty(which('batch_sim.Config'))
-        addpath(batchDir);
-    end
-    if isempty(which('sm_car_outbus.sldd')) || isempty(which('sm_car_config_maneuver')) || ...
-            ~evalin('base', 'exist(''Vehicle'', ''var'')')
-        prjPath = fullfile(rootDir, 'SSVT_FSAE.prj');
-        if isfile(prjPath)
-            openProject(prjPath);
-        else
-            error('batch_sim:MissingProject', 'Could not locate SSVT_FSAE.prj at %s.', prjPath);
-        end
-    end
-end
-
-function tf = is_top_level_headless()
-    tf = false;
-    if ~batchStartupOptionUsed
-        return;
-    end
-    st = dbstack;
-    if numel(st) > 2
-        return;
-    end
-    tf = true;
 end
