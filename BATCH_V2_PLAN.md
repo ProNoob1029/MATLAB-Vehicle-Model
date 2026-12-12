@@ -91,7 +91,7 @@ All 6 isolated upstream commits + idempotent re-patch helper are committed on `b
 
 ---
 
-## 5. Phase 2: Slim `batch/` Architecture (`< 2,200 LOC`)
+## 5. Phase 2: Slim `batch/` Architecture (`< 2,200 LOC`) — **COMPLETED**
 
 Everything lives in a single `batch/` directory so the repository root remains identical to upstream.
 
@@ -298,4 +298,35 @@ res = sm_car_batch(mc.configPath);
 5. **`batch/+batch_sim/Engine.m`** — Structural target cache (`work/targets/<hash>/`), `bp_*` in-memory bind + `buildRapidAcceleratorTarget`, multi-worker runner (`workers` bounded processes), and slim Normal fallback (`mode = 'normal'` or custom hooks).
 6. **`batch/sm_car_batch.m`** — Public entry point (struct, JSON file, or run table) + headless exit guard.
 7. **Phase 2 Exit Gate:** `checkcode` 0 warnings across `batch/`, unit tests on `Config`/`Params`/`Outputs`, first live `bp_*` Rapid build + 3-worker E2E sweep (`WOT Braking` + `CRG Balkans`) verifying `progress.json`, `stop_now.flag` / `stop_lap.flag`, `metrics.csv`, and Normal fallback. Also register all new `batch/` files in `SSVT_FSAE.prj`.
+
+---
+
+## 11. Phase 2 Completion Summary & Phase 3 Handoff Notes
+
+### Phase 2 Deliverables (All Completed, Registered in `SSVT_FSAE.prj`, 0 `checkcode` Warnings)
+- **`batch/+batch_sim/Config.m`** — Minimal v2 JSON schema, `Config.new`, `Config.addRun`, `Config.addSweep` (Cartesian product), `Config.fromTable`, `Config.load`/`save`, validation & relative `outputDir` resolution.
+- **`batch/+batch_sim/Params.m`** — Single source of truth for all 27 parameters (25 runtime-tunable via 30 `bp_*` base variables + 2 compile-time `damperScale_F/R` structural keys), in-memory `bp_*` binding, RTP patching, and Normal-mode overrides.
+- **`batch/+batch_sim/Outputs.m`** — Unified `out.yout` extraction (`MFEval` & `MFMbody`), 14 scalar KPIs (`metrics.csv` joined with run params), recursive wildcard signal pruning preserving `OutBus` (`sm_car_plot_data` compatible), `-v7`/`-v7.3` SDI `.mat` export, optional ZIP.
+- **`batch/+batch_sim/Monitor.m`** — Live `progress.json` polling (`[W1] #01 ... | t=... | ETA ...`), `batch.log`, atomic incremental `manifest.csv` & `metrics.csv`, `errors/`, `stop_now.flag` / `stop_lap.flag` helpers.
+- **`batch/+batch_sim/Engine.m`** — SHA-256 structural target cache (`work/targets/<12hex>/`, hashing maneuver, damper scales, `.slx` & `sm_car_ARTTU_*.xlsx` bytes, MATLAB release, C compiler), `SimCompilerOptimization='on'` + `SimscapeLogType='none'` in-memory Rapid build, dynamic atomic-queue multi-process `BelowNormal` headless workers, single-worker in-process runner, slim Normal fallback (`mode='normal'` / `preSimHook`), and R2026b `TerminateProcess` exit guard.
+- **`batch/sm_car_batch.m`** — Public entry point accepting struct, JSON path, or MATLAB `table` + top-level Name-Value overrides.
+
+### Key R2026b Discoveries Resolved in Phase 2
+1. **`sm_lib/Body Elements/Inertia` for runtime `bp_mass`:** R2026b's built-in `Spherical Solid` leaves `Mass.Tunable = 'off'` even when `Mass_conf = 'runtime'`, causing `rapid_accel_target_utils` to ignore tuned `bp_mass`. Updated Patch 1C in `sm_car.slx` and `batch/apply_model_patches.m` (10/10 PASS) to keep `Body Mass and Inertia` as a zero-mass CG visual graphic and add sibling `Chassis Inertia` (`sm_lib/Body Elements/Inertia`, the only body element where `Mass.Tunable = 'on'` and `MomentsOfInertia.Tunable = 'on'`).
+2. **Direct `bp_alignL1/R1/L2/R2` binding for camber & toe:** Bound `[toe, -camber, 0]` / `[-toe, camber, 0]` directly onto the 4 `Transform Toe Camber` blocks' `RotationSequenceAngles` in memory during build so `camber_F/R` and `toe_F/R` compile natively into `rtp` without modifying `DWPUSH.slx`.
+3. **`SimscapeLogType = 'none'` at build & run time:** Prevents `matlab_sim_host` crashes when running compiled Rapid targets from isolated `.run_NNN` working directories and removes unnecessary Simscape logging overhead.
+4. **R2026b compiled target filename:** Rapid Accelerator builds `slprj/raccel/sm_car/sm_car.dll` on Windows (not `.exe`); `Engine.isValidTarget` checks `.dll`/`.exe`/`.so`/`.dylib`.
+
+### Phase 2 Exit Verification Results (`DESKTOP-DRAGOS`, R2026b + MSVC 2026)
+- **`checkcode`:** 0 warnings across all 7 `.m` files in `batch/`.
+- **`apply_model_patches(struct('verifyOnly', true))`:** 10/10 `[PASS]`.
+- **Unit tests:** `Config`, `Params`, `Outputs`, `Monitor`, `Engine.targetKeyHash` all PASS.
+- **Normal fallback E2E (`WOT Braking`, 3 s, 2 runs):** 2/2 OK (`base maxVx = 7.0248 m/s` vs `heavy 320 kg maxVx = 6.0806 m/s`), `preSimHook`, wildcard signal filter, `sm_car_plot_data`, `metrics.csv`, and ZIP verified.
+- **Rapid Accelerator E2E (`WOT Braking`, 6 s, 3 workers, `metrics` mode):** Target `9bf60de8f869` built in `1316.9 s` (**29 tunable `bp_*` vars**); 3/3 OK (`base = 15.8937 m/s` matching Phase 1 `15.8941 m/s`, `heavy_320 = 13.7571 m/s`, `wet_mu02 = 11.0660 m/s`), live `progress.json` polling logged, zero `.mat` files, `metrics.csv` verified. Cache-hit `stop_now.flag` cleanly stopped at `t = 2.00 s / 20.0 s` (`stopReason = 'stop_now'`, `1.29 MB` SDI `.mat` flushed).
+- **Rapid Accelerator E2E (`CRG Balkans` `MFMbody` + OpenCRG + Closed-Loop, 4 s, 3 workers):** Target `4ab7ef8d3db9` built in `1397.9 s` (**all 30 tunable `bp_*` vars** including `bp_vGain`); 3/3 OK (`dry_base = 14.6814 m/s`, `wet_mu045 = 14.7318 m/s` zero-rebuild `MFMbody` friction, `camber_heavy = 12.4572 m/s` with `mass=310, camber_F=-3, vGain=0.75`). Cache-hit `stop_lap.flag` mid-lap check completed cleanly and saved `MFMbody` `OutBus` passed `sm_car_plot_data` with `r_l` and `r_eff`.
+
+### Ready for Phase 3
+- Both `WOT Braking` (`work/targets/9bf60de8f869/`) and `CRG Balkans` (`work/targets/4ab7ef8d3db9/`) compiled targets are warm in `work/targets/` for fast Phase 3 verification!
+- Remaining Phase 3 deliverables: `batch/+batch_sim/MonteCarlo.m`, `batch/run_headless.bat` (ASCII + CRLF), `batch/run_headless.sh` (Unix LF), `batch/ui.html`, and `batch/README.md` (with Phase 4 v1 vs. v2 benchmark summary).
+
 
