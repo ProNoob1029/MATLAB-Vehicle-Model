@@ -12,6 +12,8 @@ function ok = run_tests()
 %     6. batch_sim.Monitor (progress.json ETA & sentinel, stop flags, manifest/metrics/errors)
 %     7. batch_sim.Engine (targetKeyHash determinism/solver/damper isolation)
 
+    batchDir = fileparts(mfilename('fullpath'));
+    if isempty(which('batch_sim.Config')), addpath(batchDir); end
     shouldHalt = batch_sim.WorkerPool.isTopLevelHeadless();
 
     try
@@ -114,6 +116,13 @@ function cfg2 = test_config(tmpDir)
         'VariableNames', {'tag','maneuver','stopTime','mass','muScale'});
     cfgT = batch_sim.Config.load(tbl);
     assert(numel(cfgT.runs) == 2 && cfgT.runs(2).params.mass == 290, 'fromTable failed');
+
+    % Unknown top-level / override / run keys must error cleanly
+    expectError(@() batch_sim.Config.new('WOT Braking', 'zipResults', true), 'batch_sim:UnknownOption');
+    badCfg = struct('outMode', 'metrics', 'runs', struct('tag', 'r1'));
+    expectError(@() batch_sim.Config.load(badCfg), 'batch_sim:UnknownOption');
+    badRun = struct('runs', struct('tag', 'r1', 'param', struct('mass', 260)));
+    expectError(@() batch_sim.Config.load(badRun), 'batch_sim:UnknownRunField');
 end
 
 function test_params()
@@ -240,4 +249,16 @@ function close_if_loaded(mdl)
         if bdIsLoaded(mdl), close_system(mdl, 0); end
     catch
     end
+end
+
+function expectError(fn, errId)
+    threw = false;
+    try
+        fn();
+    catch ME
+        assert(strcmp(ME.identifier, errId), ...
+            'Expected error "%s", got "%s": %s', errId, ME.identifier, ME.message);
+        threw = true;
+    end
+    assert(threw, 'Expected error "%s" was not thrown.', errId);
 end

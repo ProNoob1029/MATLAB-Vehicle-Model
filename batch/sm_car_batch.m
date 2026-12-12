@@ -8,13 +8,13 @@ function res = sm_car_batch(input, varargin)
 %
 %   See also batch_sim.Config, batch_sim.Params, batch_sim.Engine, batch_sim.Monitor.
 
-    tBatch     = tic;
+    tBatch   = tic;
+    batchDir = fileparts(mfilename('fullpath'));
+    if isempty(which('batch_sim.Config')), addpath(batchDir); end
     shouldHalt = batch_sim.WorkerPool.isTopLevelHeadless();
     exitCode   = 0;
 
     try
-        batchDir = fileparts(mfilename('fullpath'));
-        if isempty(which('batch_sim.Config')), addpath(batchDir); end
         batch_sim.Config.ensureProjectLoaded();
 
         cfg     = batch_sim.Config.load(input, varargin{:});

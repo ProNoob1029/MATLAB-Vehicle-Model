@@ -147,7 +147,14 @@ classdef Config
 
             raw = batch_sim.Config.applyOverrides(raw, varargin{:});
 
-            d   = batch_sim.Config.defaultOptions();
+            d = batch_sim.Config.defaultOptions();
+            allowedTop = [fieldnames(d); {'outputDir'; 'defaults'; 'runs'}];
+            rawFields  = fieldnames(raw);
+            badTop     = rawFields(~ismember(rawFields, allowedTop));
+            if ~isempty(badTop)
+                error('batch_sim:UnknownOption', 'Unknown config field "%s".', badTop{1});
+            end
+
             cfg = struct();
             cfg.workers         = max(1, round(double(batch_sim.Config.getField(raw, 'workers', d.workers))));
             cfg.mode            = lower(strtrim(char(batch_sim.Config.getField(raw, 'mode', d.mode))));
@@ -194,11 +201,17 @@ classdef Config
 
             normRuns = repmat(struct('index', 0, 'tag', '', 'maneuver', '', ...
                 'stopTime', [], 'params', struct(), 'preSimHook', []), numel(rawRunsCell), 1);
+            allowedRun = {'index', 'tag', 'maneuver', 'stopTime', 'params', 'preSimHook'};
             usedTags = {};
             for i = 1:numel(rawRunsCell)
                 r = rawRunsCell{i};
                 if ~isstruct(r)
                     error('batch_sim:InvalidRun', 'Run #%d must be a struct.', i);
+                end
+                rFields = fieldnames(r);
+                badRun  = rFields(~ismember(rFields, allowedRun));
+                if ~isempty(badRun)
+                    error('batch_sim:UnknownRunField', 'Run #%d has unknown field "%s".', i, badRun{1});
                 end
                 man = strtrim(char(batch_sim.Config.getField(r, 'maneuver', cfg.defaults.maneuver)));
                 if isempty(man)
@@ -344,15 +357,18 @@ classdef Config
             if mod(numel(varargin), 2) ~= 0
                 error('batch_sim:InvalidArgs', 'Overrides must be Name-Value pairs.');
             end
-            defFields = {'maneuver', 'stopTime', 'params'};
+            defFields  = {'maneuver', 'stopTime', 'params'};
+            allowedTop = [fieldnames(batch_sim.Config.defaultOptions()); {'outputDir'; 'defaults'; 'runs'}];
             for k = 1:2:numel(varargin)
                 nm = char(varargin{k});
                 vl = varargin{k+1};
                 if any(strcmp(nm, defFields))
                     if ~isfield(s, 'defaults') || ~isstruct(s.defaults), s.defaults = struct(); end
                     s.defaults.(nm) = vl;
-                else
+                elseif any(strcmp(nm, allowedTop))
                     s.(nm) = vl;
+                else
+                    error('batch_sim:UnknownOption', 'Unknown config option "%s".', nm);
                 end
             end
         end
