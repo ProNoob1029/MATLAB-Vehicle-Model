@@ -91,12 +91,80 @@ function report = patch_1c_sm_car(report, doSave)
     load_system('sm_car');
     changed = false;
 
-    bodyBlk = 'sm_car/Vehicle/Vehicle/Chassis/Body';
-    massBlk = [bodyBlk '/Body Mass and Inertia'];
-    if ~strcmp(get_param(massBlk, 'Mass_conf'), 'runtime') || ...
-       ~strcmp(get_param(massBlk, 'MomentsOfInertia_conf'), 'runtime')
-        set_param(massBlk, 'Mass_conf', 'runtime', 'MomentsOfInertia_conf', 'runtime');
-        report.changes{end+1} = '[1C] sm_car: Body Mass and Inertia -> runtime';
+    bodyBlk    = 'sm_car/Vehicle/Vehicle/Chassis/Body';
+    massBlk    = [bodyBlk '/Body Mass and Inertia'];
+    inertiaBlk = [bodyBlk '/Chassis Inertia'];
+
+    % Un-promote chassis_mass & chassis_inertia on Body mask first (so Body Mass
+    % and Inertia becomes a zero-mass CG graphic and mass/inertia live on
+    % sm_lib/Body Elements/Inertia where both Mass & MOI have Tunable='on').
+    mo = Simulink.Mask.get(bodyBlk);
+    pCg = mo.getParameter('hp_chassis_cg');
+    if ~strcmp(pCg.Tunable, 'on')
+        pCg.Tunable = 'on';
+        report.changes{end+1} = '[1C] sm_car: Body mask hp_chassis_cg Tunable=on';
+        changed = true;
+    end
+    for pName = {'chassis_mass', 'chassis_inertia'}
+        pm = mo.getParameter(pName{1});
+        if strcmp(pm.Type, 'promote')
+            oldVal    = pm.Value;
+            oldPrompt = pm.Prompt;
+            pm.Type     = 'edit';
+            pm.Value    = oldVal;
+            pm.Prompt   = oldPrompt;
+            pm.Evaluate = 'on';
+            pm.Tunable  = 'on';
+            report.changes{end+1} = sprintf('[1C] sm_car: Body mask %s promote->edit (Tunable=on)', pName{1});
+            changed = true;
+        elseif ~strcmp(pm.Tunable, 'on')
+            pm.Tunable = 'on';
+            report.changes{end+1} = sprintf('[1C] sm_car: Body mask %s Tunable=on', pName{1});
+            changed = true;
+        end
+    end
+
+    % Keep Spherical Solid as zero-mass CG visual graphic; move mass & inertia
+    % to sm_lib/Body Elements/Inertia (the only Body Element whose Mass mask
+    % parameter has Tunable='on' when Mass_conf='runtime' in R2026b).
+    if ~strcmp(get_param(massBlk, 'Mass'), '0') || ...
+       ~strcmp(get_param(massBlk, 'MomentsOfInertia'), '[0 0 0]') || ...
+       ~strcmp(get_param(massBlk, 'Mass_conf'), 'compiletime')
+        set_param(massBlk, ...
+            'InertiaType', 'Custom', ...
+            'BasedOnType', 'Mass', ...
+            'Mass_conf', 'compiletime', ...
+            'MomentsOfInertia_conf', 'compiletime', ...
+            'Mass', '0', ...
+            'MomentsOfInertia', '[0 0 0]', ...
+            'ProductsOfInertia', '[0 0 0]');
+        report.changes{end+1} = '[1C] sm_car: Body Mass and Inertia -> zero-mass CG visual graphic';
+        changed = true;
+    end
+
+    if getSimulinkBlockHandle(inertiaBlk) == -1
+        load_system('sm_lib');
+        mPos = get_param(massBlk, 'Position');
+        add_block('sm_lib/Body Elements/Inertia', inertiaBlk, ...
+            'Position', [mPos(1), mPos(4) + 25, mPos(3), mPos(4) + 65], ...
+            'Mass', 'chassis_mass', ...
+            'MassUnits', 'kg', ...
+            'Mass_conf', 'runtime', ...
+            'CenterOfMass', '[0 0 0]', ...
+            'MomentsOfInertia', 'chassis_inertia', ...
+            'MomentsOfInertiaUnits', 'kg*m^2', ...
+            'MomentsOfInertia_conf', 'runtime', ...
+            'ProductsOfInertia', '[0 0 0]');
+        cgPh  = get_param([bodyBlk '/Transform Body CG'], 'PortHandles');
+        inPh  = get_param(inertiaBlk, 'PortHandles');
+        inPort = [inPh.LConn, inPh.RConn];
+        add_line(bodyBlk, cgPh.RConn(1), inPort(1), 'autorouting', 'on');
+        report.changes{end+1} = '[1C] sm_car: added Chassis Inertia (sm_lib/Inertia) with runtime Mass & MOI';
+        changed = true;
+    elseif ~strcmp(get_param(inertiaBlk, 'Mass_conf'), 'runtime') || ...
+           ~strcmp(get_param(inertiaBlk, 'MomentsOfInertia_conf'), 'runtime')
+        set_param(inertiaBlk, 'Mass_conf', 'runtime', 'MomentsOfInertia_conf', 'runtime');
+        report.changes{end+1} = '[1C] sm_car: Chassis Inertia Mass/MOI -> runtime';
         changed = true;
     end
 
@@ -111,34 +179,6 @@ function report = patch_1c_sm_car(report, doSave)
     if ~strcmp(get_param(sensTx, 'TranslationCartesianOffset_conf'), 'runtime')
         set_param(sensTx, 'TranslationCartesianOffset_conf', 'runtime');
         report.changes{end+1} = '[1C] sm_car: Body Sensor/Transform Sensor Offset -> runtime';
-        changed = true;
-    end
-
-    mo = Simulink.Mask.get(bodyBlk);
-    for pName = {'hp_chassis_cg', 'chassis_inertia'}
-        p = mo.getParameter(pName{1});
-        if ~strcmp(p.Tunable, 'on')
-            p.Tunable = 'on';
-            report.changes{end+1} = sprintf('[1C] sm_car: Body mask %s Tunable=on', pName{1});
-            changed = true;
-        end
-    end
-
-    pm = mo.getParameter('chassis_mass');
-    if strcmp(pm.Type, 'promote')
-        oldVal    = pm.Value;
-        oldPrompt = pm.Prompt;
-        pm.Type     = 'edit';
-        pm.Value    = oldVal;
-        pm.Prompt   = oldPrompt;
-        pm.Evaluate = 'on';
-        pm.Tunable  = 'on';
-        set_param(massBlk, 'Mass', 'chassis_mass');
-        report.changes{end+1} = '[1C] sm_car: Body mask chassis_mass promote->edit (Tunable=on)';
-        changed = true;
-    elseif ~strcmp(pm.Tunable, 'on')
-        pm.Tunable = 'on';
-        report.changes{end+1} = '[1C] sm_car: Body mask chassis_mass Tunable=on';
         changed = true;
     end
 
@@ -402,10 +442,20 @@ function report = verify_all(report)
     load_system('sm_car');
     load_system('Tire_MFMbody');
 
+    inertiaBlk = 'sm_car/Vehicle/Vehicle/Chassis/Body/Chassis Inertia';
+    hasInertia = getSimulinkBlockHandle(inertiaBlk) ~= -1;
+    massTunableOk = false;
+    if hasInertia
+        moI = Simulink.Mask.get(inertiaBlk);
+        massTunableOk = strcmp(moI.getParameter('Mass').Tunable, 'on') && ...
+                        strcmp(get_param(inertiaBlk, 'Mass_conf'), 'runtime') && ...
+                        strcmp(get_param(inertiaBlk, 'MomentsOfInertia_conf'), 'runtime');
+    end
+
     checks = {
         '1C Body_Utilities sCG runtime',  strcmp(get_param('Body_Utilities/Body Sensor/Transform Sensor Offset', 'TranslationCartesianOffset_conf'), 'runtime')
-        '1C sm_car Body Mass runtime',    strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Body/Body Mass and Inertia', 'Mass_conf'), 'runtime')
-        '1C sm_car Body Inertia runtime', strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Body/Body Mass and Inertia', 'MomentsOfInertia_conf'), 'runtime')
+        '1C sm_car Body Visual Zero-Mass', strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Body/Body Mass and Inertia', 'Mass'), '0')
+        '1C sm_car Chassis Inertia Mass/MOI runtime+tunable', massTunableOk
         '1C sm_car Body sCG runtime',     strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Body/Transform Body CG', 'TranslationCartesianOffset_conf'), 'runtime')
         '1C sm_car Aero CoP runtime',     strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Aero/Transform Center of Pressure', 'TranslationCartesianOffset_conf'), 'runtime')
         '1D MFMbody LMUX ProvidedByInput', strcmp(get_param('Tire_MFMbody/MFMbody/Magic Formula Tire Force and Torque', 'ScalingCoefficientLMUXMode'), 'ProvidedByInput')
