@@ -69,16 +69,21 @@ classdef WorkerPool
                             end
 
                             hitRunCap = cfg.runTimeoutS > 0 && wallEl > cfg.runTimeoutS;
+                            stallCap  = cfg.stallTimeoutS;
+                            if isfinite(wLastProgT(w)) && wLastProgT(w) <= 1e-4
+                                stallCap = max(stallCap * 2, 600);
+                            end
                             hitStall  = cfg.stallTimeoutS > 0 && isfinite(wLastProgT(w)) && ...
-                                        (nowUtc - wLastProgWall(w)) > cfg.stallTimeoutS;
+                                        (nowUtc - wLastProgWall(w)) > stallCap;
                             if (hitRunCap || hitStall) && ~doneSet(a.runIndex)
                                 if hitStall
-                                    msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', w, wLastProgT(w), cfg.stallTimeoutS);
+                                    msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', w, wLastProgT(w), stallCap);
                                 else
                                     msg = sprintf('Worker W%d exceeded runTimeoutS (%.0fs).', w, cfg.runTimeoutS);
                                 end
                                 batch_sim.WorkerPool.kill(procs{w});
                                 batch_sim.WorkerPool.safeDelete(activeFile);
+                                batch_sim.WorkerPool.safeDelete(fullfile(a.runWorkDir, 'progress.json'));
                                 wLastRunIdx(w) = 0;
                                 [records, doneSet, procs, respawns] = batch_sim.WorkerPool.handleFailure( ...
                                     w, a.runIndex, 'TIMEOUT', msg, wallEl, queueDir, cfg, records, ...
@@ -164,6 +169,7 @@ classdef WorkerPool
                     targetDir  = targetDirs{idx};
                     runWorkDir = fullfile(cfg.outputDir, sprintf('.run_%03d', idx));
                     if ~isfolder(runWorkDir), mkdir(runWorkDir); end
+                    batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
 
                     tMeta = load(fullfile(targetDir, 'target_meta.mat'));
                     stopT = batch_sim.Engine.resolveStopTime(runSpec, tMeta.nativeStopTime);
@@ -274,8 +280,10 @@ classdef WorkerPool
             doneSet(idx) = true;
             records = batch_sim.Engine.recordAndPersist(records, idx, rec, cfg, monitor, true);
 
+            hasUnclaimed = any(arrayfun(@(i) ~doneSet(i) && ...
+                ~isfolder(fullfile(queueDir, sprintf('claim_%03d', i))), compiledIdx));
             if cfg.continueOnError && respawns < maxRespawns && ...
-                    ~batch_sim.Monitor.hasStopNow(cfg.outputDir) && any(~doneSet(compiledIdx))
+                    ~batch_sim.Monitor.hasStopNow(cfg.outputDir) && hasUnclaimed
                 respawns = respawns + 1;
                 monitor.log('[parallel] Respawning worker W%d after %s (attempt %d)...', w, lower(status), respawns);
                 procs{w} = batch_sim.WorkerPool.spawn(queueDir, w);
@@ -351,6 +359,9 @@ classdef WorkerPool
         function kill(p)
             if isempty(p) || ~batch_sim.WorkerPool.isAlive(p), return; end
             if p.isWin
+                if isfinite(p.pid) && p.pid > 0
+                    try system(sprintf('taskkill /F /T /PID %d >nul 2>&1', round(p.pid))); catch, end
+                end
                 try p.handle.Kill(); catch, end
             else
                 try system(sprintf('kill -TERM %d 2>/dev/null', round(p.pid))); catch, end

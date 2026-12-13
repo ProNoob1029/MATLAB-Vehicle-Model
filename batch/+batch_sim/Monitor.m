@@ -70,7 +70,7 @@ classdef Monitor < handle
                 return;
             end
             key = sprintf('W%d_R%d', workerId, runSpec.index);
-            if ~isKey(obj.simStartWall, key)
+            if ~isKey(obj.simStartWall, key) || (obj.simStartT(key) <= 1e-4 && prog.t > 1e-4)
                 obj.simStartWall(key) = wallElapsedS;
                 obj.simStartT(key)    = prog.t;
             end

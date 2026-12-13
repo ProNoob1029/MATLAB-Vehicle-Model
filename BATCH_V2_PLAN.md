@@ -231,6 +231,8 @@ res = sm_car_batch(mc.configPath);
   - Fix the `Vehicle.Chassis.TireA1`/`TireA2` alias in `Torque Vector 4 Motor` if that variant is ever needed.
 - **Fixed-Step Local Solver Opt-In:**
   - Phase 0B showed stock `2 ms` Backward Euler + `ode1` ran `2.8×` faster on an earlier vehicle config, but Phase 2 live testing on `Achilles_DWishbone` showed explicit `ode1` and `ode3` at `2 ms` both hit Simscape Multibody kinematic constraint violations on the stiff pushrod suspension (and upstream `sm_car_config_solver` calls `switchTarget`, re-enabling Mechanics Explorer). Keep `ode23t` (`variable step`) as default; any future opt-in study should evaluate implicit `ode14x` or smaller step sizes (`<= 0.5–1 ms`) with `SimMechanicsOpenEditorOnUpdate = 'off'` on both `WOT Braking` and `CRG Balkans`.
+- **Optional Live Terminal Dashboard (TUI):**
+  - Currently `Monitor.m` streams plain timestamped console lines mirrored to `batch.log`. Since active workers already flush `.run_NNN/progress.json` every `0.5 s` alongside `manifest.csv` and `metrics.csv`, an optional ANSI-refreshed TUI status dashboard (worker progress bars, ETA, RAM/CPU, interactive `stop_lap` / `stop_now` controls) can be layered on later without touching the simulation engine if deemed worth the extra LOC.
 
 ---
 
@@ -337,6 +339,20 @@ res = sm_car_batch(mc.configPath);
 2. **Opt-in Fixed-Step Solver Study (Optional Speed Lever, Phase 3/4):**
    - Live testing on `Achilles_DWishbone` showed explicit `ode1` and `ode3` at `2 ms` both hit Simscape Multibody kinematic constraint violations (`Spherical Bellcrank Shock` / `Spherical UA Upright`) on the stiff pushrod suspension (and upstream `sm_car_config_solver` calls `switchTarget` which re-enables Mechanics Explorer).
    - Keep `ode23t` (`variable step`) as the default; if fixed-step screening is revisited in Phase 3/4, evaluate implicit `ode14x` or smaller fixed steps (`<= 0.5–1 ms`) on both `WOT Braking` and `CRG Balkans` (`MFMbody`) before exposing `"solver": "fixed"`.
+3. **High-ROI Worker Speedup — Call Solver Patches in Parallel Workers (`batch/+batch_sim/WorkerPool.m`):**
+   - `bootstrapWorker` restores `workerPath`/`workerVars` directly, so `Config.ensureProjectLoaded()` skips `startup_sm_car.m` and **`limitDerivativePerturbations()` / `daesscSetMultibody()` never execute on worker processes** (v1 explicitly mirrored both in every worker).
+   - Add `try limitDerivativePerturbations(); catch, end` and `try daesscSetMultibody(); catch, end` inside `WorkerPool.bootstrapWorker`.
+4. **High-ROI RAM & Swap Fix on 16 GB Machines (`batch/+batch_sim/WorkerPool.m`, `batch/+batch_sim/Config.m`):**
+   - Live 3-worker `CRG Balkans` (`_p3_mc8`) peaked at `9.12 GB` MATLAB + `1.36 GB` `matlab_sim_host` (`0.57 GB` free RAM) because 4 MATLABs (1 coordinator + 3 workers) loaded `sm_car.slx` concurrently (`2 s` stagger).
+   - Serialize `loadSmCarQuiet()` across workers with a `.queue/load_gate.lock` (matching v1's serialized load peak) so only one worker hits the ~3 GB model-load spike at a time.
+   - Free ~2.0–2.5 GB coordinator RAM before spawning workers (close `sm_car` and clear heavy `IDatabase`/`MDatabase`/`DDatabase`/`Scene` after writing `batch_jobs.mat`, or have the coordinator run as Worker 1 and spawn `nWorkers - 1` children).
+   - Tighten `Config.defaultWorkers()` to account for coordinator + OS headroom on 16 GB machines.
+5. **Test `-nojvm` on Headless Rapid Workers (`batch/+batch_sim/WorkerPool.m`):**
+   - Verify whether R2026b `sim('sm_car', 'SimulationMode', 'rapid', ...)` works cleanly when worker processes launch with `-nojvm` (`WorkerPool` already has a pure-MATLAB `mkdir` fallback for `atomicClaim` and uses `.NET` `TerminateProcess` on Windows); if supported, enable `-nojvm` on workers to save another ~300–500 MB RAM per worker.
+6. **Verify `minWheelFz` & `maxTireUsage` KPIs (`batch/+batch_sim/Outputs.m`):**
+   - In `_p3_mc8` `metrics.csv`, `minWheelFz` reported `0.001` across all 8 runs (check whether `t >= 0.2 s` settling is too short or `MFMbody` `Fz` has a floor/sign convention) and `maxTireUsage` reported `67–73` (percentage vs `0–1` ratio). Verify/normalize both before ML dataset generation.
+7. **Add Regression Unit Tests (`batch/run_tests.m`):**
+   - Add tests covering multi-pass `--resume` in `metrics` mode (empty/`<missing>` `matFile` cells in `manifest.csv`), stale `progress.json` deletion before run start, and the expanded `Engine.targetKeyHash` fingerprint.
 
 #### Recommended Phase 3 Execution Order
 1. **`batch/+batch_sim/MonteCarlo.m`** (~200 LOC, register in `SSVT_FSAE.prj`) — Constrained Maximin LHS generator (`MonteCarlo.generate(maneuver, varargin)`) sampling across all 3 runtime parameter groups (chassis/aero, suspension/alignment, tire/env/driver) using `Params.specs()` bounds, outputting a v2 JSON config + ML-ready `design.csv`.

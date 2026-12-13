@@ -242,7 +242,10 @@ classdef Engine
 
                 matF = '';
                 if any(strcmp(manTbl.Properties.VariableNames, 'matFile'))
-                    matF = strtrim(char(manTbl.matFile(match)));
+                    rawMatF = manTbl.matFile(match);
+                    if ~ismissing(rawMatF)
+                        matF = strtrim(char(string(rawMatF)));
+                    end
                 end
                 if strcmp(cfg.outputMode, 'full') && (isempty(matF) || ~isfile(matF))
                     continue;
@@ -267,7 +270,9 @@ classdef Engine
                             if strcmp(kn, 'completed')
                                 records(i).metrics.(kn) = logical(val);
                             elseif strcmp(kn, 'stopReason')
-                                records(i).metrics.(kn) = char(string(val));
+                                if ~ismissing(val)
+                                    records(i).metrics.(kn) = char(string(val));
+                                end
                             else
                                 records(i).metrics.(kn) = double(val);
                             end
@@ -407,6 +412,7 @@ classdef Engine
                 stopT      = batch_sim.Engine.resolveStopTime(runSpec, tMeta.nativeStopTime);
                 runWorkDir = fullfile(cfg.outputDir, sprintf('.run_%03d', idx));
                 if ~isfolder(runWorkDir), mkdir(runWorkDir); end
+                batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
 
                 cTmr = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
                 rec  = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
@@ -437,6 +443,7 @@ classdef Engine
                 runSpec    = cfg.runs(idx);
                 runWorkDir = fullfile(cfg.outputDir, sprintf('.run_%03d', idx));
                 if ~isfolder(runWorkDir), mkdir(runWorkDir); end
+                batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
 
                 t0 = tic;
                 try

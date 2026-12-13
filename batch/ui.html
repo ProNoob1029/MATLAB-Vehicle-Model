@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>sm_car Batch v2 — Config Builder</title>
+<style>
+  :root {
+    --bg: #0f131a; --panel: #171d27; --panel2: #1e2633; --border: #2c3648;
+    --text: #e6ecf5; --muted: #93a1b8; --accent: #4c9aff; --accent2: #2dd4bf;
+    --warn: #f59e0b; --err: #ef4444; --ok: #22c55e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+           padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
+  header h1 span { color: var(--accent2); font-weight: 500; font-size: 12px; margin-left: 8px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+                 padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500; }
+  button:hover { border-color: var(--accent); color: #fff; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #08111f; font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { border-color: #5b252c; color: #fca5a5; }
+  button.danger:hover { background: #3f181d; }
+  button.sm { padding: 3px 7px; font-size: 11px; }
+  .layout { display: grid; grid-template-columns: minmax(340px, 430px) 1fr; gap: 14px; padding: 14px 18px; max-width: 1600px; margin: 0 auto; }
+  @media (max-width: 1020px) { .layout { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted);
+             display: flex; align-items: center; justify-content: space-between; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  label.fld { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+  label.chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; user-select: none; }
+  input[type="text"], input[type="number"], select, textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 5px 8px; font: 12px/1.35 inherit; width: 100%;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-top: 8px; }
+  .pill { display: inline-block; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 600; }
+  .pill.rt { background: rgba(34,197,94,0.16); color: #86efac; }
+  .pill.ct { background: rgba(245,158,11,0.18); color: #fcd34d; }
+  .pill.ok { background: rgba(34,197,94,0.18); color: #86efac; }
+  .pill.err { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .run-item { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px; margin-bottom: 8px; }
+  .run-item.active { border-color: var(--accent); }
+  .run-head { display: grid; grid-template-columns: 28px 1.2fr 1.2fr 82px auto; gap: 6px; align-items: center; }
+  .param-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; background: var(--bg); border: 1px solid var(--border);
+          border-radius: 5px; padding: 3px 6px; font-size: 11px; }
+  .chip input { width: 92px; padding: 2px 5px; font-size: 11px; }
+  .chip input.vec { width: 138px; }
+  .chip .rm { background: none; border: none; color: var(--muted); padding: 0 3px; cursor: pointer; font-size: 13px; }
+  .chip .rm:hover { color: var(--err); }
+  table.specs { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  table.specs th, table.specs td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--border); }
+  table.specs th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+  .spec-wrap { max-height: 310px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+  pre.json { margin: 0; background: #0a0d12; border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+             font: 11.5px/1.4 Consolas, "Cascadia Mono", monospace; max-height: 340px; overflow: auto; color: #cfe2ff; }
+  .status-box { padding: 7px 10px; border-radius: 6px; font-size: 12px; margin-bottom: 8px; }
+  .status-box.ok { background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.35); color: #bbf7d0; }
+  .status-box.err { background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.4); color: #fecaca; }
+  .status-box.warn { background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.4); color: #fde68a; }
+  .cli-bar { font: 11.5px/1.4 Consolas, monospace; background: #0a0d12; border: 1px solid var(--border);
+             border-radius: 5px; padding: 6px 9px; color: var(--accent2); margin-top: 8px; overflow-x: auto; white-space: nowrap; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .tab { background: var(--bg); border: 1px solid var(--border); padding: 4px 10px; border-radius: 5px; font-size: 11.5px; cursor: pointer; }
+  .tab.active { background: var(--accent); border-color: var(--accent); color: #08111f; font-weight: 600; }
+  .muted { color: var(--muted); font-size: 11px; }
+  .row-inline { display: flex; gap: 6px; align-items: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>sm_car Batch v2 Config Builder <span>13-field schema &middot; 27 Params.specs()</span></h1>
+  <div class="toolbar">
+    <input type="file" id="importFile" accept=".json" style="display:none">
+    <button onclick="document.getElementById('importFile').click()">Import JSON</button>
+    <button onclick="loadPreset()">Load Example</button>
+    <button onclick="copyJson()">Copy JSON</button>
+    <button class="primary" onclick="downloadJson()">Download JSON</button>
+  </div>
+</header>
+
+<div class="layout">
+  <!-- LEFT COLUMN: 13 Top-Level Options + Defaults -->
+  <div>
+    <div class="card">
+      <h2>Batch Options <span>11 top-level settings</span></h2>
+      <div class="grid2">
+        <label class="fld" style="grid-column:1/-1" title="Optional relative or absolute output folder; blank auto-generates work/runs/<timestamp>_<maneuver>">
+          outputDir (blank = auto)
+          <input type="text" id="outputDir" placeholder="work/runs/balkans_sweep_01" oninput="syncTop()">
+        </label>
+        <label class="fld" title="Parallel Rapid Accelerator workers (3 recommended on 4c/16 GB)">
+          workers
+          <input type="number" id="workers" min="1" max="64" step="1" oninput="syncTop()">
+        </label>
+        <label class="fld" title="compiled = Rapid Accelerator target cache; normal = Simulink Normal mode">
+          mode
+          <select id="mode" onchange="syncTop()">
+            <option value="compiled">compiled (Rapid Accel)</option>
+            <option value="normal">normal (Simulink)</option>
+          </select>
+        </label>
+        <label class="fld" title="metrics = 19 KPIs to metrics.csv only; full = SDI .mat + metrics.csv">
+          outputMode
+          <select id="outputMode" onchange="syncTop()">
+            <option value="metrics">metrics (KPIs CSV only)</option>
+            <option value="full">full (SDI .mat + CSV)</option>
+          </select>
+        </label>
+        <label class="fld" title="Kill & respawn worker if progress.json stalls (seconds; 0 disables)">
+          stallTimeoutS
+          <input type="number" id="stallTimeoutS" min="0" step="10" oninput="syncTop()">
+        </label>
+        <label class="fld" title="Hard per-run wall-time cap in seconds (0 = unlimited)">
+          runTimeoutS
+          <input type="number" id="runTimeoutS" min="0" step="30" oninput="syncTop()">
+        </label>
+        <label class="fld" style="grid-column:1/-1" title="Wildcard OutBus signal paths for outputMode='full' (comma-separated; empty = keep all)">
+          signals (comma-separated wildcards, full mode only)
+          <input type="text" id="signals" placeholder="VehBus.Chassis.Body.CG.*, DrvBus.Reference.*" oninput="syncTop()">
+        </label>
+      </div>
+      <div class="checks">
+        <label class="chk" title="Force rebuild of compiled Rapid Accelerator target"><input type="checkbox" id="rebuild" onchange="syncTop()"> rebuild</label>
+        <label class="chk" title="Skip runs already marked OK in outputDir/manifest.csv"><input type="checkbox" id="resume" onchange="syncTop()"> resume</label>
+        <label class="chk" title="Package .mat files and CSV/log metadata into outputDir.zip"><input type="checkbox" id="zipOutput" onchange="syncTop()"> zipOutput</label>
+        <label class="chk" title="Continue remaining runs if one fails or times out"><input type="checkbox" id="continueOnError" onchange="syncTop()"> continueOnError</label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Defaults <span>inherited by all runs</span></h2>
+      <div class="grid2">
+        <label class="fld" title="Native sm_car_config_maneuver event name">
+          defaults.maneuver
+          <input type="text" id="defManeuver" list="maneuverList" oninput="syncDefaults()">
+        </label>
+        <label class="fld" title="Leave empty to use maneuver native StopTime">
+          defaults.stopTime (s)
+          <input type="number" id="defStopTime" min="0.1" step="any" placeholder="native" oninput="syncDefaults()">
+        </label>
+      </div>
+      <datalist id="maneuverList"></datalist>
+      <div style="margin-top:10px">
+        <div class="row-inline" style="justify-content:space-between; margin-bottom:4px">
+          <span class="muted">defaults.params</span>
+          <div class="row-inline">
+            <select id="defParamPick" style="width:165px"></select>
+            <button class="sm" onclick="addDefaultParam()">+ Add</button>
+          </div>
+        </div>
+        <div id="defParamsBox" class="param-chips"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Cartesian Sweep Builder</h2>
+      <div class="grid2" style="margin-bottom:8px">
+        <label class="fld">
+          Tag Prefix (optional)
+          <input type="text" id="swPrefix" placeholder="sweep">
+        </label>
+        <label class="fld">
+          Maneuver Override (optional)
+          <input type="text" id="swManeuver" list="maneuverList" placeholder="use default">
+        </label>
+      </div>
+      <div id="sweepRows"></div>
+      <div class="row-inline" style="margin-top:8px; justify-content:space-between">
+        <button class="sm" onclick="addSweepAxis()">+ Sweep Axis</button>
+        <button class="primary sm" onclick="generateSweep()">Append Cartesian Runs</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT COLUMN: Runs + 27-Param Catalog + Live JSON -->
+  <div>
+    <div class="card">
+      <h2>
+        Runs (<span id="runCount">0</span>)
+        <span class="row-inline">
+          <button class="sm primary" onclick="addRun()">+ Add Run</button>
+          <button class="sm danger" onclick="clearRuns()">Clear</button>
+        </span>
+      </h2>
+      <div id="runsList"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        Parameter Catalog (27 Params.specs)
+        <span class="row-inline">
+          <input type="text" id="specFilter" placeholder="Filter params..." style="width:160px" oninput="renderSpecs()">
+        </span>
+      </h2>
+      <div class="tabs" id="groupTabs"></div>
+      <div class="spec-wrap">
+        <table class="specs">
+          <thead>
+            <tr>
+              <th>Param</th><th>Shape</th><th>Bounds</th><th>Units</th><th>Type</th><th>Base</th><th>Add To</th>
+            </tr>
+          </thead>
+          <tbody id="specBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        v2 JSON Preview
+        <span id="validBadge" class="pill ok">VALID</span>
+      </h2>
+      <div id="validationMsgs"></div>
+      <pre class="json" id="jsonOut"></pre>
+      <div class="cli-bar" id="cliPreview"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const MANEUVERS = [
+  "CRG Balkans", "CRG Balkans End", "CRG Dej Wide F", "CRG Germania F",
+  "CRG Hockenheim F", "Skidpad", "WOT Braking", "Double Lane Change",
+  "Double Lane Change ISO3888", "Slalom", "Constant Radius Closed-Loop",
+  "Turn", "Fishhook", "Sine with Dwell", "Ramp Steer",
+  "Straight Constant Speed", "Ice Patch", "Mallory Park"
+];
+
+// Exact mirror of batch/+batch_sim/Params.m specs() (27 entries)
+const PARAM_SPECS = [
+  { name:"mass",            len:1, lo:50,    hi:2000,  rt:true,  units:"kg",      group:"Chassis & Aero", base:255.07,             tip:"Sprung vehicle chassis mass (Chassis Inertia block)" },
+  { name:"inertia",         len:3, lo:1,     hi:10000, rt:true,  units:"kg*m^2",  group:"Chassis & Aero", base:[27, 74, 70],       tip:"Chassis principal moments of inertia [Ixx, Iyy, Izz]" },
+  { name:"cgPos",           len:3, lo:-5,    hi:5,     rt:true,  units:"m",       group:"Chassis & Aero", base:[-0.8232,0,0.3583], tip:"Chassis CG position [x, y, z] in vehicle frame" },
+  { name:"copPos",          len:3, lo:-5,    hi:5,     rt:true,  units:"m",       group:"Chassis & Aero", base:[-0.707,0,0.628],   tip:"Aerodynamic Center of Pressure [x, y, z]" },
+  { name:"aeroCL",          len:1, lo:-10,   hi:5,     rt:true,  units:"-",       group:"Chassis & Aero", base:-2.48,              tip:"Aerodynamic lift coefficient (negative = downforce)" },
+  { name:"aeroCD",          len:1, lo:0,     hi:5,     rt:true,  units:"-",       group:"Chassis & Aero", base:1.08,               tip:"Aerodynamic drag coefficient" },
+  { name:"airDensity",      len:1, lo:0.5,   hi:2.0,   rt:true,  units:"kg/m^3",  group:"Tire & Env",     base:1.225,              tip:"Ambient air density rho" },
+  { name:"springK_F",       len:1, lo:1000,  hi:5e5,   rt:true,  units:"N/m",     group:"Suspension",     base:78807.07,           tip:"Front coilover spring stiffness (L1 & R1)" },
+  { name:"springK_R",       len:1, lo:1000,  hi:5e5,   rt:true,  units:"N/m",     group:"Suspension",     base:56916.22,           tip:"Rear coilover spring stiffness (L2 & R2)" },
+  { name:"springPreload_F", len:1, lo:-0.2,  hi:0.2,   rt:true,  units:"m",       group:"Suspension",     base:0.008,              tip:"Front spring initial deflection / preload" },
+  { name:"springPreload_R", len:1, lo:-0.2,  hi:0.2,   rt:true,  units:"m",       group:"Suspension",     base:0.015,              tip:"Rear spring initial deflection / preload" },
+  { name:"arbK_F",          len:1, lo:0,     hi:5000,  rt:true,  units:"N*m/deg", group:"Suspension",     base:4.5626,             tip:"Front anti-roll bar torsional stiffness" },
+  { name:"arbK_R",          len:1, lo:0,     hi:5000,  rt:true,  units:"N*m/deg", group:"Suspension",     base:3.958,              tip:"Rear anti-roll bar torsional stiffness" },
+  { name:"camber_F",        len:1, lo:-10,   hi:10,    rt:true,  units:"deg",     group:"Suspension",     base:-1.0,               tip:"Front static camber angle (negative = top tilted in)" },
+  { name:"camber_R",        len:1, lo:-10,   hi:10,    rt:true,  units:"deg",     group:"Suspension",     base:-0.4,               tip:"Rear static camber angle" },
+  { name:"toe_F",           len:1, lo:-5,    hi:5,     rt:true,  units:"deg",     group:"Suspension",     base:-0.3,               tip:"Front static toe angle" },
+  { name:"toe_R",           len:1, lo:-5,    hi:5,     rt:true,  units:"deg",     group:"Suspension",     base:0.1,                tip:"Rear static toe angle" },
+  { name:"brakeMaxBar_F",   len:1, lo:1,     hi:300,   rt:true,  units:"bar",     group:"Chassis & Aero", base:60,                 tip:"Front brake caliper maximum pressure" },
+  { name:"brakeMaxBar_R",   len:1, lo:1,     hi:300,   rt:true,  units:"bar",     group:"Chassis & Aero", base:60,                 tip:"Rear brake caliper maximum pressure" },
+  { name:"muScale",         len:0, lo:0.05,  hi:3.0,   rt:true,  units:"-",       group:"Tire & Env",     base:1.0,                tip:"Tire friction scale: scalar or [FL, FR, RL, RR] (works on MFEval & MFMbody)" },
+  { name:"windForceN",      len:3, lo:-5000, hi:5000,  rt:true,  units:"N",       group:"Tire & Env",     base:[0, 0, 0],          tip:"External wind force vector [Fx, Fy, Fz] on vehicle" },
+  { name:"windDelay",       len:1, lo:0,     hi:1e6,   rt:true,  units:"s",       group:"Tire & Env",     base:30000,              tip:"Wind gust start delay time" },
+  { name:"windDuration",    len:1, lo:0,     hi:1e6,   rt:true,  units:"s",       group:"Tire & Env",     base:2,                  tip:"Wind gust duration" },
+  { name:"vGain",           len:1, lo:0.1,   hi:2.0,   rt:true,  units:"-",       group:"Tire & Env",     base:0.9,                tip:"Closed-loop driver target speed multiplier" },
+  { name:"finalLap",        len:1, lo:0,     hi:1000,  rt:true,  units:"laps",    group:"Tire & Env",     base:0,                  tip:"Stop after N laps (0 = disable lap limit, run until stopTime)" },
+  { name:"damperScale_F",   len:1, lo:0.1,   hi:5.0,   rt:false, units:"-",       group:"Compile-Time",   base:1.0,                tip:"Front damper force scale (compile-time TLU: triggers separate cached target)" },
+  { name:"damperScale_R",   len:1, lo:0.1,   hi:5.0,   rt:false, units:"-",       group:"Compile-Time",   base:1.0,                tip:"Rear damper force scale (compile-time TLU: triggers separate cached target)" }
+];
+const SPEC_BY_NAME = Object.fromEntries(PARAM_SPECS.map(s => [s.name, s]));
+
+let state = {
+  outputDir: "",
+  workers: 3,
+  mode: "compiled",
+  rebuild: false,
+  resume: false,
+  outputMode: "metrics",
+  signals: [],
+  zipOutput: false,
+  continueOnError: true,
+  stallTimeoutS: 300,
+  runTimeoutS: 0,
+  defaults: { maneuver: "CRG Balkans", stopTime: 120, params: { finalLap: 0 } },
+  runs: [
+    { tag: "dry_baseline", params: { muScale: 1.0, mass: 255.07 } },
+    { tag: "wet_camber",   params: { muScale: 0.70, mass: 270, camber_F: -2.2, arbK_R: 5.2 } }
+  ]
+};
+let selectedRunIdx = 0;
+let activeGroup = "All";
+let sweepAxes = [
+  { param: "muScale", values: "0.70, 0.85, 1.00" },
+  { param: "mass",    values: "255, 290" }
+];
+
+function fmtVal(v) {
+  return Array.isArray(v) ? v.join(", ") : String(v);
+}
+
+function parseParamValue(spec, rawStr) {
+  const txt = String(rawStr).trim().replace(/^\[|\]$/g, "");
+  if (!txt) return { err: "empty value" };
+  const parts = txt.split(/[\s,;]+/).filter(Boolean).map(Number);
+  if (parts.some(x => !Number.isFinite(x))) return { err: "must be finite numeric" };
+  if (spec.len === 0) {
+    if (parts.length !== 1 && parts.length !== 4) return { err: "must be 1 or 4 numbers [FL,FR,RL,RR]" };
+  } else if (parts.length !== spec.len) {
+    return { err: `requires ${spec.len} number(s)` };
+  }
+  if (parts.some(x => x < spec.lo || x > spec.hi)) {
+    return { err: `out of bounds [${spec.lo}, ${spec.hi}]` };
+  }
+  return { val: parts.length === 1 ? parts[0] : parts };
+}
+
+function hydrateTopControls() {
+  document.getElementById("outputDir").value       = state.outputDir || "";
+  document.getElementById("workers").value         = state.workers;
+  document.getElementById("mode").value            = state.mode;
+  document.getElementById("outputMode").value      = state.outputMode;
+  document.getElementById("stallTimeoutS").value   = state.stallTimeoutS;
+  document.getElementById("runTimeoutS").value     = state.runTimeoutS;
+  document.getElementById("signals").value         = (state.signals || []).join(", ");
+  document.getElementById("rebuild").checked       = !!state.rebuild;
+  document.getElementById("resume").checked        = !!state.resume;
+  document.getElementById("zipOutput").checked     = !!state.zipOutput;
+  document.getElementById("continueOnError").checked = !!state.continueOnError;
+  document.getElementById("defManeuver").value     = state.defaults.maneuver || "";
+  document.getElementById("defStopTime").value     = state.defaults.stopTime ?? "";
+}
+
+function syncTop() {
+  state.outputDir       = document.getElementById("outputDir").value.trim();
+  state.workers         = Math.max(1, parseInt(document.getElementById("workers").value || "1", 10));
+  state.mode            = document.getElementById("mode").value;
+  state.outputMode      = document.getElementById("outputMode").value;
+  state.stallTimeoutS   = Math.max(0, Number(document.getElementById("stallTimeoutS").value || 0));
+  state.runTimeoutS     = Math.max(0, Number(document.getElementById("runTimeoutS").value || 0));
+  state.signals         = document.getElementById("signals").value.split(",").map(s => s.trim()).filter(Boolean);
+  state.rebuild         = document.getElementById("rebuild").checked;
+  state.resume          = document.getElementById("resume").checked;
+  state.zipOutput       = document.getElementById("zipOutput").checked;
+  state.continueOnError = document.getElementById("continueOnError").checked;
+  renderOutput();
+}
+
+function syncDefaults() {
+  state.defaults.maneuver = document.getElementById("defManeuver").value.trim();
+  const st = document.getElementById("defStopTime").value.trim();
+  state.defaults.stopTime = st === "" ? null : Number(st);
+  renderOutput();
+}
+
+function renderDefParams() {
+  const box = document.getElementById("defParamsBox");
+  const entries = Object.entries(state.defaults.params || {});
+  if (!entries.length) {
+    box.innerHTML = '<span class="muted">No default parameter overrides.</span>';
+    return;
+  }
+  box.innerHTML = entries.map(([k, v]) => {
+    const sp = SPEC_BY_NAME[k];
+    const cls = sp && sp.len !== 1 ? "vec" : "";
+    return `<div class="chip" title="${sp ? sp.tip : ""}">
+      <b>${k}</b>
+      <input class="${cls}" value="${fmtVal(v)}" onchange="setDefaultParam('${k}', this.value)">
+      <span class="muted">${sp ? sp.units : ""}</span>
+      <button class="rm" onclick="delDefaultParam('${k}')">&times;</button>
+    </div>`;
+  }).join("");
+}
+
+function addDefaultParam(nameOpt) {
+  const name = nameOpt || document.getElementById("defParamPick").value;
+  const sp = SPEC_BY_NAME[name];
+  if (!sp) return;
+  if (!state.defaults.params) state.defaults.params = {};
+  state.defaults.params[name] = Array.isArray(sp.base) ? [...sp.base] : sp.base;
+  renderDefParams();
+  renderOutput();
+}
+
+function setDefaultParam(name, raw) {
+  const sp = SPEC_BY_NAME[name];
+  const parsed = sp ? parseParamValue(sp, raw) : { val: Number(raw) };
+  state.defaults.params[name] = parsed.err ? raw : parsed.val;
+  renderOutput();
+}
+
+function delDefaultParam(name) {
+  delete state.defaults.params[name];
+  renderDefParams();
+  renderOutput();
+}
+
+function renderRuns() {
+  document.getElementById("runCount").textContent = state.runs.length;
+  const list = document.getElementById("runsList");
+  if (!state.runs.length) {
+    list.innerHTML = '<div class="muted">No runs defined yet. Click "+ Add Run" or use the Cartesian Sweep Builder.</div>';
+    return;
+  }
+  if (selectedRunIdx >= state.runs.length) selectedRunIdx = state.runs.length - 1;
+  list.innerHTML = state.runs.map((r, i) => {
+    const pEntries = Object.entries(r.params || {});
+    const chips = pEntries.map(([k, v]) => {
+      const sp = SPEC_BY_NAME[k];
+      const cls = sp && sp.len !== 1 ? "vec" : "";
+      return `<div class="chip" title="${sp ? sp.tip : ""}">
+        <b>${k}</b>
+        <input class="${cls}" value="${fmtVal(v)}" onchange="setRunParam(${i}, '${k}', this.value)">
+        <button class="rm" onclick="delRunParam(${i}, '${k}')">&times;</button>
+      </div>`;
+    }).join("");
+    const opts = PARAM_SPECS.map(s => `<option value="${s.name}">${s.name}</option>`).join("");
+    return `<div class="run-item ${i === selectedRunIdx ? "active" : ""}" onclick="selectRun(${i})">
+      <div class="run-head">
+        <span class="muted">#${String(i + 1).padStart(2, "0")}</span>
+        <input type="text" value="${escapeAttr(r.tag || "")}" placeholder="tag" onchange="setRunField(${i}, 'tag', this.value)">
+        <input type="text" list="maneuverList" value="${escapeAttr(r.maneuver || "")}" placeholder="default maneuver" onchange="setRunField(${i}, 'maneuver', this.value)">
+        <input type="number" step="any" min="0.1" value="${r.stopTime ?? ""}" placeholder="stopTime" onchange="setRunField(${i}, 'stopTime', this.value)">
+        <span class="row-inline">
+          <button class="sm" title="Duplicate" onclick="event.stopPropagation(); dupRun(${i})">Dup</button>
+          <button class="sm danger" title="Remove" onclick="event.stopPropagation(); delRun(${i})">&times;</button>
+        </span>
+      </div>
+      <div class="param-chips">
+        ${chips || '<span class="muted">No param overrides (uses defaults)</span>'}
+        <select id="rpPick_${i}" style="width:130px;padding:2px 5px;font-size:11px" onclick="event.stopPropagation()">${opts}</select>
+        <button class="sm" onclick="event.stopPropagation(); addRunParam(${i})">+ Param</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function selectRun(i) {
+  if (selectedRunIdx === i) return;
+  selectedRunIdx = i;
+  renderRuns();
+}
+function addRun() {
+  state.runs.push({ tag: `run_${String(state.runs.length + 1).padStart(2, "0")}`, params: {} });
+  selectedRunIdx = state.runs.length - 1;
+  renderRuns(); renderOutput();
+}
+function dupRun(i) {
+  const clone = JSON.parse(JSON.stringify(state.runs[i]));
+  clone.tag = `${clone.tag || "run"}_copy`;
+  state.runs.splice(i + 1, 0, clone);
+  selectedRunIdx = i + 1;
+  renderRuns(); renderOutput();
+}
+function delRun(i) {
+  state.runs.splice(i, 1);
+  if (selectedRunIdx >= state.runs.length) selectedRunIdx = Math.max(0, state.runs.length - 1);
+  renderRuns(); renderOutput();
+}
+function clearRuns() {
+  state.runs = [];
+  selectedRunIdx = 0;
+  renderRuns(); renderOutput();
+}
+function setRunField(i, key, raw) {
+  if (key === "stopTime") {
+    if (raw.trim() === "") delete state.runs[i].stopTime;
+    else state.runs[i].stopTime = Number(raw);
+  } else if (key === "maneuver") {
+    if (raw.trim() === "") delete state.runs[i].maneuver;
+    else state.runs[i].maneuver = raw.trim();
+  } else {
+    state.runs[i][key] = raw.trim();
+  }
+  renderOutput();
+}
+function addRunParam(i, nameOpt) {
+  if (!state.runs[i]) return;
+  const name = nameOpt || document.getElementById(`rpPick_${i}`).value;
+  const sp = SPEC_BY_NAME[name];
+  if (!sp) return;
+  if (!state.runs[i].params) state.runs[i].params = {};
+  state.runs[i].params[name] = Array.isArray(sp.base) ? [...sp.base] : sp.base;
+  renderRuns(); renderOutput();
+}
+function setRunParam(i, name, raw) {
+  const sp = SPEC_BY_NAME[name];
+  const parsed = sp ? parseParamValue(sp, raw) : { val: Number(raw) };
+  state.runs[i].params[name] = parsed.err ? raw : parsed.val;
+  renderOutput();
+}
+function delRunParam(i, name) {
+  delete state.runs[i].params[name];
+  renderRuns(); renderOutput();
+}
+
+function renderSweepRows() {
+  const opts = PARAM_SPECS.filter(s => s.len === 1 || s.len === 0)
+    .map(s => `<option value="${s.name}">${s.name} (${s.units})</option>`).join("");
+  document.getElementById("sweepRows").innerHTML = sweepAxes.map((ax, i) => `
+    <div class="row-inline" style="margin-bottom:6px">
+      <select style="width:155px" onchange="sweepAxes[${i}].param=this.value">
+        ${opts.replace(`value="${ax.param}"`, `value="${ax.param}" selected`)}
+      </select>
+      <input type="text" value="${escapeAttr(ax.values)}" placeholder="e.g. 0.7, 0.85, 1.0" onchange="sweepAxes[${i}].values=this.value">
+      <button class="sm danger" onclick="sweepAxes.splice(${i},1); renderSweepRows()">&times;</button>
+    </div>`).join("");
+}
+function addSweepAxis() {
+  sweepAxes.push({ param: "camber_F", values: "-1.0, -2.0, -3.0" });
+  renderSweepRows();
+}
+function generateSweep() {
+  const axes = [];
+  for (const ax of sweepAxes) {
+    const sp = SPEC_BY_NAME[ax.param];
+    if (!sp) continue;
+    const vals = ax.values.split(",").map(s => s.trim()).filter(Boolean).map(Number);
+    if (!vals.length || vals.some(v => !Number.isFinite(v))) {
+      alert(`Sweep axis "${ax.param}" must contain comma-separated numbers.`);
+      return;
+    }
+    axes.push({ param: ax.param, vals });
+  }
+  if (!axes.length) return;
+  const prefix = document.getElementById("swPrefix").value.trim();
+  const manOvr = document.getElementById("swManeuver").value.trim();
+  let combos = [{}];
+  for (const ax of axes) {
+    const next = [];
+    for (const c of combos) {
+      for (const v of ax.vals) next.push({ ...c, [ax.param]: v });
+    }
+    combos = next;
+  }
+  for (const p of combos) {
+    const slug = Object.entries(p).map(([k, v]) => `${k}_${String(v).replace(".", "p").replace("-", "m")}`).join("__");
+    const run = { tag: prefix ? `${prefix}__${slug}` : slug, params: p };
+    if (manOvr) run.maneuver = manOvr;
+    state.runs.push(run);
+  }
+  renderRuns(); renderOutput();
+}
+
+function renderSpecs() {
+  const groups = ["All", "Chassis & Aero", "Suspension", "Tire & Env", "Compile-Time"];
+  document.getElementById("groupTabs").innerHTML = groups.map(g =>
+    `<button class="tab ${g === activeGroup ? "active" : ""}" onclick="activeGroup='${g}'; renderSpecs()">${g}</button>`
+  ).join("");
+  const q = (document.getElementById("specFilter").value || "").toLowerCase();
+  const rows = PARAM_SPECS.filter(s =>
+    (activeGroup === "All" || s.group === activeGroup) &&
+    (!q || s.name.toLowerCase().includes(q) || s.tip.toLowerCase().includes(q))
+  );
+  document.getElementById("specBody").innerHTML = rows.map(s => {
+    const shp = s.len === 0 ? "1 or 1x4" : (s.len === 1 ? "scalar" : `1x${s.len}`);
+    const badge = s.rt ? '<span class="pill rt">Runtime</span>' : '<span class="pill ct">Compile</span>';
+    return `<tr title="${escapeAttr(s.tip)}">
+      <td><b>${s.name}</b></td>
+      <td class="muted">${shp}</td>
+      <td class="muted">[${s.lo}, ${s.hi}]</td>
+      <td class="muted">${s.units}</td>
+      <td>${badge}</td>
+      <td class="muted">${fmtVal(s.base)}</td>
+      <td class="row-inline">
+        <button class="sm" onclick="addDefaultParam('${s.name}')">Def</button>
+        <button class="sm" onclick="addRunParam(selectedRunIdx, '${s.name}')">Run</button>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+function buildConfigObject() {
+  const out = {
+    outputDir: state.outputDir || "",
+    workers: state.workers,
+    mode: state.mode,
+    rebuild: !!state.rebuild,
+    resume: !!state.resume,
+    outputMode: state.outputMode,
+    signals: state.signals || [],
+    zipOutput: !!state.zipOutput,
+    continueOnError: !!state.continueOnError,
+    stallTimeoutS: state.stallTimeoutS,
+    runTimeoutS: state.runTimeoutS,
+    defaults: {
+      maneuver: state.defaults.maneuver || "CRG Balkans",
+      stopTime: state.defaults.stopTime,
+      params: state.defaults.params || {}
+    },
+    runs: state.runs.map(r => {
+      const rr = { tag: r.tag || "" };
+      if (r.maneuver) rr.maneuver = r.maneuver;
+      if (r.stopTime !== undefined && r.stopTime !== null && r.stopTime !== "") rr.stopTime = Number(r.stopTime);
+      rr.params = r.params || {};
+      return rr;
+    })
+  };
+  if (out.defaults.stopTime === null || out.defaults.stopTime === "" || !Number.isFinite(out.defaults.stopTime)) {
+    delete out.defaults.stopTime;
+  }
+  return out;
+}
+
+function validateConfig(cfg) {
+  const errs = [], warns = [];
+  if (!cfg.runs.length) errs.push("Config must include at least 1 run.");
+  if (!cfg.defaults.maneuver && cfg.runs.some(r => !r.maneuver)) errs.push("defaults.maneuver is required when a run omits maneuver.");
+  if (cfg.defaults.stopTime !== undefined && !(cfg.defaults.stopTime > 0)) errs.push("defaults.stopTime must be > 0.");
+  const checkParams = (pObj, ctx) => {
+    for (const [k, v] of Object.entries(pObj || {})) {
+      const sp = SPEC_BY_NAME[k];
+      if (!sp) { errs.push(`${ctx}: unknown param "${k}".`); continue; }
+      const res = parseParamValue(sp, fmtVal(v));
+      if (res.err) errs.push(`${ctx}.${k}: ${res.err}.`);
+      if (!sp.rt && cfg.mode === "compiled") warns.push(`${ctx}.${k} is compile-time (creates a separate cached target).`);
+    }
+  };
+  checkParams(cfg.defaults.params, "defaults.params");
+  cfg.runs.forEach((r, idx) => {
+    if (r.stopTime !== undefined && !(r.stopTime > 0)) errs.push(`Run #${idx + 1}: stopTime must be > 0.`);
+    checkParams(r.params, `Run #${idx + 1} (${r.tag || "untagged"})`);
+  });
+  if (cfg.outputMode === "metrics" && cfg.signals.length) {
+    warns.push("signals filter is only applied when outputMode is 'full'.");
+  }
+  return { errs, warns };
+}
+
+function renderOutput() {
+  const cfg = buildConfigObject();
+  const { errs, warns } = validateConfig(cfg);
+  const badge = document.getElementById("validBadge");
+  badge.className = "pill " + (errs.length ? "err" : "ok");
+  badge.textContent = errs.length ? `${errs.length} ERROR(S)` : "VALID v2";
+
+  let html = "";
+  if (errs.length) html += `<div class="status-box err">${errs.map(escapeHtml).join("<br>")}</div>`;
+  else html += `<div class="status-box ok">Schema valid &mdash; ${cfg.runs.length} run(s), 13 v2 top-level fields ready for sm_car_batch().</div>`;
+  if (warns.length) html += `<div class="status-box warn">${[...new Set(warns)].map(escapeHtml).join("<br>")}</div>`;
+  document.getElementById("validationMsgs").innerHTML = html;
+
+  document.getElementById("jsonOut").textContent = JSON.stringify(cfg, null, 2);
+  document.getElementById("cliPreview").textContent =
+    `batch\\run_headless.bat --config batch_config.json   |   ./batch/run_headless.sh --config batch_config.json`;
+}
+
+function downloadJson() {
+  const cfg = buildConfigObject();
+  const blob = new Blob([JSON.stringify(cfg, null, 2) + "\n"], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "batch_config.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function copyJson() {
+  const txt = document.getElementById("jsonOut").textContent;
+  navigator.clipboard.writeText(txt).then(() => alert("Copied v2 JSON to clipboard."));
+}
+
+function loadPreset() {
+  state = {
+    outputDir: "work/runs/balkans_setup_sweep",
+    workers: 3,
+    mode: "compiled",
+    rebuild: false,
+    resume: false,
+    outputMode: "metrics",
+    signals: [],
+    zipOutput: false,
+    continueOnError: true,
+    stallTimeoutS: 300,
+    runTimeoutS: 0,
+    defaults: { maneuver: "CRG Balkans", stopTime: 120, params: { finalLap: 0 } },
+    runs: [
+      { tag: "dry_baseline",    params: { muScale: 1.0, mass: 255.07 } },
+      { tag: "wet_stiff_rear",  params: { muScale: 0.70, mass: 270, arbK_R: 5.5, camber_F: -2.5 } },
+      { tag: "high_downforce",  params: { aeroCL: -2.9, aeroCD: 1.25, springK_F: 90000, vGain: 0.92 } }
+    ]
+  };
+  selectedRunIdx = 0;
+  hydrateTopControls(); renderDefParams(); renderRuns(); renderOutput();
+}
+
+document.getElementById("importFile").addEventListener("change", ev => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const obj = JSON.parse(reader.result);
+      state = {
+        outputDir: obj.outputDir || "",
+        workers: obj.workers ?? 3,
+        mode: obj.mode || "compiled",
+        rebuild: !!obj.rebuild,
+        resume: !!obj.resume,
+        outputMode: obj.outputMode || "full",
+        signals: Array.isArray(obj.signals) ? obj.signals : [],
+        zipOutput: !!obj.zipOutput,
+        continueOnError: obj.continueOnError !== false,
+        stallTimeoutS: obj.stallTimeoutS ?? 300,
+        runTimeoutS: obj.runTimeoutS ?? 0,
+        defaults: {
+          maneuver: obj.defaults?.maneuver || "CRG Balkans",
+          stopTime: obj.defaults?.stopTime ?? null,
+          params: obj.defaults?.params || {}
+        },
+        runs: Array.isArray(obj.runs) ? obj.runs : (obj.runs ? [obj.runs] : [])
+      };
+      selectedRunIdx = 0;
+      hydrateTopControls(); renderDefParams(); renderRuns(); renderOutput();
+    } catch (e) {
+      alert("Invalid JSON file: " + e.message);
+    }
+  };
+  reader.readAsText(file);
+  ev.target.value = "";
+});
+
+function escapeHtml(s) { return String(s).replace(/[&<>]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;" }[c])); }
+function escapeAttr(s) { return escapeHtml(s).replace(/"/g, "&quot;"); }
+
+// Init
+document.getElementById("maneuverList").innerHTML = MANEUVERS.map(m => `<option value="${m}">`).join("");
+document.getElementById("defParamPick").innerHTML = PARAM_SPECS.map(s => `<option value="${s.name}">${s.name}</option>`).join("");
+hydrateTopControls();
+renderDefParams();
+renderSweepRows();
+renderRuns();
+renderSpecs();
+renderOutput();
+</script>
+</body>
+</html>

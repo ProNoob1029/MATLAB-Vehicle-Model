@@ -10,7 +10,8 @@ function ok = run_tests()
 %     4. batch_sim.Params (validation, bounds, dynamic active-variant bindToModel)
 %     5. batch_sim.Outputs (17 KPIs incl. FSAE metrics, lapTime guard, signal filter, MAT/CSV/ZIP)
 %     6. batch_sim.Monitor (progress.json ETA & sentinel, stop flags, manifest/metrics/errors)
-%     7. batch_sim.Engine (targetKeyHash determinism/solver/damper isolation)
+%     7. batch_sim.Engine (targetKeyHash determinism/damper/file fingerprinting)
+%     8. batch_sim.MonteCarlo (constrained Maximin LHS, all 3 groups, design.csv + v2 JSON)
 
     batchDir = fileparts(mfilename('fullpath'));
     if isempty(which('batch_sim.Config')), addpath(batchDir); end
@@ -52,6 +53,14 @@ function ok = run_tests()
         % 7. Engine targetKeyHash
         test_engine_hash();
         fprintf('[PASS] batch_sim.Engine\n');
+
+        % 8. MonteCarlo
+        test_montecarlo(tmpDir);
+        fprintf('[PASS] batch_sim.MonteCarlo\n');
+
+        % 9. Launchers & UI schema alignment
+        test_cli_and_ui(rootDir);
+        fprintf('[PASS] Launchers (ASCII/CRLF/LF) & ui.html schema\n');
 
         clear cClean;
         ok = true;
@@ -234,6 +243,74 @@ function test_engine_hash()
     hDmp  = batch_sim.Engine.targetKeyHash('WOT Braking', st2);
     assert(strcmp(hVar1, hVar2) && numel(hVar1) == 12, 'targetKeyHash determinism failed');
     assert(~strcmp(hVar1, hDmp), 'targetKeyHash must distinguish damperScale');
+end
+
+function test_montecarlo(tmpDir)
+    mcDir = fullfile(tmpDir, 'mc_test');
+    mc1 = batch_sim.MonteCarlo.generate('CRG Balkans', 'nSamples', 8, ...
+        'seed', 7, 'outputDir', mcDir, 'outputMode', 'metrics', 'stopTime', 6);
+    assert(isfile(mc1.configPath) && isfile(mc1.designPath), 'MonteCarlo output files missing');
+    assert(numel(mc1.config.runs) == 8 && height(mc1.designTable) == 8, 'MonteCarlo sample count mismatch');
+    assert(mc1.designTable.isBaseline(1) && ~any(mc1.designTable.isBaseline(2:end)), 'Baseline row mismatch');
+    assert(all(mc1.designTable.frontRollShare >= 0.46 & mc1.designTable.frontRollShare <= 0.64), ...
+        'MonteCarlo roll-share constraint violated');
+    assert(all(mc1.designTable.brakeBias_F >= 0.50 & mc1.designTable.brakeBias_F <= 0.66), ...
+        'MonteCarlo brake-bias constraint violated');
+
+    % Verify determinism with same seed and JSON reload via Config.load
+    mc2 = batch_sim.MonteCarlo.generate('CRG Balkans', 'nSamples', 8, ...
+        'seed', 7, 'outputDir', fullfile(tmpDir, 'mc_test2'), 'outputMode', 'metrics', 'stopTime', 6);
+    assert(isequaln(mc1.designTable.mass, mc2.designTable.mass) && ...
+           isequaln(mc1.designTable.muScale, mc2.designTable.muScale), 'MonteCarlo seed determinism failed');
+    cfgLoaded = batch_sim.Config.load(mc1.configPath);
+    assert(numel(cfgLoaded.runs) == 8 && strcmp(cfgLoaded.outputMode, 'metrics'), 'MonteCarlo JSON reload failed');
+
+    % Group subset + ranges + unknown option rejection
+    mcSub = batch_sim.MonteCarlo.generate('WOT Braking', 'nSamples', 4, ...
+        'includeBaseline', false, 'groups', {'env'}, 'ranges', struct('muScale', [0.75 0.95]), ...
+        'outPrefix', fullfile(tmpDir, 'mc_sub'));
+    assert(isfile(mcSub.configPath) && isfile(mcSub.designPath), 'outPrefix output files missing');
+    assert(all(mcSub.designTable.muScale >= 0.75 & mcSub.designTable.muScale <= 0.95), 'Custom range ignored');
+    assert(~isfield(mcSub.config.runs(1).params, 'springK_F') && isfield(mcSub.config.runs(1).params, 'muScale'), ...
+        'Group subset leaked excluded group');
+    expectError(@() batch_sim.MonteCarlo.generate('CRG Balkans', 'badOpt', 1), 'batch_sim:UnknownOption');
+    expectError(@() batch_sim.MonteCarlo.generate('CRG Balkans', 'groups', {'bogus'}), 'batch_sim:InvalidGroups');
+end
+
+function test_cli_and_ui(rootDir)
+    batPath = fullfile(rootDir, 'batch', 'run_headless.bat');
+    shPath  = fullfile(rootDir, 'batch', 'run_headless.sh');
+    uiPath  = fullfile(rootDir, 'batch', 'ui.html');
+    assert(isfile(batPath) && isfile(shPath) && isfile(uiPath), 'Missing Phase 3 CLI/UI files');
+
+    batBytes = read_bytes(batPath);
+    assert(all(batBytes <= 127), 'run_headless.bat contains non-ASCII bytes');
+    lfIdx = find(batBytes == 10);
+    assert(~isempty(lfIdx) && all(lfIdx > 1) && all(batBytes(lfIdx - 1) == 13), ...
+        'run_headless.bat must use strict CRLF line endings');
+
+    shBytes = read_bytes(shPath);
+    assert(all(shBytes <= 127), 'run_headless.sh contains non-ASCII bytes');
+    assert(~any(shBytes == 13), 'run_headless.sh must use strict Unix LF line endings (no CR)');
+
+    uiTxt = fileread(uiPath);
+    specs = batch_sim.Params.specs();
+    for i = 1:size(specs, 1)
+        assert(contains(uiTxt, ['"' specs{i, 1} '"']), 'ui.html missing param spec "%s"', specs{i, 1});
+    end
+    topFields = {'outputDir','workers','mode','rebuild','resume','outputMode', ...
+        'signals','zipOutput','continueOnError','stallTimeoutS','runTimeoutS','defaults','runs'};
+    for i = 1:numel(topFields)
+        assert(contains(uiTxt, topFields{i}), 'ui.html missing top-level field "%s"', topFields{i});
+    end
+end
+
+function b = read_bytes(p)
+    fid = fopen(p, 'r');
+    assert(fid ~= -1, 'Cannot open file: %s', p);
+    c = onCleanup(@() fclose(fid));
+    b = fread(fid, inf, '*uint8');
+    clear c;
 end
 
 function ds = wrap_outbus(bus)
