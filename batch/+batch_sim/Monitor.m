@@ -184,14 +184,16 @@ classdef Monitor < handle
             p = batch_sim.Monitor.writeFlag(outputDir, 'stop_lap.flag');
         end
 
-        function tf = hasStopNow(dirPath)
+        function tf = hasStopNow(dirPath, checkParent)
+            if nargin < 2, checkParent = true; end
             tf = isfile(fullfile(dirPath, 'stop_now.flag')) || ...
-                 isfile(fullfile(fileparts(dirPath), 'stop_now.flag'));
+                 (checkParent && isfile(fullfile(fileparts(dirPath), 'stop_now.flag')));
         end
 
-        function tf = hasStopLap(dirPath)
+        function tf = hasStopLap(dirPath, checkParent)
+            if nargin < 2, checkParent = true; end
             tf = isfile(fullfile(dirPath, 'stop_lap.flag')) || ...
-                 isfile(fullfile(fileparts(dirPath), 'stop_lap.flag'));
+                 (checkParent && isfile(fullfile(fileparts(dirPath), 'stop_lap.flag')));
         end
 
         function prog = readProgress(runWorkDir)

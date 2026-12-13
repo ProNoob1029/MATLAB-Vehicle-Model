@@ -93,13 +93,15 @@ classdef Config
             end
             vars = tbl.Properties.VariableNames;
             defMan = 'CRG Balkans';
-            if any(strcmp(vars, 'maneuver'))
-                defMan = char(string(tbl.maneuver(1)));
+            if any(strcmp(vars, 'maneuver')) && ~ismissing(tbl.maneuver(1))
+                m1 = strtrim(char(string(tbl.maneuver(1))));
+                if ~isempty(m1), defMan = m1; end
             end
             cfg = batch_sim.Config.new(defMan, varargin{:});
             for i = 1:height(tbl)
-                if any(strcmp(vars, 'tag'))
-                    tag = char(string(tbl.tag(i)));
+                if any(strcmp(vars, 'tag')) && ~ismissing(tbl.tag(i))
+                    tag = strtrim(char(string(tbl.tag(i))));
+                    if isempty(tag), tag = sprintf('run_%02d', i); end
                 else
                     tag = sprintf('run_%02d', i);
                 end
@@ -112,7 +114,9 @@ classdef Config
                     if strcmp(vn, 'tag')
                         continue;
                     elseif strcmp(vn, 'maneuver')
-                        optArgs = [optArgs, {'maneuver', char(string(val))}]; %#ok<AGROW>
+                        if ~isempty(val) && ~all(ismissing(val))
+                            optArgs = [optArgs, {'maneuver', char(string(val))}]; %#ok<AGROW>
+                        end
                     elseif strcmp(vn, 'stopTime')
                         if ~isempty(val) && ~isnan(val)
                             optArgs = [optArgs, {'stopTime', double(val)}]; %#ok<AGROW>
@@ -156,16 +160,16 @@ classdef Config
             end
 
             cfg = struct();
-            cfg.workers         = max(1, round(double(batch_sim.Config.getField(raw, 'workers', d.workers))));
-            cfg.mode            = lower(strtrim(char(batch_sim.Config.getField(raw, 'mode', d.mode))));
-            cfg.rebuild         = logical(batch_sim.Config.getField(raw, 'rebuild', d.rebuild));
-            cfg.resume          = logical(batch_sim.Config.getField(raw, 'resume', d.resume));
-            cfg.outputMode      = lower(strtrim(char(batch_sim.Config.getField(raw, 'outputMode', d.outputMode))));
+            cfg.workers         = batch_sim.Config.validatePositiveInt(batch_sim.Config.getField(raw, 'workers', d.workers), 'workers');
+            cfg.mode            = lower(strtrim(batch_sim.Config.validateText(batch_sim.Config.getField(raw, 'mode', d.mode), 'mode')));
+            cfg.rebuild         = batch_sim.Config.validateScalarLogical(batch_sim.Config.getField(raw, 'rebuild', d.rebuild), 'rebuild');
+            cfg.resume          = batch_sim.Config.validateScalarLogical(batch_sim.Config.getField(raw, 'resume', d.resume), 'resume');
+            cfg.outputMode      = lower(strtrim(batch_sim.Config.validateText(batch_sim.Config.getField(raw, 'outputMode', d.outputMode), 'outputMode')));
             cfg.signals         = batch_sim.Config.toCellStr(batch_sim.Config.getField(raw, 'signals', d.signals));
-            cfg.zipOutput       = logical(batch_sim.Config.getField(raw, 'zipOutput', d.zipOutput));
-            cfg.continueOnError = logical(batch_sim.Config.getField(raw, 'continueOnError', d.continueOnError));
-            cfg.stallTimeoutS   = max(0, double(batch_sim.Config.getField(raw, 'stallTimeoutS', d.stallTimeoutS)));
-            cfg.runTimeoutS     = max(0, double(batch_sim.Config.getField(raw, 'runTimeoutS', d.runTimeoutS)));
+            cfg.zipOutput       = batch_sim.Config.validateScalarLogical(batch_sim.Config.getField(raw, 'zipOutput', d.zipOutput), 'zipOutput');
+            cfg.continueOnError = batch_sim.Config.validateScalarLogical(batch_sim.Config.getField(raw, 'continueOnError', d.continueOnError), 'continueOnError');
+            cfg.stallTimeoutS   = batch_sim.Config.validateNonNegScalar(batch_sim.Config.getField(raw, 'stallTimeoutS', d.stallTimeoutS), 'stallTimeoutS');
+            cfg.runTimeoutS     = batch_sim.Config.validateNonNegScalar(batch_sim.Config.getField(raw, 'runTimeoutS', d.runTimeoutS), 'runTimeoutS');
 
             if ~any(strcmp(cfg.mode, {'compiled', 'normal'}))
                 error('batch_sim:InvalidMode', 'mode must be ''compiled'' or ''normal'' (got ''%s'').', cfg.mode);
@@ -178,7 +182,9 @@ classdef Config
             if ~isstruct(rawDef), rawDef = struct(); end
             defMan   = batch_sim.Engine.canonicalizeManeuver(batch_sim.Config.getField(rawDef, 'maneuver', 'CRG Balkans'));
             defStop  = batch_sim.Config.getField(rawDef, 'stopTime', []);
-            if ~isempty(defStop), defStop = double(defStop); end
+            if ~isempty(defStop)
+                defStop = batch_sim.Config.validatePositiveScalar(defStop, 'defaults.stopTime');
+            end
             defPar   = batch_sim.Config.getField(rawDef, 'params', struct());
             if ~isstruct(defPar), defPar = struct(); end
             defPar   = batch_sim.Params.validateStruct(defPar);
@@ -219,10 +225,7 @@ classdef Config
                 end
                 st = batch_sim.Config.getField(r, 'stopTime', cfg.defaults.stopTime);
                 if ~isempty(st)
-                    st = double(st);
-                    if ~isscalar(st) || ~isfinite(st) || st <= 0
-                        error('batch_sim:InvalidStopTime', 'Run #%d stopTime must be a positive finite scalar.', i);
-                    end
+                    st = batch_sim.Config.validatePositiveScalar(st, sprintf('Run #%d stopTime', i));
                 end
                 rp = batch_sim.Config.getField(r, 'params', struct());
                 if ~isstruct(rp), rp = struct(); end
@@ -259,20 +262,26 @@ classdef Config
             elseif ~batch_sim.Config.isAbsolutePath(rawOut)
                 rawOut = fullfile(rootDir, rawOut);
             end
-            cfg.outputDir = rawOut;
+            cfg.outputDir = batch_sim.Config.stripTrailingSep(rawOut);
         end
 
         function save(cfg, jsonPath)
             %SAVE Write a v2 config struct to pretty-printed JSON.
             out = cfg;
-            if isfield(out, 'runs') && isstruct(out.runs)
-                runsCell = cell(numel(out.runs), 1);
-                for i = 1:numel(out.runs)
-                    r = out.runs(i);
-                    if isfield(r, 'preSimHook') && isa(r.preSimHook, 'function_handle')
-                        r.preSimHook = func2str(r.preSimHook);
-                    elseif isfield(r, 'preSimHook') && isempty(r.preSimHook)
-                        r = rmfield(r, 'preSimHook');
+            if isfield(out, 'runs') && (isstruct(out.runs) || iscell(out.runs))
+                if isstruct(out.runs)
+                    runsCell = num2cell(out.runs(:));
+                else
+                    runsCell = out.runs(:);
+                end
+                for i = 1:numel(runsCell)
+                    r = runsCell{i};
+                    if isstruct(r) && isfield(r, 'preSimHook')
+                        if isa(r.preSimHook, 'function_handle')
+                            r.preSimHook = func2str(r.preSimHook);
+                        elseif isempty(r.preSimHook)
+                            r = rmfield(r, 'preSimHook');
+                        end
                     end
                     runsCell{i} = r;
                 end
@@ -322,6 +331,15 @@ classdef Config
                 elseif usejava('jvm')
                     osBean = java.lang.management.ManagementFactory.getOperatingSystemMXBean();
                     ramBytes = double(osBean.getTotalPhysicalMemorySize());
+                elseif isunix
+                    if isfile('/proc/meminfo')
+                        txt = fileread('/proc/meminfo');
+                        tok = regexp(txt, 'MemTotal:\s*(\d+)\s*kB', 'tokens', 'once');
+                        if ~isempty(tok), ramBytes = str2double(tok{1}) * 1024; end
+                    elseif ismac
+                        [st, out] = system('sysctl -n hw.memsize');
+                        if st == 0, ramBytes = str2double(strtrim(out)); end
+                    end
                 end
                 if isfinite(ramBytes) && ramBytes > 0
                     ramGB = ramBytes / (1024^3);
@@ -368,7 +386,11 @@ classdef Config
                 vl = varargin{k+1};
                 if any(strcmp(nm, defFields))
                     if ~isfield(s, 'defaults') || ~isstruct(s.defaults), s.defaults = struct(); end
-                    s.defaults.(nm) = vl;
+                    if strcmp(nm, 'params') && isstruct(vl) && isfield(s.defaults, 'params') && isstruct(s.defaults.params)
+                        s.defaults.params = batch_sim.Config.mergeStructs(s.defaults.params, vl);
+                    else
+                        s.defaults.(nm) = vl;
+                    end
                 elseif any(strcmp(nm, allowedTop))
                     s.(nm) = vl;
                 else
@@ -410,6 +432,56 @@ classdef Config
 
         function tf = isAbsolutePath(p)
             tf = startsWith(p, '/') || startsWith(p, '\') || ~isempty(regexp(p, '^[A-Za-z]:[/\\]', 'once'));
+        end
+
+        function p = stripTrailingSep(p)
+            while numel(p) > 1 && (p(end) == '/' || p(end) == '\')
+                if numel(p) == 3 && p(2) == ':'
+                    break;
+                end
+                p(end) = [];
+            end
+        end
+
+        function v = validatePositiveInt(raw, name)
+            if ~isnumeric(raw) || ~isscalar(raw) || ~isfinite(raw) || raw < 1 || raw ~= floor(raw)
+                error('batch_sim:InvalidOption', '%s must be a positive integer.', name);
+            end
+            v = double(raw);
+        end
+
+        function v = validateNonNegScalar(raw, name)
+            if ~isnumeric(raw) || ~isscalar(raw) || ~isfinite(raw) || raw < 0
+                error('batch_sim:InvalidOption', '%s must be a non-negative finite number.', name);
+            end
+            v = double(raw);
+        end
+
+        function v = validatePositiveScalar(raw, name)
+            if ~isnumeric(raw) || ~isscalar(raw) || ~isfinite(raw) || raw <= 0
+                error('batch_sim:InvalidStopTime', '%s must be a positive finite scalar.', name);
+            end
+            v = double(raw);
+        end
+
+        function tf = validateScalarLogical(raw, name)
+            if islogical(raw) && isscalar(raw)
+                tf = raw;
+            elseif isnumeric(raw) && isscalar(raw) && isfinite(raw) && (raw == 0 || raw == 1)
+                tf = logical(raw);
+            else
+                error('batch_sim:InvalidOption', '%s must be a logical scalar (true/false).', name);
+            end
+        end
+
+        function txt = validateText(raw, name)
+            if ischar(raw) && (isempty(raw) || isrow(raw))
+                txt = raw;
+            elseif isstring(raw) && isscalar(raw) && ~ismissing(raw)
+                txt = char(raw);
+            else
+                error('batch_sim:InvalidOption', '%s must be a text scalar.', name);
+            end
         end
 
         function s = valSlug(v)

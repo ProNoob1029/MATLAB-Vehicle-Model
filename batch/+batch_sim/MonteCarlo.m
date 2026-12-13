@@ -18,12 +18,20 @@ classdef MonteCarlo
                 maneuver = 'CRG Balkans';
             end
             maneuver = batch_sim.Engine.canonicalizeManeuver(maneuver);
-            [opts, cfgArgs] = batch_sim.MonteCarlo.parseOptions(maneuver, varargin{:});
+            [opts, cfgArgs, defParams] = batch_sim.MonteCarlo.parseOptions(maneuver, varargin{:});
 
             prevRng = rng(opts.seed, 'twister');
             cRng    = onCleanup(@() rng(prevRng));
 
-            base    = batch_sim.MonteCarlo.defaultBaseline();
+            base = batch_sim.MonteCarlo.defaultBaseline();
+            if ~isempty(fieldnames(defParams))
+                dpFns = fieldnames(defParams);
+                for k = 1:numel(dpFns)
+                    if isfield(base, dpFns{k})
+                        base.(dpFns{k}) = defParams.(dpFns{k});
+                    end
+                end
+            end
             specMap = batch_sim.MonteCarlo.specsBoundsMap();
             nTotal  = opts.nSamples;
             nLhs    = nTotal - double(opts.includeBaseline);
@@ -125,7 +133,7 @@ classdef MonteCarlo
     end
 
     methods (Static, Access = private)
-        function [opts, cfgArgs] = parseOptions(maneuver, varargin)
+        function [opts, cfgArgs, defParams] = parseOptions(maneuver, varargin)
             if isscalar(varargin) && isstruct(varargin{1})
                 s = varargin{1};
                 fns = fieldnames(s);
@@ -173,6 +181,7 @@ classdef MonteCarlo
             opts.includeBaseline = logical(opts.includeBaseline);
             opts.groups          = batch_sim.MonteCarlo.normalizeGroups(opts.groups);
             if ~isstruct(opts.ranges), opts.ranges = struct(); end
+            batch_sim.MonteCarlo.validateRanges(opts.ranges);
             opts.outPrefix       = strtrim(char(string(opts.outPrefix)));
 
             if ~isempty(opts.finalLap)
@@ -226,13 +235,40 @@ classdef MonteCarlo
             end
         end
 
+        function validateRanges(ranges)
+            allowed = {'mass','aeroCL','aeroCD','camber_F','camber_R','toe_F','toe_R', ...
+                       'muScale','airDensity','vGain'};
+            fns = fieldnames(ranges);
+            for k = 1:numel(fns)
+                fn = fns{k};
+                if ~any(strcmp(allowed, fn))
+                    error('batch_sim:InvalidRanges', ...
+                        'Unsupported MonteCarlo range override "%s". Supported: %s.', ...
+                        fn, strjoin(allowed, ', '));
+                end
+                v = ranges.(fn);
+                if ~isnumeric(v) || numel(v) ~= 2 || any(~isfinite(v(:)))
+                    error('batch_sim:InvalidRanges', ...
+                        'MonteCarlo range "%s" must be a finite 2-element numeric vector [lo hi].', fn);
+                end
+            end
+        end
+
+        function cols = activeDimCols(groups)
+            cols = [];
+            if any(strcmp(groups, 'chassis')),    cols = [cols, 1:8];   end
+            if any(strcmp(groups, 'suspension')), cols = [cols, 9:18];  end
+            if any(strcmp(groups, 'env')),        cols = [cols, 19:23]; end
+            if isempty(cols), cols = 1:23; end
+        end
+
         function samples = sampleConstrainedLhs(nLhs, base, groups, ranges, specMap)
             if nLhs <= 0
                 samples = {};
                 return;
             end
             nDim  = 23;
-            nPool = max(300, 50 * nLhs);
+            nPool = min(max(300, 20 * nLhs), max(5000, 4 * nLhs));
             U     = batch_sim.MonteCarlo.latinHypercube(nPool, nDim);
 
             cands = cell(nPool, 1);
@@ -252,23 +288,24 @@ classdef MonteCarlo
                     'Only %d feasible setups found out of %d LHS candidates (need %d).', nOk, nPool, nLhs);
             end
             cands = cands(1:nOk);
-            candU = candU(1:nOk, :);
+            actCols = batch_sim.MonteCarlo.activeDimCols(groups);
+            candAct = candU(1:nOk, actCols);
 
-            % Greedy Maximin subset selection across multiple starts
+            % Greedy Maximin subset selection across multiple starts (active dims only)
             bestMin = -1;
             bestSel = 1:nLhs;
-            nTrials = min(40, nOk);
+            nTrials = min([40, nOk, max(5, floor(4000 / max(1, nLhs)))]);
             for t = 1:nTrials
                 sel    = zeros(1, nLhs);
                 sel(1) = t;
                 dMin   = inf(nOk, 1);
                 for s = 2:nLhs
-                    diffM = candU - candU(sel(s-1), :);
+                    diffM = candAct - candAct(sel(s-1), :);
                     dMin  = min(dMin, sqrt(sum(diffM .^ 2, 2)));
                     dMin(sel(1:(s-1))) = -1;
                     [~, sel(s)] = max(dMin);
                 end
-                pairMin = batch_sim.MonteCarlo.minPairwiseDist(candU(sel, :));
+                pairMin = batch_sim.MonteCarlo.minPairwiseDist(candAct(sel, :));
                 if pairMin > bestMin
                     bestMin = pairMin;
                     bestSel = sel;

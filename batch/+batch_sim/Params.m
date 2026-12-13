@@ -133,10 +133,15 @@ classdef Params
             defs.bp_alignR1         = [-rawV.toe_F,  rawV.camber_F, 0];
             defs.bp_alignL2         = [ rawV.toe_R, -rawV.camber_R, 0];
             defs.bp_alignR2         = [-rawV.toe_R,  rawV.camber_R, 0];
-            defs.bp_muFL            = 1.0;
-            defs.bp_muFR            = 1.0;
-            defs.bp_muRL            = 1.0;
-            defs.bp_muRR            = 1.0;
+            muDef                   = batch_sim.Params.readMuDefaults(mdl);
+            defs.bp_muFL_in         = muDef.muFL_in;
+            defs.bp_muFL_out        = muDef.muFL_out;
+            defs.bp_muFR_in         = muDef.muFR_in;
+            defs.bp_muFR_out        = muDef.muFR_out;
+            defs.bp_muRL_in         = muDef.muRL_in;
+            defs.bp_muRL_out        = muDef.muRL_out;
+            defs.bp_muRR_in         = muDef.muRR_in;
+            defs.bp_muRR_out        = muDef.muRR_out;
             defs.bp_windForceN      = [0, 0, 0];
             defs.bp_windDelay       = 30000.0;
             defs.bp_windDuration    = 2.0;
@@ -229,8 +234,14 @@ classdef Params
             st = batch_sim.Params.structuralParams(p);
             batch_sim.Params.applyStructural(st, baseline.Vehicle);
 
-            % Driver speed gain
-            if isfield(p, 'vGain') && evalin('base', 'exist(''Maneuver'', ''var'')')
+            % Driver speed gain (always restore maneuver baseline first to prevent cross-run leakage)
+            if isfield(baseline, 'Maneuver') && ~isempty(baseline.Maneuver)
+                M = baseline.Maneuver;
+                if isfield(p, 'vGain') && isstruct(M) && isfield(M, 'vGain') && isfield(M.vGain, 'Value')
+                    M.vGain.Value = p.vGain;
+                end
+                assignin('base', 'Maneuver', M);
+            elseif isfield(p, 'vGain') && evalin('base', 'exist(''Maneuver'', ''var'')')
                 M = evalin('base', 'Maneuver');
                 if isstruct(M) && isfield(M, 'vGain') && isfield(M.vGain, 'Value')
                     M.vGain.Value = p.vGain;
@@ -238,7 +249,12 @@ classdef Params
                 end
             end
 
-            % Friction scaling (both MFEval & MFMbody via RdBus.TyreScaling)
+            % Friction scaling (preserves road-native _in/_out asymmetry, e.g. Ice Patch)
+            if isfield(baseline, 'muDefaults') && isstruct(baseline.muDefaults)
+                muDef = baseline.muDefaults;
+            else
+                muDef = batch_sim.Params.readMuDefaults(mdl);
+            end
             muVec = [1, 1, 1, 1];
             if isfield(p, 'muScale')
                 muVec = batch_sim.Params.normalizeMu(p.muScale);
@@ -246,10 +262,10 @@ classdef Params
             muBlk = [mdl '/Road/Mu Scaling by Position'];
             if getSimulinkBlockHandle(muBlk) ~= -1
                 set_param(muBlk, ...
-                    'muFL_in',  num2str(muVec(1), 8), 'muFL_out', num2str(muVec(1), 8), ...
-                    'muFR_in',  num2str(muVec(2), 8), 'muFR_out', num2str(muVec(2), 8), ...
-                    'muRL_in',  num2str(muVec(3), 8), 'muRL_out', num2str(muVec(3), 8), ...
-                    'muRR_in',  num2str(muVec(4), 8), 'muRR_out', num2str(muVec(4), 8));
+                    'muFL_in',  num2str(muDef.muFL_in  * muVec(1), 8), 'muFL_out', num2str(muDef.muFL_out * muVec(1), 8), ...
+                    'muFR_in',  num2str(muDef.muFR_in  * muVec(2), 8), 'muFR_out', num2str(muDef.muFR_out * muVec(2), 8), ...
+                    'muRL_in',  num2str(muDef.muRL_in  * muVec(3), 8), 'muRL_out', num2str(muDef.muRL_out * muVec(3), 8), ...
+                    'muRR_in',  num2str(muDef.muRR_in  * muVec(4), 8), 'muRR_out', num2str(muDef.muRR_out * muVec(4), 8));
             end
 
             % Wind force
@@ -262,14 +278,33 @@ classdef Params
                     'tWind', num2str(wT, 8));
             end
 
-            % Check block: Final_lap + batchCtrlEnable
+            % Check block: Final_lap + batchCtrlEnable (restore baseline when finalLap omitted)
             chkBlk = [mdl '/Check'];
             if getSimulinkBlockHandle(chkBlk) ~= -1
                 if isfield(p, 'finalLap')
                     [fLap, tLap] = batch_sim.Params.resolveFinalLap(p.finalLap);
                     set_param(chkBlk, 'Final_lap', num2str(fLap), 'Time_Lap_Final', num2str(tLap));
+                elseif isfield(baseline, 'finalLap') && isfield(baseline, 'timeLapFinal')
+                    set_param(chkBlk, 'Final_lap', char(baseline.finalLap), ...
+                        'Time_Lap_Final', char(baseline.timeLapFinal));
                 end
                 set_param(chkBlk, 'batchCtrlEnable', num2str(double(logical(batchCtrlEnable))));
+            end
+        end
+
+        function muDef = readMuDefaults(mdl)
+            %READMUDEFAULTS Read road-native mu*_in / mu*_out mask defaults from sm_car.
+            muNames = {'muFL_in','muFL_out','muFR_in','muFR_out','muRL_in','muRL_out','muRR_in','muRR_out'};
+            muDef = struct();
+            muBlk = [mdl '/Road/Mu Scaling by Position'];
+            hasBlk = getSimulinkBlockHandle(muBlk) ~= -1;
+            for k = 1:numel(muNames)
+                v = 1.0;
+                if hasBlk
+                    raw = str2double(get_param(muBlk, muNames{k}));
+                    if isfinite(raw), v = raw; end
+                end
+                muDef.(muNames{k}) = v;
             end
         end
 
@@ -382,14 +417,14 @@ classdef Params
                 tcR2,                                                    'RotationSequenceAngles', 'bp_alignR2'; ...
                 brk,                                                     'brk_max_p_a1',           'bp_brakeMaxBar_F'; ...
                 brk,                                                     'brk_max_p_a2',           'bp_brakeMaxBar_R'; ...
-                mu,                                                      'muFL_in',                'bp_muFL'; ...
-                mu,                                                      'muFL_out',               'bp_muFL'; ...
-                mu,                                                      'muFR_in',                'bp_muFR'; ...
-                mu,                                                      'muFR_out',               'bp_muFR'; ...
-                mu,                                                      'muRL_in',                'bp_muRL'; ...
-                mu,                                                      'muRL_out',               'bp_muRL'; ...
-                mu,                                                      'muRR_in',                'bp_muRR'; ...
-                mu,                                                      'muRR_out',               'bp_muRR'; ...
+                mu,                                                      'muFL_in',                'bp_muFL_in'; ...
+                mu,                                                      'muFL_out',               'bp_muFL_out'; ...
+                mu,                                                      'muFR_in',                'bp_muFR_in'; ...
+                mu,                                                      'muFR_out',               'bp_muFR_out'; ...
+                mu,                                                      'muRL_in',                'bp_muRL_in'; ...
+                mu,                                                      'muRL_out',               'bp_muRL_out'; ...
+                mu,                                                      'muRR_in',                'bp_muRR_in'; ...
+                mu,                                                      'muRR_out',               'bp_muRR_out'; ...
                 wd,                                                      'fWind',                  'bp_windForceN'; ...
                 wd,                                                      'dWind',                  'bp_windDelay'; ...
                 wd,                                                      'tWind',                  'bp_windDuration'; ...
@@ -475,7 +510,18 @@ classdef Params
             end
             if isfield(runParams, 'muScale')
                 m = batch_sim.Params.normalizeMu(runParams.muScale);
-                ov.bp_muFL = m(1); ov.bp_muFR = m(2); ov.bp_muRL = m(3); ov.bp_muRR = m(4);
+                if isfield(baseDefaults, 'bp_muFL_in')
+                    ov.bp_muFL_in  = baseDefaults.bp_muFL_in  * m(1);
+                    ov.bp_muFL_out = baseDefaults.bp_muFL_out * m(1);
+                    ov.bp_muFR_in  = baseDefaults.bp_muFR_in  * m(2);
+                    ov.bp_muFR_out = baseDefaults.bp_muFR_out * m(2);
+                    ov.bp_muRL_in  = baseDefaults.bp_muRL_in  * m(3);
+                    ov.bp_muRL_out = baseDefaults.bp_muRL_out * m(3);
+                    ov.bp_muRR_in  = baseDefaults.bp_muRR_in  * m(4);
+                    ov.bp_muRR_out = baseDefaults.bp_muRR_out * m(4);
+                else
+                    ov.bp_muFL = m(1); ov.bp_muFR = m(2); ov.bp_muRL = m(3); ov.bp_muRR = m(4);
+                end
             end
             if isfield(runParams, 'windForceN') || isfield(runParams, 'windDelay') || isfield(runParams, 'windDuration')
                 [wF, wD, wT] = batch_sim.Params.resolveWind(runParams);

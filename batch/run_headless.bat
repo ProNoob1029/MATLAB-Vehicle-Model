@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 
 REM ============================================================================
 REM batch/run_headless.bat -- Headless v2 CLI launcher for sm_car_batch (Windows)
@@ -85,85 +85,113 @@ if /I "%~1"=="--stop-lap" (
     goto parse_args
 )
 set "ARG=%~1"
-if "!ARG:~0,1!"=="-" (
-    echo [ERROR] Unknown option: %~1
+goto check_unknown_arg
+
+:check_unknown_arg
+if "%ARG:~0,1%"=="-" (
+    echo [ERROR] Unknown option: %ARG%
     exit /b 2
 )
 if defined CONFIG_PATH (
-    echo [ERROR] Unexpected extra argument: %~1
+    echo [ERROR] Unexpected extra argument: %ARG%
     exit /b 2
 )
-set "CONFIG_PATH=%~1"
+set "CONFIG_PATH=%ARG%"
 shift
 goto parse_args
 
 :done_args
-if defined STOP_NOW_DIR (
-    call :write_stop_flag "%STOP_NOW_DIR%" "stop_now.flag"
-    exit /b !ERRORLEVEL!
-)
-if defined STOP_LAP_DIR (
-    call :write_stop_flag "%STOP_LAP_DIR%" "stop_lap.flag"
-    exit /b !ERRORLEVEL!
-)
+if defined STOP_NOW_DIR goto do_stop_now
+if defined STOP_LAP_DIR goto do_stop_lap
+goto check_config
+
+:do_stop_now
+call :write_stop_flag "%STOP_NOW_DIR%" "stop_now.flag"
+exit /b %ERRORLEVEL%
+
+:do_stop_lap
+call :write_stop_flag "%STOP_LAP_DIR%" "stop_lap.flag"
+exit /b %ERRORLEVEL%
+
+:check_config
 
 if not defined CONFIG_PATH (
     echo [ERROR] Missing config file. Pass --config ^<file.json^> or see --help.
     exit /b 2
 )
 
-call :resolve_path "%CONFIG_PATH%" CONFIG_ABS
+call :resolve_path "%CONFIG_PATH%" CONFIG_ABS "%ORIG_DIR%"
 if not exist "%CONFIG_ABS%" (
     echo [ERROR] Config file not found: %CONFIG_ABS%
     exit /b 2
 )
 
 set "OVR_ARGS="
-if defined WORKERS_OVR (
-    set "W_BAD="
-    for /f "delims=0123456789" %%X in ("!WORKERS_OVR!") do set "W_BAD=%%X"
-    if defined W_BAD goto bad_workers
-    if !WORKERS_OVR! LSS 1 goto bad_workers
-    set "OVR_ARGS=!OVR_ARGS!, 'workers', !WORKERS_OVR!"
+if not defined WORKERS_OVR goto check_mode
+set "W_BAD="
+for /f "delims=0123456789" %%X in ("%WORKERS_OVR%") do set "W_BAD=%%X"
+if defined W_BAD goto bad_workers
+if "%WORKERS_OVR:~0,1%"=="0" goto bad_workers
+set "OVR_ARGS=%OVR_ARGS%, 'workers', %WORKERS_OVR%"
+
+:check_mode
+if not defined MODE_OVR goto check_outmode
+if /I "%MODE_OVR%"=="compiled" (
+    set "OVR_ARGS=%OVR_ARGS%, 'mode', 'compiled'"
+    goto check_outmode
 )
-if defined MODE_OVR (
-    set "MODE_ESC=!MODE_OVR:'=''!"
-    set "OVR_ARGS=!OVR_ARGS!, 'mode', '!MODE_ESC!'"
+if /I "%MODE_OVR%"=="normal" (
+    set "OVR_ARGS=%OVR_ARGS%, 'mode', 'normal'"
+    goto check_outmode
 )
-if defined OUTMODE_OVR (
-    set "OUTMODE_ESC=!OUTMODE_OVR:'=''!"
-    set "OVR_ARGS=!OVR_ARGS!, 'outputMode', '!OUTMODE_ESC!'"
+echo [ERROR] --mode must be 'compiled' or 'normal'.
+exit /b 2
+
+:check_outmode
+if not defined OUTMODE_OVR goto check_outdir
+if /I "%OUTMODE_OVR%"=="full" (
+    set "OVR_ARGS=%OVR_ARGS%, 'outputMode', 'full'"
+    goto check_outdir
 )
-if defined OUTDIR_OVR (
-    call :resolve_path "%OUTDIR_OVR%" OUTDIR_ABS
-    set "OUTDIR_ESC=!OUTDIR_ABS:'=''!"
-    set "OVR_ARGS=!OVR_ARGS!, 'outputDir', '!OUTDIR_ESC!'"
+if /I "%OUTMODE_OVR%"=="metrics" (
+    set "OVR_ARGS=%OVR_ARGS%, 'outputMode', 'metrics'"
+    goto check_outdir
 )
-if "%REBUILD_OVR%"=="1" set "OVR_ARGS=!OVR_ARGS!, 'rebuild', true"
-if "%RESUME_OVR%"=="1" set "OVR_ARGS=!OVR_ARGS!, 'resume', true"
-if "%ZIP_OVR%"=="1" set "OVR_ARGS=!OVR_ARGS!, 'zipOutput', true"
+echo [ERROR] --output-mode must be 'full' or 'metrics'.
+exit /b 2
+
+:check_outdir
+if not defined OUTDIR_OVR goto check_flags
+call :resolve_path "%OUTDIR_OVR%" OUTDIR_ABS "%ROOT_DIR%"
+set "OUTDIR_ESC=%OUTDIR_ABS:'=''%"
+set "OVR_ARGS=%OVR_ARGS%, 'outputDir', '%OUTDIR_ESC%'"
+
+:check_flags
+if "%REBUILD_OVR%"=="1" set "OVR_ARGS=%OVR_ARGS%, 'rebuild', true"
+if "%RESUME_OVR%"=="1" set "OVR_ARGS=%OVR_ARGS%, 'resume', true"
+if "%ZIP_OVR%"=="1" set "OVR_ARGS=%OVR_ARGS%, 'zipOutput', true"
 
 call :find_matlab
-if not defined MATLAB_BIN (
+if not defined MATLAB_CMD (
     echo [ERROR] Could not locate matlab.exe. Add MATLAB\bin to PATH or set MATLAB_EXE.
     exit /b 1
 )
 
 set "BATCH_ESC=%BATCH_DIR:'=''%"
 set "CFG_ESC=%CONFIG_ABS:'=''%"
-set "ML_CMD=addpath('%BATCH_ESC%'); sm_car_batch('%CFG_ESC%'!OVR_ARGS!);"
+set "ML_CMD=addpath('%BATCH_ESC%'); sm_car_batch('%CFG_ESC%'%OVR_ARGS%);"
 
 set "SM_CAR_HEADLESS=1"
 cd /d "%ROOT_DIR%"
-echo [batch] MATLAB : %MATLAB_BIN%
+echo [batch] MATLAB : %MATLAB_CMD%
 echo [batch] Config : %CONFIG_ABS%
-"%MATLAB_BIN%" -batch "%ML_CMD%"
+"%MATLAB_CMD%" -batch "%ML_CMD%"
 set "RC=%ERRORLEVEL%"
 cd /d "%ORIG_DIR%"
 exit /b %RC%
 
 :write_stop_flag
-call :resolve_path "%~1" FLAG_DIR
+call :resolve_path "%~1" FLAG_DIR "%ORIG_DIR%"
 if not exist "%FLAG_DIR%" mkdir "%FLAG_DIR%"
 >"%FLAG_DIR%\%~2" echo %DATE% %TIME%
 if errorlevel 1 (
@@ -175,6 +203,7 @@ exit /b 0
 
 :resolve_path
 set "RAW_P=%~1"
+set "DEF_BASE=%~3"
 if exist "%RAW_P%" (
     for %%I in ("%RAW_P%") do set "%~2=%%~fI"
     exit /b 0
@@ -183,28 +212,44 @@ if exist "%ROOT_DIR%\%RAW_P%" (
     for %%I in ("%ROOT_DIR%\%RAW_P%") do set "%~2=%%~fI"
     exit /b 0
 )
-for %%I in ("%RAW_P%") do set "%~2=%%~fI"
+if "%RAW_P:~1,1%"==":" (
+    for %%I in ("%RAW_P%") do set "%~2=%%~fI"
+    exit /b 0
+)
+if "%RAW_P:~0,1%"=="\" (
+    for %%I in ("%RAW_P%") do set "%~2=%%~fI"
+    exit /b 0
+)
+if "%RAW_P:~0,1%"=="/" (
+    for %%I in ("%RAW_P%") do set "%~2=%%~fI"
+    exit /b 0
+)
+for %%I in ("%DEF_BASE%\%RAW_P%") do set "%~2=%%~fI"
 exit /b 0
 
 :find_matlab
-set "MATLAB_BIN="
+set "MATLAB_CMD="
 if defined MATLAB_EXE if exist "%MATLAB_EXE%" (
-    set "MATLAB_BIN=%MATLAB_EXE%"
+    set "MATLAB_CMD=%MATLAB_EXE%"
+    exit /b 0
+)
+if defined MATLAB_BIN if exist "%MATLAB_BIN%" (
+    set "MATLAB_CMD=%MATLAB_BIN%"
     exit /b 0
 )
 for /f "delims=" %%M in ('where matlab.exe 2^>nul') do (
-    if not defined MATLAB_BIN set "MATLAB_BIN=%%M"
+    if not defined MATLAB_CMD set "MATLAB_CMD=%%M"
 )
-if defined MATLAB_BIN exit /b 0
+if defined MATLAB_CMD exit /b 0
 for /f "delims=" %%D in ('dir /b /ad /o-n "C:\Program Files\MATLAB\R*" 2^>nul') do (
-    if not defined MATLAB_BIN if exist "C:\Program Files\MATLAB\%%D\bin\matlab.exe" (
-        set "MATLAB_BIN=C:\Program Files\MATLAB\%%D\bin\matlab.exe"
+    if not defined MATLAB_CMD if exist "C:\Program Files\MATLAB\%%D\bin\matlab.exe" (
+        set "MATLAB_CMD=C:\Program Files\MATLAB\%%D\bin\matlab.exe"
     )
 )
 exit /b 0
 
 :bad_workers
-echo [ERROR] --workers must be a positive integer ^>= 1.
+echo [ERROR] --workers must be a positive integer ^>= 1 ^(no leading zeros^).
 exit /b 2
 
 :show_help

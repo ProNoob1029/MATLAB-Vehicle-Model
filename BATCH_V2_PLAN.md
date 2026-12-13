@@ -97,32 +97,32 @@ Everything lives in a single `batch/` directory so the repository root remains i
 
 ```text
 batch/
-├── sm_car_batch.m              (72 LOC)    Public entry point: struct, JSON file, or run table
-├── run_tests.m                 (442 LOC)   Fast zero-build self-test suite (checkcode + patches + 9 test groups)
-├── apply_model_patches.m       (566 LOC)   Idempotent .slx patch re-applier & verifier (10/10 checks)
-├── run_headless.bat            (215 LOC)   Slim Windows CLI launcher (strict ASCII + CRLF)
-├── run_headless.sh             (197 LOC)   Slim Linux/macOS CLI launcher (strict ASCII + Unix LF, +x)
-├── ui.html                     (733 LOC)   Zero-dependency browser config builder (13 fields, 27 params, 10 hyperlinks)
+├── sm_car_batch.m              (77 LOC)    Public entry point: struct, JSON file, or run table
+├── run_tests.m                 (597 LOC)   Fast zero-build self-test suite (checkcode + patches + 9 test groups)
+├── apply_model_patches.m       (609 LOC)   Idempotent .slx patch re-applier & verifier (13/13 checks)
+├── run_headless.bat            (276 LOC)   Slim Windows CLI launcher (strict ASCII + CRLF, DisableDelayedExpansion)
+├── run_headless.sh             (225 LOC)   Slim Linux/macOS CLI launcher (strict ASCII + Unix LF, +x)
+├── ui.html                     (756 LOC)   Zero-dependency browser config builder (13 fields, 27 params, 10 hyperlinks)
 ├── README.md                   (120 lines) Concise user + developer docs + Phase 4 benchmarks (replaces .docx)
 └── +batch_sim/
-    ├── Config.m                (425 LOC)   v2 schema, strict key validation, defaults, sweeps/table, JSON I/O, project bootstrap
-    ├── Params.m                (524 LOC)   Single source of truth for 27 params, vehFieldMap, bounds, dynamic bp_* binding
-    ├── Engine.m                (738 LOC)   Target cache/isolated build/MAX_PATH staging, 10 hyperlinks + tire switch, Normal/resume
-    ├── WorkerPool.m            (473 LOC)   -nojvm worker pool, load_gate.lock, LPT order, stall/timeout watchdog, TerminateProcess
-    ├── Outputs.m               (498 LOC)   SDI -v7/.mat export, 19 KPIs (incl. FSAE), wildcard signal filter, opt-in ZIP
-    ├── Monitor.m               (238 LOC)   Live progress.json polling (t>0 ETA anchor), stop_now/stop_lap, batch.log, manifest.csv
-    └── MonteCarlo.m            (522 LOC)   Constrained Maximin LHS across all 3 param groups -> v2 JSON + design.csv
+    ├── Config.m                (500 LOC)   v2 schema, strict key/type validation, defaults, sweeps/table, JSON I/O, project bootstrap
+    ├── Params.m                (570 LOC)   Single source of truth for 27 params, vehFieldMap, bounds, dynamic bp_* binding
+    ├── Engine.m                (932 LOC)   Target cache/isolated build/MAX_PATH staging, 10 hyperlinks + tire switch, Normal/resume
+    ├── WorkerPool.m            (735 LOC)   -nojvm worker pool, token load_gate, LPT order, stall/timeout watchdog, TerminateProcess
+    ├── Outputs.m               (547 LOC)   Atomic SDI -v7/.mat export, 19 KPIs (incl. FSAE), wildcard signal filter, opt-in ZIP
+    ├── Monitor.m               (240 LOC)   Live progress.json polling (t>0 ETA anchor), stop_now/stop_lap, batch.log, manifest.csv
+    └── MonteCarlo.m            (559 LOC)   Constrained Maximin LHS across all 3 param groups -> v2 JSON + design.csv
 ```
 
 ### Codebase Reduction Summary (v1 vs. v2 — Final Measured LOC)
 
 | Area | v1 (`legacy/batch-v1`) | v2 (`batch-v2`) | How Bloat Is Eliminated |
 |---|---:|---:|---|
-| Core MATLAB (`+batch_sim/` + entry) | ~8,010 LOC (18 files) | 3,490 LOC (8 files) | Native RTP + lean Rapid Accel + upstream runtime params + `Default` controller focus; dropped `WorkerCache`, `ResourceGate`, FR grouping, fallback maneuvers, custom XML/map parser (while adding pause/resume, stall/wall watchdog, `-nojvm`, load gate, LPT, and 5 FSAE KPIs) |
-| Headless Launchers (`.bat` + `.sh`) | 616 LOC | 412 LOC | Thin wrappers forwarding clean v2 CLI flags + instant stop flags |
-| Browser Config UI | 1,601 LOC | 733 LOC | Synced to 13 v2 config fields + dynamic 27-param table + 10 hyperlink maneuvers |
+| Core MATLAB (`+batch_sim/` + entry) | ~8,010 LOC (18 files) | 4,160 LOC (8 files) | Native RTP + lean Rapid Accel + upstream runtime params + `Default` controller focus; dropped `WorkerCache`, `ResourceGate`, FR grouping, fallback maneuvers, custom XML/map parser (while adding pause/resume, stall/wall watchdog, `-nojvm`, thin coordinator, load gate, LPT, and 5 FSAE KPIs) |
+| Headless Launchers (`.bat` + `.sh`) | 616 LOC | 501 LOC | Thin wrappers forwarding allowlisted v2 CLI flags + instant stop flags |
+| Browser Config UI | 1,601 LOC | 756 LOC | Synced to 13 v2 config fields + dynamic 27-param table + 10 hyperlink maneuvers |
 | Documentation | 31 pp Word `.docx` (binary XML) | 120 lines `batch/README.md` | Plain Markdown, trivial to keep current |
-| **Runtime / CLI / UI / Docs Subtotal** | **~10,250 LOC + 2 `.docx`** | **4,755 LOC** | **~54% reduction** *(plus 1,008 LOC new `apply_model_patches.m` + `run_tests.m` tooling not present in v1)* |
+| **Runtime / CLI / UI / Docs Subtotal** | **~10,250 LOC + 2 `.docx`** | **5,537 LOC** | **~46% reduction** *(plus 1,206 LOC new `apply_model_patches.m` + `run_tests.m` tooling not present in v1)* |
 
 ### Explicitly Dropped from v1
 - All v1 backward compatibility (JSON schema, `work/rapid_targets/` layout, legacy CLI flags).
@@ -320,7 +320,7 @@ res = sm_car_batch(mc.configPath);
 ### Phase 2 Polish & Reliability Enhancements (`cac4f3d` + follow-up)
 - **`Outputs.m`:** Guarded `lapTime` against `< 5 s` start-line crossings on closed circuits; added 5 FSAE setup/stability KPIs (`maxLatDev`, `rmsLatDev`, `meanUndersteerGrad`, `minWheelFz`, `maxTireUsage`) to `computeMetrics` and `metrics.csv`.
 - **`Monitor.m`:** Anchored live ETA to simulation-stepping wall time (eliminating `matlab_sim_host` startup skew) and rendered open-loop `10000` distance/lap sentinels as `--` / `0`.
-- **`Config.m`:** Added `resume`, `stallTimeoutS` (default `300 s`), `runTimeoutS` (default `0` = off), RAM-bounded `defaultWorkers()` (`min(numCores-1, floor((ramGB-4)/2.5))`), and strict top-level/override/run field validation (`batch_sim:UnknownOption` / `batch_sim:UnknownRunField`).
+- **`Config.m`:** Added `resume`, `stallTimeoutS` (default `300 s`), `runTimeoutS` (default `0` = off), RAM-bounded `defaultWorkers()` (later tightened in Phase 4 to `floor((ramGB-6.0)/3.5)`), and strict top-level/override/run field validation (`batch_sim:UnknownOption` / `batch_sim:UnknownRunField`).
 - **`Params.m`:** Replaced blanket warning suppression with targeted link-override suppression and upgraded `maskBindings` to dynamic active-variant discovery (`activeChild` / `findChildByName` for springs, ARBs, linkages, `Transform Toe Camber`, brakes, and `Body Sensor`).
 - **`Engine.m`, `WorkerPool.m` & `sm_car_batch.m`:** Split process orchestration, atomic file queue, stall/wall-time watchdog (`TIMEOUT` + single-worker kill & respawn), and R2026b `TerminateProcess` exit guard out of `Engine.m` (928 → 465 LOC) into dedicated `WorkerPool.m` (354 LOC); centralized project loading in `Config.ensureProjectLoaded()`, `vehFieldMap()` in `Params.m`, and `kpiFields` derivation in `Outputs.m`; targeted `quietSimWarnings` + hard error if Rapid Accelerator emits `"Unable to tune"`, fast `bootstrapWorker`, 2 s worker launch stagger, pause/resume (`loadResumedRecords`), Normal-mode model reuse + `SimMechanicsOpenEditorOnUpdate='off'` + live timer, clean `slprj/` + `.slxc` wipe on `rebuild=true`, and graceful worker-exit drain before `.queue/` removal.
 - **`batch/run_tests.m`:** Checked-in fast (~25 s, zero-build) self-test suite registered in `SSVT_FSAE.prj` (`checkcode` 0 warnings across all 9 files, `apply_model_patches(verifyOnly=true)` 10/10, and unit tests for `Config`, `Params`, `Outputs`, `Monitor`, `Engine`).
@@ -330,9 +330,9 @@ res = sm_car_batch(mc.configPath);
 ## 12. Phase 3 & Phase 4 Completion Summary & Future-Thread Handoff
 
 ### Current Branch State (`batch-v2`)
-- **Phases 0, 1, 2, 3, and 4 + v1-audit hardening + cleanup pass are 100% COMPLETED, verified E2E, and pushed** on `batch-v2` (through `444df71`).
-- **All 14 `batch/` files** are registered in `SSVT_FSAE.prj`, pass `checkcode` with **0 warnings** across all 10 `.m` files, pass `node --check` on `batch/ui.html`, pass strict ASCII+CRLF / Unix LF checks on launchers, and pass `run_tests()` (9/9 groups + 10/10 `apply_model_patches(verifyOnly=true)` + all 10 `sm_car.slx` hyperlink maneuvers).
-- **Target Cache Note:** Expanding `Engine.targetKeyHash` to `v2_bp3|` (with `DWPUSH.slx`, `Damper_Nonlinear.slx`, `.tir` files, event/maneuver/scene scripts, and `tireClass`) supersedes the older `work/targets/9bf60de8f869/` and `work/targets/4ab7ef8d3db9/` folders. The first compiled run per maneuver will build a fresh `v2_bp3` cached target automatically (and those two old folders + `work/runs/_p3_*` scratch runs can be deleted anytime).
+- **Phases 0, 1, 2, 3, and 4 + v1-audit hardening + cleanup + dual outsider-review fixes are 100% COMPLETED, verified E2E, and pushed** on `batch-v2`.
+- **All 14 `batch/` files** are registered in `SSVT_FSAE.prj`, pass `checkcode` with **0 warnings** across all 10 `.m` files, pass `node --check` on `batch/ui.html`, pass strict ASCII+CRLF / Unix LF checks on launchers, and pass `run_tests()` (9/9 groups + 13/13 `apply_model_patches(verifyOnly=true)` + all 10 `sm_car.slx` hyperlink maneuvers).
+- **Target Cache Note:** Expanding `Engine.targetKeyHash` to `v2_bp4|` (adding `sm_car_outbus.sldd`, `Tire_MFEval.slx`, `Custom_lib.slx`, `Data_Vehicle/*.m`, `Params.m`, `*.crg`, static scene `*.mat`, and `computer('arch')`) supersedes older `v2_bp2`/`v2_bp3` cached targets (`work/targets/9bf60de8f869/`, `4ab7ef8d3db9/`). The first compiled run per maneuver builds a fresh `v2_bp4` target automatically (and `work/targets/` old folders + `work/runs/_p3_*` scratch runs can be deleted anytime).
 
 ### Key Findings & Hardening Resolved in Phase 3 / Phase 4
 1. **All 10 `sm_car.slx` Hyperlink Maneuvers + Auto Tire Switching (`Engine.m`, `ui.html`, `run_tests.m`):**
@@ -362,7 +362,7 @@ res = sm_car_batch(mc.configPath);
 ### Handoff Guide for Future Threads (Optional Improvements Only)
 
 When starting a new thread on optional enhancements, keep these ground rules:
-- Run `run_tests()` after every edit (`checkcode` must stay at 0 warnings across all `batch/**/*.m`; `apply_model_patches(struct('verifyOnly', true))` must stay 10/10).
+- Run `run_tests()` after every edit (`checkcode` must stay at 0 warnings across all `batch/**/*.m`; `apply_model_patches(struct('verifyOnly', true))` must stay 13/13).
 - Never `git add -A`, and always `git checkout -- Libraries/Event/Scene/Double_Lane_Change/Double_Lane_Change_trajectory_default.mat` before committing.
 - Keep `SSVT_FSAE.prj` updated via `addFile(openProject('SSVT_FSAE.prj'), ...)` if adding any new file in `batch/`.
 - Keep `batch/run_headless.bat` strict ASCII + CRLF and `batch/run_headless.sh` strict ASCII + Unix LF (`run_tests()` enforces both).

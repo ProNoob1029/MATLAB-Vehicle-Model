@@ -55,10 +55,10 @@ classdef Engine
                 end
             catch
             end
-            header = sprintf('v2_bp3|%s|tire=%s|dF=%.6g|dR=%.6g|%s|%s|', ...
+            header = sprintf('v2_bp4|%s|tire=%s|dF=%.6g|dR=%.6g|%s|%s|%s|', ...
                 lower(man), lower(tClass), ...
                 double(stParams.damperScale_F), double(stParams.damperScale_R), ...
-                version('-release'), ccName);
+                version('-release'), computer('arch'), ccName);
 
             hexStr = batch_sim.Engine.sha256Files(uint8(header), fpFiles, rootDir);
             hash   = hexStr(1:12);
@@ -124,25 +124,32 @@ classdef Engine
             end
             fixed = { ...
                 fullfile(rootDir, 'sm_car.slx'); ...
+                fullfile(rootDir, 'Scripts_Data', 'sm_car_outbus.sldd'); ...
                 fullfile(rootDir, 'Libraries', 'Vehicle', 'Utilities', 'Body_Utilities.slx'); ...
+                fullfile(rootDir, 'Libraries', 'Vehicle', 'Utilities', 'Custom_lib.slx'); ...
                 fullfile(rootDir, 'Libraries', 'Vehicle', 'Tire', 'MFMbody', 'MFMbody', 'Tire_MFMbody.slx'); ...
+                fullfile(rootDir, 'Libraries', 'Vehicle', 'Tire', 'MFEval', 'Tire_MFEval.slx'); ...
                 fullfile(rootDir, 'Libraries', 'Vehicle', 'Linkage', 'DW Pushrod', 'DWPUSH.slx'); ...
                 fullfile(rootDir, 'Libraries', 'Vehicle', 'Dampers', 'Damper', 'Damper_Nonlinear.slx'); ...
                 fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Brakes.xlsx'); ...
                 fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Chassis.xlsx'); ...
-                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Powertrain.xlsx')};
+                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Powertrain.xlsx'); ...
+                fullfile(rootDir, 'batch', '+batch_sim', 'Params.m')};
 
             globs = { ...
                 fullfile(rootDir, 'Libraries', 'Vehicle', 'Tire', 'Data_TIR', '*.tir'); ...
+                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', '*.m'); ...
                 fullfile(rootDir, 'Scripts_Data', 'Configure_Event', '*.m'); ...
                 fullfile(rootDir, 'Libraries', 'Event', '*.m'); ...
-                fullfile(rootDir, 'Libraries', 'Event', 'Scene', '**', '*.m')};
+                fullfile(rootDir, 'Libraries', 'Event', 'Scene', '**', '*.m'); ...
+                fullfile(rootDir, 'Libraries', 'Event', 'Scene', '**', '*.crg'); ...
+                fullfile(rootDir, 'Libraries', 'Event', 'Scene', '**', '*.mat')};
 
             dyn = {};
             for g = 1:numel(globs)
                 dd = dir(globs{g});
                 for k = 1:numel(dd)
-                    if ~dd(k).isdir
+                    if ~dd(k).isdir && ~strcmpi(dd(k).name, 'Double_Lane_Change_trajectory_default.mat')
                         dyn{end+1, 1} = fullfile(dd(k).folder, dd(k).name); %#ok<AGROW>
                     end
                 end
@@ -181,6 +188,7 @@ classdef Engine
                 if contains(wMsg, 'Unable to tune', 'IgnoreCase', true)
                     error('batch_sim:ParamNotTunable', 'Rapid Accelerator rejected tuned parameter: %s', wMsg);
                 end
+                batch_sim.Engine.assertNoUntunableDiagnostic(simOut);
 
                 rec = batch_sim.Engine.captureRunResult(simOut, runSpec, cfg, runWorkDir, stopT, toc(t0));
             catch ME
@@ -234,6 +242,9 @@ classdef Engine
                 monitor.log('[OK] #%02d %s | wall=%.1fs | t=%.2fs | dist=%.1fm | maxVx=%.2fm/s | stop=%s', ...
                     rec.runIndex, rec.tag, rec.wallTimeS, rec.metrics.endTime, ...
                     rec.metrics.distance, rec.metrics.maxVx, rec.metrics.stopReason);
+            elseif strcmp(rec.status, 'STOPPED')
+                monitor.log('[STOP] #%02d %s | wall=%.1fs | t=%.2fs | stop=%s', ...
+                    rec.runIndex, rec.tag, rec.wallTimeS, rec.metrics.endTime, rec.metrics.stopReason);
             else
                 rep = rawRec.errorMsg;
                 if isfield(rawRec, 'errorReport') && ~isempty(rawRec.errorReport)
@@ -328,60 +339,98 @@ classdef Engine
                 end
             end
             if ~isfile(monitor.manifestPath), return; end
-            try manTbl = readtable(monitor.manifestPath, 'TextType', 'string'); catch, return; end
+            try
+                manTbl = batch_sim.Engine.readCsvWithStringCols(monitor.manifestPath, ...
+                    {'tag','maneuver','status','stopReason','matFile','errorMsg'});
+            catch
+                return;
+            end
+            if ~all(ismember({'tag','maneuver','status'}, manTbl.Properties.VariableNames))
+                return;
+            end
             metTbl = table();
             if isfile(monitor.metricsPath)
-                try metTbl = readtable(monitor.metricsPath, 'TextType', 'string'); catch, end
+                try
+                    metTbl = batch_sim.Engine.readCsvWithStringCols(monitor.metricsPath, ...
+                        {'tag','maneuver','stopReason'});
+                catch
+                end
             end
 
             nResumed = 0;
             kpiNames = fieldnames(batch_sim.Outputs.emptyMetrics());
+            hasStopReason = any(strcmp(manTbl.Properties.VariableNames, 'stopReason'));
+            hasWallTime   = any(strcmp(manTbl.Properties.VariableNames, 'wallTimeS'));
             for i = 1:numel(records)
-                match = find(manTbl.tag == string(records(i).tag) & ...
+                try
+                    okMask = manTbl.tag == string(records(i).tag) & ...
                              manTbl.maneuver == string(records(i).maneuver) & ...
-                             manTbl.status == "OK", 1, 'last');
-                if isempty(match), continue; end
-
-                matF = '';
-                if any(strcmp(manTbl.Properties.VariableNames, 'matFile'))
-                    rawMatF = manTbl.matFile(match);
-                    if ~ismissing(rawMatF)
-                        matF = strtrim(char(string(rawMatF)));
+                             manTbl.status == "OK";
+                    if hasStopReason
+                        okMask = okMask & (ismissing(manTbl.stopReason) | manTbl.stopReason ~= "stop_now");
                     end
-                end
-                if strcmp(cfg.outputMode, 'full') && (isempty(matF) || ~isfile(matF))
-                    continue;
-                end
+                    match = find(okMask, 1, 'last');
+                    if isempty(match), continue; end
 
-                records(i).status    = 'OK';
-                records(i).wallTimeS = double(manTbl.wallTimeS(match));
-                records(i).matFile   = matF;
-                if ~isempty(matF) && isfile(matF)
-                    d = dir(matF);
-                    if ~isempty(d), records(i).matBytes = d(1).bytes; end
-                end
-                if ~isempty(metTbl)
-                    mIdx = find(metTbl.tag == string(records(i).tag) & ...
-                                metTbl.maneuver == string(records(i).maneuver), 1, 'last');
-                    if ~isempty(mIdx)
-                        mVars = metTbl.Properties.VariableNames;
-                        for j = 1:numel(kpiNames)
-                            kn = kpiNames{j};
-                            if ~any(strcmp(mVars, kn)), continue; end
-                            val = metTbl.(kn)(mIdx);
-                            if strcmp(kn, 'completed')
-                                records(i).metrics.(kn) = logical(val);
-                            elseif strcmp(kn, 'stopReason')
-                                if ~ismissing(val)
-                                    records(i).metrics.(kn) = char(string(val));
+                    matF = '';
+                    if any(strcmp(manTbl.Properties.VariableNames, 'matFile'))
+                        rawMatF = manTbl.matFile(match);
+                        if ~ismissing(rawMatF)
+                            matF = strtrim(char(string(rawMatF)));
+                        end
+                    end
+                    if ~isempty(matF) && ~isfile(matF)
+                        [~, bn, ext] = fileparts(matF);
+                        cand = fullfile(cfg.outputDir, [bn ext]);
+                        if isfile(cand), matF = cand; end
+                    end
+                    matBytes = 0;
+                    if ~isempty(matF) && isfile(matF)
+                        d = dir(matF);
+                        if ~isempty(d), matBytes = d(1).bytes; end
+                    end
+                    if strcmp(cfg.outputMode, 'full') && (isempty(matF) || matBytes <= 0)
+                        continue;
+                    end
+
+                    rec = records(i);
+                    rec.status   = 'OK';
+                    rec.matFile  = matF;
+                    rec.matBytes = matBytes;
+                    if hasWallTime
+                        rec.wallTimeS = double(manTbl.wallTimeS(match));
+                    end
+                    if ~isempty(metTbl) && all(ismember({'tag','maneuver'}, metTbl.Properties.VariableNames))
+                        mIdx = find(metTbl.tag == string(records(i).tag) & ...
+                                    metTbl.maneuver == string(records(i).maneuver), 1, 'last');
+                        if ~isempty(mIdx)
+                            mVars = metTbl.Properties.VariableNames;
+                            for j = 1:numel(kpiNames)
+                                kn = kpiNames{j};
+                                if ~any(strcmp(mVars, kn)), continue; end
+                                val = metTbl.(kn)(mIdx);
+                                if strcmp(kn, 'completed')
+                                    if islogical(val)
+                                        rec.metrics.(kn) = val;
+                                    elseif isnumeric(val) && isfinite(val)
+                                        rec.metrics.(kn) = logical(val);
+                                    else
+                                        rec.metrics.(kn) = false;
+                                    end
+                                elseif strcmp(kn, 'stopReason')
+                                    if ~ismissing(val)
+                                        rec.metrics.(kn) = char(string(val));
+                                    end
+                                else
+                                    rec.metrics.(kn) = double(val);
                                 end
-                            else
-                                records(i).metrics.(kn) = double(val);
                             end
                         end
                     end
+                    records(i) = rec;
+                    nResumed = nResumed + 1;
+                catch
                 end
-                nResumed = nResumed + 1;
             end
             if nResumed > 0
                 monitor.log('[resume] Restored %d/%d previously completed run(s); %d remaining.', ...
@@ -394,10 +443,14 @@ classdef Engine
         function rec = captureRunResult(simOut, runSpec, cfg, runWorkDir, stopT, wallS)
             meta = struct( ...
                 'stopTime',        stopT, ...
-                'stopNowDetected', batch_sim.Monitor.hasStopNow(runWorkDir), ...
-                'stopLapDetected', batch_sim.Monitor.hasStopLap(runWorkDir));
+                'stopNowDetected', batch_sim.Monitor.hasStopNow(runWorkDir, true), ...
+                'stopLapDetected', batch_sim.Monitor.hasStopLap(runWorkDir, true));
             [kpi, matFile, matBytes] = batch_sim.Outputs.processRunOutput(simOut, runSpec, cfg, meta);
-            rec           = batch_sim.Engine.newRecord(runSpec, 'OK');
+            status = 'OK';
+            if strcmp(kpi.stopReason, 'stop_now')
+                status = 'STOPPED';
+            end
+            rec           = batch_sim.Engine.newRecord(runSpec, status);
             rec.metrics   = kpi;
             rec.matFile   = matFile;
             rec.matBytes  = matBytes;
@@ -509,14 +562,28 @@ classdef Engine
             prevH = getenv('SM_CAR_HEADLESS');
             setenv('SM_CAR_HEADLESS', '1');
             cEnv = onCleanup(@() setenv('SM_CAR_HEADLESS', prevH));
+            outTxt = '';
             if ispc
                 matlabBin = fullfile(matlabroot, 'bin', 'matlab.exe');
-                shCmd = sprintf('"%s" -batch "%s" -logfile "%s"', matlabBin, cmdStr, logFile);
+                psi = System.Diagnostics.ProcessStartInfo();
+                psi.FileName               = matlabBin;
+                psi.Arguments              = sprintf('-batch "%s" -logfile "%s"', strrep(cmdStr, '"', '\"'), logFile);
+                psi.UseShellExecute        = false;
+                psi.CreateNoWindow         = true;
+                psi.RedirectStandardOutput = false;
+                psi.RedirectStandardError  = false;
+                p = System.Diagnostics.Process.Start(psi);
+                cKill = onCleanup(@() batch_sim.Engine.killBuildProcess(p));
+                p.WaitForExit();
+                st = double(p.ExitCode);
+                clear cKill;
             else
                 matlabBin = fullfile(matlabroot, 'bin', 'matlab');
-                shCmd = sprintf('"%s" -batch "%s" > "%s" 2>&1', matlabBin, strrep(cmdStr, '"', '\"'), logFile);
+                escCmd = strrep(strrep(strrep(cmdStr, '\', '\\'), '"', '\"'), '$', '\$');
+                escCmd = strrep(escCmd, '`', '\`');
+                shCmd = sprintf('"%s" -batch "%s" > "%s" 2>&1', matlabBin, escCmd, logFile);
+                [st, outTxt] = system(shCmd);
             end
-            [st, outTxt] = system(shCmd);
             clear cEnv;
             if st ~= 0 || ~batch_sim.Engine.isValidTarget(targetDir)
                 logTxt = outTxt;
@@ -544,7 +611,7 @@ classdef Engine
             % Guard Windows 260-char MAX_PATH on long clone paths (>115 chars)
             useTempStage = ispc && strlength(targetDir) > 115;
             if useTempStage
-                buildDir = fullfile(tempdir, ['smr_' key]);
+                buildDir = fullfile(tempdir, sprintf('smr_%s_%d_%d', key, matlabProcessID, randi(999999)));
                 batch_sim.WorkerPool.safeRmdir(buildDir);
                 mkdir(buildDir);
                 cStage = onCleanup(@() batch_sim.WorkerPool.safeRmdir(buildDir));
@@ -622,10 +689,14 @@ classdef Engine
             batch_sim.Engine.loadSmCarQuiet();
             for k = 1:numel(compiledIdx)
                 idx = compiledIdx(k);
-                if batch_sim.Monitor.hasStopNow(cfg.outputDir)
+                stopNow = batch_sim.Monitor.hasStopNow(cfg.outputDir, false);
+                stopLap = batch_sim.Monitor.hasStopLap(cfg.outputDir, false);
+                if stopNow || stopLap
+                    reason = 'stop_lap';
+                    if stopNow, reason = 'stop_now'; end
                     records(idx).status = 'STOPPED';
-                    records(idx).metrics.stopReason = 'stop_now';
-                    monitor.log('[W1] #%02d %s skipped (stop_now.flag active).', idx, cfg.runs(idx).tag);
+                    records(idx).metrics.stopReason = reason;
+                    monitor.log('[W1] #%02d %s skipped (%s.flag active).', idx, cfg.runs(idx).tag, reason);
                     continue;
                 end
 
@@ -635,7 +706,7 @@ classdef Engine
                 stopT      = batch_sim.Engine.resolveStopTime(runSpec, tMeta.nativeStopTime);
                 runWorkDir = batch_sim.WorkerPool.prepareRunWorkDir(fullfile(cfg.outputDir, sprintf('.run_%03d', idx)));
 
-                cTmr = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
+                cTmr = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT, cfg.runTimeoutS); %#ok<NASGU>
                 rec  = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
                 clear cTmr;
                 batch_sim.WorkerPool.safeRmdir(runWorkDir);
@@ -654,13 +725,18 @@ classdef Engine
             lastManeuver  = '';
             dirtyFromHook = false;
             nativeStop    = 40.0;
+            manBaseline   = struct('Vehicle', baseVehicle);
 
             for k = 1:numel(normalIdx)
                 idx = normalIdx(k);
-                if batch_sim.Monitor.hasStopNow(cfg.outputDir)
+                stopNow = batch_sim.Monitor.hasStopNow(cfg.outputDir, false);
+                stopLap = batch_sim.Monitor.hasStopLap(cfg.outputDir, false);
+                if stopNow || stopLap
+                    reason = 'stop_lap';
+                    if stopNow, reason = 'stop_now'; end
                     records(idx).status = 'STOPPED';
-                    records(idx).metrics.stopReason = 'stop_now';
-                    monitor.log('[Normal] #%02d %s skipped (stop_now.flag active).', idx, cfg.runs(idx).tag);
+                    records(idx).metrics.stopReason = reason;
+                    monitor.log('[Normal] #%02d %s skipped (%s.flag active).', idx, cfg.runs(idx).tag, reason);
                     continue;
                 end
 
@@ -676,19 +752,24 @@ classdef Engine
                         batch_sim.Engine.configureManeuver('sm_car', runSpec.maneuver);
                         set_param('sm_car', 'SimMechanicsOpenEditorOnUpdate', 'off');
                         nativeStop    = str2double(get_param('sm_car', 'StopTime'));
+                        manBaseline   = batch_sim.Engine.captureManeuverBaseline('sm_car');
                         lastManeuver  = runSpec.maneuver;
                         dirtyFromHook = false;
                     end
                     stopT = batch_sim.Engine.resolveStopTime(runSpec, nativeStop);
 
-                    batch_sim.Params.applyNormal('sm_car', runSpec.params, struct('Vehicle', baseVehicle), 1);
+                    batch_sim.Params.applyNormal('sm_car', runSpec.params, manBaseline, 1);
                     if ~isempty(runSpec.preSimHook)
-                        feval(runSpec.preSimHook, 'sm_car', runSpec);
+                        hook = runSpec.preSimHook;
+                        if (ischar(hook) || isstring(hook)) && startsWith(strtrim(char(hook)), '@')
+                            hook = str2func(strtrim(char(hook)));
+                        end
+                        feval(hook, 'sm_car', runSpec);
                         dirtyFromHook = true;
                     end
 
                     cd(runWorkDir);
-                    cTmr   = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
+                    cTmr   = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT, cfg.runTimeoutS); %#ok<NASGU>
                     cWarn  = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
                     simOut = sim('sm_car', ...
                         'SimulationMode', 'normal', ...
@@ -716,12 +797,78 @@ classdef Engine
             clear cRest;
         end
 
-        function cTmr = startProgressTimer(monitor, workerId, runSpec, runWorkDir, stopT)
+        function cTmr = startProgressTimer(monitor, workerId, runSpec, runWorkDir, stopT, runTimeoutS)
+            if nargin < 6, runTimeoutS = 0; end
             tStart = tic;
             tmr = timer('ExecutionMode', 'fixedSpacing', 'Period', 4.0, ...
-                'TimerFcn', @(~,~) monitor.pollProgress(workerId, runSpec, runWorkDir, stopT, toc(tStart), 3.5));
+                'TimerFcn', @(~,~) batch_sim.Engine.serialTimerTick( ...
+                    monitor, workerId, runSpec, runWorkDir, stopT, tStart, runTimeoutS));
             cTmr = onCleanup(@() batch_sim.Engine.stopTimer(tmr));
             start(tmr);
+        end
+
+        function serialTimerTick(monitor, workerId, runSpec, runWorkDir, stopT, tStart, runTimeoutS)
+            el = toc(tStart);
+            monitor.pollProgress(workerId, runSpec, runWorkDir, stopT, el, 3.5);
+            if runTimeoutS > 0 && el > runTimeoutS
+                batch_sim.Monitor.requestStopNow(runWorkDir);
+            end
+        end
+
+        function mb = captureManeuverBaseline(mdl)
+            mb = struct();
+            mb.Vehicle    = evalin('base', 'Vehicle');
+            mb.Maneuver   = [];
+            if evalin('base', 'exist(''Maneuver'', ''var'')')
+                mb.Maneuver = evalin('base', 'Maneuver');
+            end
+            mb.muDefaults   = batch_sim.Params.readMuDefaults(mdl);
+            mb.finalLap     = '1';
+            mb.timeLapFinal = '10000';
+            chkBlk = [mdl '/Check'];
+            if getSimulinkBlockHandle(chkBlk) ~= -1
+                mb.finalLap     = get_param(chkBlk, 'Final_lap');
+                mb.timeLapFinal = get_param(chkBlk, 'Time_Lap_Final');
+            end
+        end
+
+        function tbl = readCsvWithStringCols(csvPath, strCols)
+            opts = detectImportOptions(csvPath);
+            present = intersect(opts.VariableNames, strCols);
+            if ~isempty(present)
+                opts = setvartype(opts, present, 'string');
+            end
+            tbl = readtable(csvPath, opts);
+        end
+
+        function assertNoUntunableDiagnostic(simOut)
+            try
+                diags = simOut.SimulationMetadata.ExecutionInfo.WarningDiagnostics;
+                for i = 1:numel(diags)
+                    msg = '';
+                    if isprop(diags(i), 'Diagnostic') || isfield(diags(i), 'Diagnostic')
+                        msg = char(diags(i).Diagnostic.message);
+                    end
+                    if contains(msg, 'Unable to tune', 'IgnoreCase', true)
+                        error('batch_sim:ParamNotTunable', 'Rapid Accelerator rejected tuned parameter: %s', msg);
+                    end
+                end
+            catch ME
+                if strcmp(ME.identifier, 'batch_sim:ParamNotTunable')
+                    rethrow(ME);
+                end
+            end
+        end
+
+        function killBuildProcess(p)
+            try
+                if ~p.HasExited
+                    pid = double(p.Id);
+                    system(sprintf('taskkill /F /T /PID %d >NUL 2>&1', pid));
+                end
+            catch
+            end
+            try p.Dispose(); catch, end
         end
 
         function snap = snapshotBaseVars()

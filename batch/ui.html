@@ -130,7 +130,7 @@
       <div class="checks">
         <label class="chk" title="Force rebuild of compiled Rapid Accelerator target"><input type="checkbox" id="rebuild" onchange="syncTop()"> rebuild</label>
         <label class="chk" title="Skip runs already marked OK in outputDir/manifest.csv"><input type="checkbox" id="resume" onchange="syncTop()"> resume</label>
-        <label class="chk" title="Package .mat files and CSV/log metadata into outputDir.zip"><input type="checkbox" id="zipOutput" onchange="syncTop()"> zipOutput</label>
+        <label class="chk" title="Package .mat files and CSV/log metadata into <outputDir>/<leaf>.zip"><input type="checkbox" id="zipOutput" onchange="syncTop()"> zipOutput</label>
         <label class="chk" title="Continue remaining runs if one fails or times out"><input type="checkbox" id="continueOnError" onchange="syncTop()"> continueOnError</label>
       </div>
     </div>
@@ -329,11 +329,14 @@ function hydrateTopControls() {
 
 function syncTop() {
   state.outputDir       = document.getElementById("outputDir").value.trim();
-  state.workers         = Math.max(1, parseInt(document.getElementById("workers").value || "1", 10));
+  const wParsed         = parseInt(document.getElementById("workers").value || "1", 10);
+  state.workers         = Number.isFinite(wParsed) ? Math.max(1, wParsed) : 1;
   state.mode            = document.getElementById("mode").value;
   state.outputMode      = document.getElementById("outputMode").value;
-  state.stallTimeoutS   = Math.max(0, Number(document.getElementById("stallTimeoutS").value || 0));
-  state.runTimeoutS     = Math.max(0, Number(document.getElementById("runTimeoutS").value || 0));
+  const stParsed        = Number(document.getElementById("stallTimeoutS").value || 0);
+  const rtParsed        = Number(document.getElementById("runTimeoutS").value || 0);
+  state.stallTimeoutS   = Number.isFinite(stParsed) ? Math.max(0, stParsed) : 0;
+  state.runTimeoutS     = Number.isFinite(rtParsed) ? Math.max(0, rtParsed) : 0;
   state.signals         = document.getElementById("signals").value.split(",").map(s => s.trim()).filter(Boolean);
   state.rebuild         = document.getElementById("rebuild").checked;
   state.resume          = document.getElementById("resume").checked;
@@ -359,11 +362,11 @@ function renderDefParams() {
   box.innerHTML = entries.map(([k, v]) => {
     const sp = SPEC_BY_NAME[k];
     const cls = sp && sp.len !== 1 ? "vec" : "";
-    return `<div class="chip" title="${sp ? sp.tip : ""}">
-      <b>${k}</b>
-      <input class="${cls}" value="${fmtVal(v)}" onchange="setDefaultParam('${k}', this.value)">
-      <span class="muted">${sp ? sp.units : ""}</span>
-      <button class="rm" onclick="delDefaultParam('${k}')">&times;</button>
+    return `<div class="chip" title="${escapeAttr(sp ? sp.tip : "")}">
+      <b>${escapeHtml(k)}</b>
+      <input class="${cls}" data-param="${escapeAttr(k)}" value="${escapeAttr(fmtVal(v))}" onchange="setDefaultParam(this.dataset.param, this.value)">
+      <span class="muted">${escapeHtml(sp ? sp.units : "")}</span>
+      <button class="rm" data-param="${escapeAttr(k)}" onclick="delDefaultParam(this.dataset.param)">&times;</button>
     </div>`;
   }).join("");
 }
@@ -404,10 +407,10 @@ function renderRuns() {
     const chips = pEntries.map(([k, v]) => {
       const sp = SPEC_BY_NAME[k];
       const cls = sp && sp.len !== 1 ? "vec" : "";
-      return `<div class="chip" title="${sp ? sp.tip : ""}">
-        <b>${k}</b>
-        <input class="${cls}" value="${fmtVal(v)}" onchange="setRunParam(${i}, '${k}', this.value)">
-        <button class="rm" onclick="delRunParam(${i}, '${k}')">&times;</button>
+      return `<div class="chip" title="${escapeAttr(sp ? sp.tip : "")}">
+        <b>${escapeHtml(k)}</b>
+        <input class="${cls}" data-param="${escapeAttr(k)}" value="${escapeAttr(fmtVal(v))}" onchange="setRunParam(${i}, this.dataset.param, this.value)">
+        <button class="rm" data-param="${escapeAttr(k)}" onclick="delRunParam(${i}, this.dataset.param)">&times;</button>
       </div>`;
     }).join("");
     const opts = PARAM_SPECS.map(s => `<option value="${s.name}">${s.name}</option>`).join("");
@@ -530,7 +533,7 @@ function generateSweep() {
     combos = next;
   }
   for (const p of combos) {
-    const slug = Object.entries(p).map(([k, v]) => `${k}_${String(v).replace(".", "p").replace("-", "m")}`).join("__");
+    const slug = Object.entries(p).map(([k, v]) => `${k}_${String(v).replaceAll(".", "p").replaceAll("-", "m")}`).join("__");
     const run = { tag: prefix ? `${prefix}__${slug}` : slug, params: p };
     if (manOvr) run.maneuver = manOvr;
     state.runs.push(run);
@@ -600,6 +603,21 @@ function buildConfigObject() {
 
 function validateConfig(cfg) {
   const errs = [], warns = [];
+  if (typeof cfg.workers !== "number" || !Number.isInteger(cfg.workers) || cfg.workers < 1) {
+    errs.push("workers must be an integer >= 1.");
+  }
+  if (cfg.mode !== "compiled" && cfg.mode !== "normal") {
+    errs.push("mode must be 'compiled' or 'normal'.");
+  }
+  if (cfg.outputMode !== "full" && cfg.outputMode !== "metrics") {
+    errs.push("outputMode must be 'full' or 'metrics'.");
+  }
+  if (typeof cfg.stallTimeoutS !== "number" || !Number.isFinite(cfg.stallTimeoutS) || cfg.stallTimeoutS < 0) {
+    errs.push("stallTimeoutS must be a finite number >= 0.");
+  }
+  if (typeof cfg.runTimeoutS !== "number" || !Number.isFinite(cfg.runTimeoutS) || cfg.runTimeoutS < 0) {
+    errs.push("runTimeoutS must be a finite number >= 0.");
+  }
   if (!cfg.runs.length) errs.push("Config must include at least 1 run.");
   if (!cfg.defaults.maneuver && cfg.runs.some(r => !r.maneuver)) errs.push("defaults.maneuver is required when a run omits maneuver.");
   if (cfg.defaults.stopTime !== undefined && !(cfg.defaults.stopTime > 0)) errs.push("defaults.stopTime must be > 0.");
@@ -643,6 +661,11 @@ function renderOutput() {
 
 function downloadJson() {
   const cfg = buildConfigObject();
+  const { errs } = validateConfig(cfg);
+  if (errs.length) {
+    alert("Cannot download invalid config:\n- " + errs.join("\n- "));
+    return;
+  }
   const blob = new Blob([JSON.stringify(cfg, null, 2) + "\n"], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);

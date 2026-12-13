@@ -7,7 +7,8 @@ classdef WorkerPool
             %RUNPARALLEL Dispatch compiled runs across bounded headless MATLAB workers.
             if nargin < 6, trimCoordinator = true; end
             queueDir = fullfile(cfg.outputDir, '.queue');
-            if ~isfolder(queueDir), mkdir(queueDir); end
+            batch_sim.WorkerPool.safeRmdir(queueDir);
+            mkdir(queueDir);
             cCleanQ = onCleanup(@() batch_sim.WorkerPool.safeRmdir(queueDir));
 
             compiledIdx = batch_sim.WorkerPool.orderByLpt(cfg, compiledIdx);
@@ -20,10 +21,13 @@ classdef WorkerPool
             monitor.log('[parallel] Spawning %d headless worker process(es) for %d compiled run(s)...', ...
                 nWorkers, numel(compiledIdx));
 
-            procs = cell(1, nWorkers);
+            procs      = cell(1, nWorkers);
+            wSpawnedAt = zeros(1, nWorkers);
+            wActive    = true(1, nWorkers);
             for w = 1:nWorkers
                 if w > 1, pause(2.0); end % Brief stagger for process startup I/O
-                procs{w} = batch_sim.WorkerPool.spawn(queueDir, w);
+                procs{w}      = batch_sim.WorkerPool.spawn(queueDir, w);
+                wSpawnedAt(w) = posixtime(datetime('now', 'TimeZone', 'UTC'));
             end
 
             doneSet       = false(numel(cfg.runs), 1);
@@ -55,59 +59,122 @@ classdef WorkerPool
                     activeFile = fullfile(queueDir, sprintf('active_W%d.json', w));
                     if alive
                         anyAlive = true;
-                        if ~isfile(activeFile), continue; end
-                        try
-                            a      = jsondecode(fileread(activeFile));
-                            wallEl = nowUtc - double(a.startedAt);
-                            if wLastRunIdx(w) ~= a.runIndex
-                                wLastRunIdx(w)   = a.runIndex;
-                                wLastProgT(w)    = NaN;
-                                wLastProgWall(w) = nowUtc;
+                        if ~isfile(activeFile)
+                            bootCap = 0;
+                            if cfg.stallTimeoutS > 0, bootCap = max(cfg.stallTimeoutS * 2, 600); end
+                            if cfg.runTimeoutS > 0
+                                if bootCap > 0, bootCap = min(bootCap, cfg.runTimeoutS); else, bootCap = cfg.runTimeoutS; end
                             end
+                            if bootCap > 0 && (nowUtc - wSpawnedAt(w)) > bootCap
+                                monitor.log('[parallel] Worker W%d hung during bootstrap (>%.0fs); terminating.', w, bootCap);
+                                batch_sim.WorkerPool.kill(procs{w});
+                                [procs, respawns, didSpawn] = batch_sim.WorkerPool.maybeRespawn( ...
+                                    w, 'bootstrap hang', queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
+                                if didSpawn
+                                    wSpawnedAt(w) = nowUtc;
+                                else
+                                    wActive(w) = false;
+                                end
+                            end
+                            continue;
+                        end
+
+                        try
+                            a = jsondecode(fileread(activeFile));
+                        catch
+                            continue;
+                        end
+                        if ~isstruct(a) || ~isfield(a, 'runIndex') || ~isfield(a, 'startedAt')
+                            continue;
+                        end
+                        wallEl = nowUtc - double(a.startedAt);
+                        if wLastRunIdx(w) ~= a.runIndex
+                            wLastRunIdx(w)   = a.runIndex;
+                            wLastProgT(w)    = NaN;
+                            wLastProgWall(w) = nowUtc;
+                        end
+                        try
                             prog = monitor.pollProgress(w, cfg.runs(a.runIndex), a.runWorkDir, a.stopTime, wallEl, 4.0);
                             if ~isempty(prog) && (isnan(wLastProgT(w)) || prog.t > wLastProgT(w) + 1e-4)
                                 wLastProgT(w)    = prog.t;
                                 wLastProgWall(w) = nowUtc;
                             end
-
-                            hitRunCap = cfg.runTimeoutS > 0 && wallEl > cfg.runTimeoutS;
-                            [hitStall, stallCap] = batch_sim.WorkerPool.isStalled( ...
-                                wLastProgT(w), nowUtc - wLastProgWall(w), cfg.stallTimeoutS);
-                            if (hitRunCap || hitStall) && ~doneSet(a.runIndex)
-                                if hitStall
-                                    if isnan(wLastProgT(w))
-                                        msg = sprintf('Worker W%d produced no progress.json for >%.0fs.', w, stallCap);
-                                    else
-                                        msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', w, wLastProgT(w), stallCap);
-                                    end
-                                else
-                                    msg = sprintf('Worker W%d exceeded runTimeoutS (%.0fs).', w, cfg.runTimeoutS);
-                                end
-                                batch_sim.WorkerPool.kill(procs{w});
-                                batch_sim.WorkerPool.safeDelete(activeFile);
-                                batch_sim.WorkerPool.safeDelete(fullfile(a.runWorkDir, 'progress.json'));
-                                wLastRunIdx(w) = 0;
-                                [records, doneSet, procs, respawns] = batch_sim.WorkerPool.handleFailure( ...
-                                    w, a.runIndex, 'TIMEOUT', msg, wallEl, queueDir, cfg, records, ...
-                                    doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
-                            end
                         catch
                         end
-                    elseif isfile(activeFile)
-                        try
-                            a = jsondecode(fileread(activeFile));
+
+                        hitRunCap = cfg.runTimeoutS > 0 && wallEl > cfg.runTimeoutS;
+                        [hitStall, stallCap] = batch_sim.WorkerPool.isStalled( ...
+                            wLastProgT(w), nowUtc - wLastProgWall(w), cfg.stallTimeoutS);
+                        if (hitRunCap || hitStall) && ~doneSet(a.runIndex)
+                            resFile = fullfile(queueDir, sprintf('result_%03d.mat', a.runIndex));
+                            if isfile(resFile)
+                                d = load(resFile);
+                                doneSet(a.runIndex) = true;
+                                records = batch_sim.Engine.recordAndPersist(records, a.runIndex, d.rec, cfg, monitor, true);
+                                continue;
+                            end
+                            if hitStall
+                                if isnan(wLastProgT(w))
+                                    msg = sprintf('Worker W%d produced no progress.json for >%.0fs.', w, stallCap);
+                                else
+                                    msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', w, wLastProgT(w), stallCap);
+                                end
+                            else
+                                msg = sprintf('Worker W%d exceeded runTimeoutS (%.0fs).', w, cfg.runTimeoutS);
+                            end
+                            batch_sim.WorkerPool.kill(procs{w});
                             batch_sim.WorkerPool.safeDelete(activeFile);
                             batch_sim.WorkerPool.safeDelete(fullfile(a.runWorkDir, 'progress.json'));
                             wLastRunIdx(w) = 0;
-                            if ~doneSet(a.runIndex)
-                                msg = sprintf('Worker W%d terminated unexpectedly.', w);
-                                [records, doneSet, procs, respawns, didSpawn] = batch_sim.WorkerPool.handleFailure( ...
-                                    w, a.runIndex, 'ERROR', msg, NaN, queueDir, cfg, records, ...
-                                    doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
-                                anyAlive = anyAlive || didSpawn;
+                            [records, doneSet, procs, respawns, didSpawn] = batch_sim.WorkerPool.handleFailure( ...
+                                w, a.runIndex, 'TIMEOUT', msg, wallEl, queueDir, cfg, records, ...
+                                doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
+                            if didSpawn
+                                wSpawnedAt(w) = nowUtc;
+                            else
+                                wActive(w) = false;
                             end
+                        end
+                    elseif isfile(activeFile)
+                        a = [];
+                        try
+                            a = jsondecode(fileread(activeFile));
                         catch
-                            batch_sim.WorkerPool.safeDelete(activeFile);
+                        end
+                        batch_sim.WorkerPool.safeDelete(activeFile);
+                        wLastRunIdx(w) = 0;
+                        if isstruct(a) && isfield(a, 'runIndex')
+                            if isfield(a, 'runWorkDir')
+                                batch_sim.WorkerPool.safeDelete(fullfile(a.runWorkDir, 'progress.json'));
+                            end
+                            if ~doneSet(a.runIndex)
+                                resFile = fullfile(queueDir, sprintf('result_%03d.mat', a.runIndex));
+                                if isfile(resFile)
+                                    d = load(resFile);
+                                    doneSet(a.runIndex) = true;
+                                    records = batch_sim.Engine.recordAndPersist(records, a.runIndex, d.rec, cfg, monitor, true);
+                                else
+                                    msg = sprintf('Worker W%d terminated unexpectedly.', w);
+                                    [records, doneSet, procs, respawns, didSpawn] = batch_sim.WorkerPool.handleFailure( ...
+                                        w, a.runIndex, 'ERROR', msg, NaN, queueDir, cfg, records, ...
+                                        doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
+                                    anyAlive = anyAlive || didSpawn;
+                                    if didSpawn
+                                        wSpawnedAt(w) = nowUtc;
+                                    else
+                                        wActive(w) = false;
+                                    end
+                                end
+                            end
+                        end
+                    elseif wActive(w)
+                        [procs, respawns, didSpawn] = batch_sim.WorkerPool.maybeRespawn( ...
+                            w, 'early exit', queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
+                        if didSpawn
+                            anyAlive      = true;
+                            wSpawnedAt(w) = nowUtc;
+                        else
+                            wActive(w) = false;
                         end
                     end
                 end
@@ -125,7 +192,8 @@ classdef WorkerPool
             end
 
             % Mark any remaining unstarted runs
-            stopActive = batch_sim.Monitor.hasStopNow(cfg.outputDir);
+            stopNow = batch_sim.Monitor.hasStopNow(cfg.outputDir, false);
+            stopLap = batch_sim.Monitor.hasStopLap(cfg.outputDir, false);
             for k = 1:numel(compiledIdx)
                 idx = compiledIdx(k);
                 if doneSet(idx), continue; end
@@ -133,9 +201,11 @@ classdef WorkerPool
                 if isfile(resFile)
                     d = load(resFile);
                     records(idx) = batch_sim.Engine.finalizeRecord(d.rec, cfg.runs(idx), monitor);
-                elseif stopActive
+                elseif stopNow || stopLap
+                    reason = 'stop_lap';
+                    if stopNow, reason = 'stop_now'; end
                     records(idx).status = 'STOPPED';
-                    records(idx).metrics.stopReason = 'stop_now';
+                    records(idx).metrics.stopReason = reason;
                 else
                     rec = batch_sim.Engine.newRecord(cfg.runs(idx), 'ERROR', ...
                         'Worker pool exited before completing run.', batch_sim.WorkerPool.collectLogs(queueDir, nWorkers));
@@ -162,7 +232,10 @@ classdef WorkerPool
                 cClean     = onCleanup(@() batch_sim.WorkerPool.safeDelete(activeFile));
 
                 for k = 1:numel(compiledIdx)
-                    if batch_sim.Monitor.hasStopNow(cfg.outputDir), break; end
+                    if batch_sim.Monitor.hasStopNow(cfg.outputDir, false) || ...
+                            batch_sim.Monitor.hasStopLap(cfg.outputDir, false)
+                        break;
+                    end
                     idx = compiledIdx(k);
                     if ~batch_sim.WorkerPool.atomicClaim(fullfile(queueDir, sprintf('claim_%03d', idx)))
                         continue;
@@ -171,13 +244,22 @@ classdef WorkerPool
                     runSpec    = cfg.runs(idx);
                     targetDir  = targetDirs{idx};
                     runWorkDir = batch_sim.WorkerPool.prepareRunWorkDir(fullfile(cfg.outputDir, sprintf('.run_%03d', idx)));
+                    startedUtc = posixtime(datetime('now', 'TimeZone', 'UTC'));
+                    initStopT  = NaN;
+                    if ~isempty(runSpec.stopTime) && isfinite(runSpec.stopTime)
+                        initStopT = double(runSpec.stopTime);
+                    end
+                    batch_sim.WorkerPool.writeJson(activeFile, struct( ...
+                        'workerId', workerId, 'runIndex', idx, ...
+                        'runWorkDir', runWorkDir, 'stopTime', initStopT, ...
+                        'startedAt', startedUtc));
 
                     tMeta = load(fullfile(targetDir, 'target_meta.mat'));
                     stopT = batch_sim.Engine.resolveStopTime(runSpec, tMeta.nativeStopTime);
                     batch_sim.WorkerPool.writeJson(activeFile, struct( ...
                         'workerId', workerId, 'runIndex', idx, ...
                         'runWorkDir', runWorkDir, 'stopTime', stopT, ...
-                        'startedAt', posixtime(datetime('now', 'TimeZone', 'UTC'))));
+                        'startedAt', startedUtc));
 
                     rec = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
                     batch_sim.WorkerPool.saveResultAtomic(queueDir, idx, rec);
@@ -340,6 +422,21 @@ classdef WorkerPool
             end
         end
 
+        function ok = atomicClaim(claimDir)
+            %ATOMICCLAIM Exclusively claim a queue slot (kernel-atomic on Windows -nojvm and JVM).
+            if ispc && NET.isNETSupported
+                ok = batch_sim.WorkerPool.tryCreateLockFile([claimDir '.lock'], '1');
+                if ok && ~isfolder(claimDir)
+                    try mkdir(claimDir); catch, end
+                end
+            elseif usejava('jvm')
+                ok = logical(java.io.File(claimDir).mkdir());
+            else
+                [st, ~, msgId] = mkdir(claimDir);
+                ok = (st == 1) && isempty(msgId);
+            end
+        end
+
         function safeDelete(p)
             if isfile(p), try delete(p); catch, end; end
         end
@@ -353,7 +450,6 @@ classdef WorkerPool
         function [records, doneSet, procs, respawns, didSpawn] = handleFailure( ...
                 w, idx, status, msg, wallEl, queueDir, cfg, records, doneSet, procs, ...
                 respawns, maxRespawns, compiledIdx, monitor)
-            didSpawn = false;
             wLog = fullfile(queueDir, sprintf('worker_%d.log', w));
             logTxt = '';
             if isfile(wLog), logTxt = fileread(wLog); end
@@ -364,12 +460,21 @@ classdef WorkerPool
             doneSet(idx) = true;
             records = batch_sim.Engine.recordAndPersist(records, idx, rec, cfg, monitor, true);
 
+            [procs, respawns, didSpawn] = batch_sim.WorkerPool.maybeRespawn( ...
+                w, lower(status), queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
+        end
+
+        function [procs, respawns, didSpawn] = maybeRespawn( ...
+                w, reason, queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor)
+            didSpawn = false;
             hasUnclaimed = any(arrayfun(@(i) ~doneSet(i) && ...
-                ~isfolder(fullfile(queueDir, sprintf('claim_%03d', i))), compiledIdx));
-            if cfg.continueOnError && respawns < maxRespawns && ...
-                    ~batch_sim.Monitor.hasStopNow(cfg.outputDir) && hasUnclaimed
+                ~isfolder(fullfile(queueDir, sprintf('claim_%03d', i))) && ...
+                ~isfile(fullfile(queueDir, sprintf('claim_%03d.lock', i))), compiledIdx));
+            stopReq = batch_sim.Monitor.hasStopNow(cfg.outputDir, false) || ...
+                      batch_sim.Monitor.hasStopLap(cfg.outputDir, false);
+            if cfg.continueOnError && respawns < maxRespawns && ~stopReq && hasUnclaimed
                 respawns = respawns + 1;
-                monitor.log('[parallel] Respawning worker W%d after %s (attempt %d)...', w, lower(status), respawns);
+                monitor.log('[parallel] Respawning worker W%d after %s (attempt %d)...', w, reason, respawns);
                 procs{w} = batch_sim.WorkerPool.spawn(queueDir, w);
                 didSpawn = true;
             end
@@ -448,23 +553,94 @@ classdef WorkerPool
         end
 
         function cGate = acquireLoadGate(queueDir)
-            lockDir = fullfile(queueDir, 'load_gate.lock');
-            tWait = tic;
+            lockFile = fullfile(queueDir, 'load_gate.lock');
+            token    = sprintf('%d_%d', matlabProcessID, randi(999999999));
+            tWait    = tic;
             while toc(tWait) < 240
-                if batch_sim.WorkerPool.atomicClaim(lockDir)
-                    cGate = onCleanup(@() batch_sim.WorkerPool.safeRmdir(lockDir));
+                if batch_sim.WorkerPool.tryCreateLockFile(lockFile, token)
+                    cGate = onCleanup(@() batch_sim.WorkerPool.releaseLoadGate(lockFile, token));
                     return;
                 end
-                if isfolder(lockDir)
-                    d = dir(lockDir);
+                if isfile(lockFile)
+                    d = dir(lockFile);
                     if ~isempty(d) && seconds(datetime('now') - datetime(d(1).datenum, 'ConvertFrom', 'datenum')) > 180
-                        batch_sim.WorkerPool.safeRmdir(lockDir);
+                        batch_sim.WorkerPool.safeDelete(lockFile);
+                        continue;
+                    end
+                elseif isfolder(lockFile)
+                    d = dir(lockFile);
+                    dotIdx = find(strcmp({d.name}, '.'), 1);
+                    if isempty(dotIdx), dotIdx = 1; end
+                    if ~isempty(d) && seconds(datetime('now') - datetime(d(dotIdx).datenum, 'ConvertFrom', 'datenum')) > 180
+                        batch_sim.WorkerPool.safeRmdir(lockFile);
                         continue;
                     end
                 end
                 pause(0.5);
             end
             cGate = onCleanup(@() []);
+        end
+
+        function releaseLoadGate(lockFile, token)
+            if isfile(lockFile)
+                try
+                    if strcmp(strtrim(fileread(lockFile)), token)
+                        delete(lockFile);
+                    end
+                catch
+                end
+            elseif isfolder(lockFile)
+                tokFile = fullfile(lockFile, 'owner.txt');
+                try
+                    if isfile(tokFile) && strcmp(strtrim(fileread(tokFile)), token)
+                        rmdir(lockFile, 's');
+                    end
+                catch
+                end
+            end
+        end
+
+        function ok = tryCreateLockFile(lockFile, token)
+            if ispc && NET.isNETSupported
+                try
+                    fs = System.IO.File.Open(lockFile, ...
+                        System.IO.FileMode.CreateNew, ...
+                        System.IO.FileAccess.Write, ...
+                        System.IO.FileShare.None);
+                    cFs = onCleanup(@() fs.Dispose());
+                    bytes = uint8(token);
+                    if ~isempty(bytes)
+                        fs.Write(bytes, 0, numel(bytes));
+                    end
+                    clear cFs;
+                    ok = true;
+                catch
+                    ok = false;
+                end
+            elseif usejava('jvm')
+                try
+                    ok = logical(java.io.File(lockFile).createNewFile());
+                    if ok
+                        fid = fopen(lockFile, 'w');
+                        if fid ~= -1
+                            cF = onCleanup(@() fclose(fid));
+                            fprintf(fid, '%s', token);
+                        end
+                    end
+                catch
+                    ok = false;
+                end
+            else
+                [st, ~, msgId] = mkdir(lockFile);
+                ok = (st == 1) && isempty(msgId);
+                if ok
+                    fid = fopen(fullfile(lockFile, 'owner.txt'), 'w');
+                    if fid ~= -1
+                        cF = onCleanup(@() fclose(fid));
+                        fprintf(fid, '%s', token);
+                    end
+                end
+            end
         end
 
         function proc = spawn(queueDir, workerId)
@@ -481,7 +657,7 @@ classdef WorkerPool
 
                 psi = System.Diagnostics.ProcessStartInfo();
                 psi.FileName         = fullfile(matlabroot, 'bin', 'matlab.exe');
-                psi.Arguments        = sprintf('-nojvm -batch "%s" -logfile "%s"', cmdStr, logFile);
+                psi.Arguments        = sprintf('-nojvm -batch "%s" -logfile "%s"', strrep(cmdStr, '"', '\"'), logFile);
                 psi.WorkingDirectory = rootDir;
                 psi.UseShellExecute  = false;
                 psi.CreateNoWindow   = true;
@@ -491,8 +667,12 @@ classdef WorkerPool
                 proc = struct('isWin', true, 'handle', p, 'pid', double(p.Id));
             else
                 matlabBin = fullfile(matlabroot, 'bin', 'matlab');
-                shCmd = sprintf('SM_CAR_HEADLESS=1 nice -n 10 "%s" -batch "%s" > "%s" 2>&1 & echo $!', ...
-                    matlabBin, strrep(cmdStr, '"', '\"'), logFile);
+                escCmd = strrep(strrep(strrep(cmdStr, '\', '\\'), '"', '\"'), '$', '\$');
+                escCmd = strrep(escCmd, '`', '\`');
+                shCmd = sprintf(['if command -v setsid >/dev/null 2>&1; then ' ...
+                    'SM_CAR_HEADLESS=1 setsid nice -n 10 "%s" -batch "%s" > "%s" 2>&1 & echo $!; ' ...
+                    'else SM_CAR_HEADLESS=1 nice -n 10 "%s" -batch "%s" > "%s" 2>&1 & echo $!; fi'], ...
+                    matlabBin, escCmd, logFile, matlabBin, escCmd, logFile);
                 [~, out] = system(shCmd);
                 proc = struct('isWin', false, 'handle', [], 'pid', str2double(strtrim(out)));
             end
@@ -517,22 +697,18 @@ classdef WorkerPool
                 end
                 try p.handle.Kill(); catch, end
             else
-                try system(sprintf('kill -TERM %d 2>/dev/null', round(p.pid))); catch, end
+                pid = round(p.pid);
+                try system(sprintf('pkill -TERM -P %d 2>/dev/null; kill -TERM -%d %d 2>/dev/null', pid, pid, pid)); catch, end
+                pause(0.5);
+                if batch_sim.WorkerPool.isAlive(p)
+                    try system(sprintf('pkill -KILL -P %d 2>/dev/null; kill -KILL -%d %d 2>/dev/null', pid, pid, pid)); catch, end
+                end
             end
         end
 
         function cleanup(procs)
             for i = 1:numel(procs)
                 batch_sim.WorkerPool.kill(procs{i});
-            end
-        end
-
-        function ok = atomicClaim(claimDir)
-            if usejava('jvm')
-                ok = logical(java.io.File(claimDir).mkdir());
-            else
-                [~, ~, msgId] = mkdir(claimDir);
-                ok = ~strcmp(msgId, 'MATLAB:MKDIR:DirectoryExists');
             end
         end
 

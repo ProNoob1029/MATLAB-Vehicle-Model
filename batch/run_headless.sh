@@ -47,6 +47,7 @@ EOF
 
 resolve_path() {
     local raw="$1"
+    local default_base="${2:-$ORIG_DIR}"
     if [[ "$raw" = /* ]]; then
         printf '%s\n' "$raw"
     elif [[ -e "${ORIG_DIR}/${raw}" ]]; then
@@ -54,7 +55,7 @@ resolve_path() {
     elif [[ -e "${ROOT_DIR}/${raw}" ]]; then
         printf '%s/%s\n' "$ROOT_DIR" "$raw"
     else
-        printf '%s/%s\n' "$ORIG_DIR" "$raw"
+        printf '%s/%s\n' "$default_base" "$raw"
     fi
 }
 
@@ -75,17 +76,28 @@ find_matlab() {
         printf '%s\n' "${MATLAB_BIN}"
         return 0
     fi
+    if [[ -n "${MATLAB_EXE:-}" && -x "${MATLAB_EXE}" ]]; then
+        printf '%s\n' "${MATLAB_EXE}"
+        return 0
+    fi
     if command -v matlab >/dev/null 2>&1; then
         command -v matlab
         return 0
     fi
-    local cand
-    for cand in $(ls -d /usr/local/MATLAB/R*/bin/matlab /Applications/MATLAB_R*.app/bin/matlab 2>/dev/null | sort -r); do
-        if [[ -x "$cand" ]]; then
-            printf '%s\n' "$cand"
-            return 0
-        fi
-    done
+    local prev_nullglob
+    prev_nullglob="$(shopt -p nullglob || true)"
+    shopt -s nullglob
+    local cands=(/usr/local/MATLAB/R*/bin/matlab /Applications/MATLAB_R*.app/bin/matlab)
+    eval "$prev_nullglob"
+    if [[ ${#cands[@]} -gt 0 ]]; then
+        local cand
+        while IFS= read -r cand; do
+            if [[ -x "$cand" ]]; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        done < <(printf '%s\n' "${cands[@]}" | sort -r)
+    fi
     return 1
 }
 
@@ -179,10 +191,20 @@ if [[ -n "$WORKERS_OVR" ]]; then
     fi
     OVR_ARGS="${OVR_ARGS}, 'workers', ${WORKERS_OVR}"
 fi
-[[ -n "$MODE_OVR" ]]    && OVR_ARGS="${OVR_ARGS}, 'mode', '$(escape_ml "$MODE_OVR")'"
-[[ -n "$OUTMODE_OVR" ]] && OVR_ARGS="${OVR_ARGS}, 'outputMode', '$(escape_ml "$OUTMODE_OVR")'"
+if [[ -n "$MODE_OVR" ]]; then
+    case "${MODE_OVR,,}" in
+        compiled|normal) OVR_ARGS="${OVR_ARGS}, 'mode', '${MODE_OVR,,}'" ;;
+        *) echo "[ERROR] --mode must be 'compiled' or 'normal'." >&2; exit 2 ;;
+    esac
+fi
+if [[ -n "$OUTMODE_OVR" ]]; then
+    case "${OUTMODE_OVR,,}" in
+        full|metrics) OVR_ARGS="${OVR_ARGS}, 'outputMode', '${OUTMODE_OVR,,}'" ;;
+        *) echo "[ERROR] --output-mode must be 'full' or 'metrics'." >&2; exit 2 ;;
+    esac
+fi
 if [[ -n "$OUTDIR_OVR" ]]; then
-    OUTDIR_ABS="$(resolve_path "$OUTDIR_OVR")"
+    OUTDIR_ABS="$(resolve_path "$OUTDIR_OVR" "$ROOT_DIR")"
     OVR_ARGS="${OVR_ARGS}, 'outputDir', '$(escape_ml "$OUTDIR_ABS")'"
 fi
 [[ "$REBUILD_OVR" -eq 1 ]] && OVR_ARGS="${OVR_ARGS}, 'rebuild', true"

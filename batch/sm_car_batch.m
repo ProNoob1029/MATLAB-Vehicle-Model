@@ -13,6 +13,8 @@ function res = sm_car_batch(input, varargin)
     if isempty(which('batch_sim.Config')), addpath(batchDir); end
     shouldHalt = batch_sim.WorkerPool.isTopLevelHeadless();
     exitCode   = 0;
+    monitor    = [];
+    cMon       = []; %#ok<NASGU>
 
     try
         cfg     = batch_sim.Config.load(input, varargin{:});
@@ -57,7 +59,12 @@ function res = sm_car_batch(input, varargin)
         clear cMon;
         if nErr > 0, exitCode = 1; end
     catch ME
-        fprintf(2, '[sm_car_batch FATAL] %s\n', getReport(ME, 'extended', 'hyperlinks', 'off'));
+        rep = getReport(ME, 'extended', 'hyperlinks', 'off');
+        if ~isempty(monitor)
+            try monitor.log('[FATAL] %s', ME.message); catch, end
+        end
+        clear cMon;
+        fprintf(2, '[sm_car_batch FATAL] %s\n', rep);
         if shouldHalt
             batch_sim.WorkerPool.haltIfHeadless(1);
         end

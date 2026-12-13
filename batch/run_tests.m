@@ -33,7 +33,7 @@ function ok = run_tests()
         % 2. Model patch verification
         rep = apply_model_patches(struct('verifyOnly', true));
         assert(rep.ok, 'apply_model_patches(verifyOnly=true) reported failures.');
-        fprintf('[PASS] apply_model_patches verifyOnly (10/10)\n');
+        fprintf('[PASS] apply_model_patches verifyOnly (%d/%d)\n', numel(rep.notes), numel(rep.notes));
 
         % 3. Config
         cfg2 = test_config(tmpDir);
@@ -133,12 +133,36 @@ function cfg2 = test_config(tmpDir)
     assert(strcmp(cfgAli.defaults.maneuver, 'CRG Balkans') && strcmp(cfgAli.runs(1).maneuver, 'CRG Germania'), ...
         'Config.load did not canonicalize hyperlink maneuver aliases');
 
-    % Unknown top-level / override / run keys must error cleanly
+    % Unknown top-level / override / run keys & invalid scalar types must error cleanly
     expectError(@() batch_sim.Config.new('WOT Braking', 'zipResults', true), 'batch_sim:UnknownOption');
     badCfg = struct('outMode', 'metrics', 'runs', struct('tag', 'r1'));
     expectError(@() batch_sim.Config.load(badCfg), 'batch_sim:UnknownOption');
     badRun = struct('runs', struct('tag', 'r1', 'param', struct('mass', 260)));
     expectError(@() batch_sim.Config.load(badRun), 'batch_sim:UnknownRunField');
+    expectError(@() batch_sim.Config.load(struct('workers', '2', 'runs', struct('tag', 'r1'))), 'batch_sim:InvalidOption');
+    expectError(@() batch_sim.Config.load(struct('workers', 0, 'runs', struct('tag', 'r1'))), 'batch_sim:InvalidOption');
+    expectError(@() batch_sim.Config.load(struct('resume', 'false', 'runs', struct('tag', 'r1'))), 'batch_sim:InvalidOption');
+    expectError(@() batch_sim.Config.load(struct('stallTimeoutS', '300', 'runs', struct('tag', 'r1'))), 'batch_sim:InvalidOption');
+    expectError(@() batch_sim.Config.load(struct('defaults', struct('maneuver', 'WOT Braking', 'stopTime', -5), ...
+        'runs', struct('tag', 'r1', 'stopTime', 5))), 'batch_sim:InvalidStopTime');
+
+    % Cell-array preSimHook JSON save, trailing-slash outputDir trim, params override merge, missing table cells
+    cfgHook = batch_sim.Config.new('WOT Braking', 'outputDir', [fullfile(tmpDir, 'slash_out') filesep], ...
+        'params', struct('mass', 260));
+    cfgHook = batch_sim.Config.addRun(cfgHook, 'h1', struct(), 'preSimHook', @(m, r) []);
+    hookJson = fullfile(tmpDir, 'hook.json');
+    batch_sim.Config.save(cfgHook, hookJson);
+    cfgHookL = batch_sim.Config.load(hookJson, 'params', struct('vGain', 0.9));
+    assert(~endsWith(cfgHookL.outputDir, {'/', '\'}), 'Trailing separator not stripped from outputDir');
+    assert(cfgHookL.runs(1).params.mass == 260 && cfgHookL.runs(1).params.vGain == 0.9, ...
+        'applyOverrides params merge failed');
+    assert(startsWith(cfgHookL.runs(1).preSimHook, '@'), 'Anonymous preSimHook lost in save/load');
+
+    tblMiss = table([missing; "r2"], ["WOT Braking"; missing], [5; 5], ...
+        'VariableNames', {'tag', 'maneuver', 'stopTime'});
+    cfgMiss = batch_sim.Config.load(tblMiss);
+    assert(strcmp(cfgMiss.runs(1).tag, 'run_01') && strcmp(cfgMiss.runs(2).maneuver, 'WOT Braking'), ...
+        'fromTable missing-cell fallback failed');
 end
 
 function test_params_and_hyperlinks()
@@ -179,8 +203,34 @@ function test_params_and_hyperlinks()
         assert(numel(bInfo.boundVars) >= 29, 'Expected >=29 bound bp_* vars for "%s", got %d', ...
             mName, numel(bInfo.boundVars));
     end
-    assert(all(ismember({'bp_mass','bp_alignL1','bp_alignR1','bp_alignL2','bp_alignR2','bp_vGain','bp_batchCtrlEnable'}, bInfo.boundVars)), ...
+    assert(all(ismember({'bp_mass','bp_alignL1','bp_alignR1','bp_alignL2','bp_alignR2','bp_muFL_in','bp_vGain','bp_batchCtrlEnable'}, bInfo.boundVars)), ...
         'Dynamic variant binding missed expected bp_* vars');
+
+    % Verify asymmetric mu*_in/mu*_out preservation (e.g. Ice Patch road) & Normal-mode baseline reset
+    muBlk = 'sm_car/Road/Mu Scaling by Position';
+    set_param(muBlk, 'muFL_in', '0.4', 'muFL_out', '1.0');
+    muDef = batch_sim.Params.readMuDefaults('sm_car');
+    assert(abs(muDef.muFL_in - 0.4) < 1e-6 && abs(muDef.muFL_out - 1.0) < 1e-6, ...
+        'readMuDefaults did not capture asymmetric muFL_in/muFL_out');
+    bAsym = batch_sim.Params.bindToModel('sm_car');
+    assert(abs(bAsym.baseDefaults.bp_muFL_in - 0.4) < 1e-6 && abs(bAsym.baseDefaults.bp_muFL_out - 1.0) < 1e-6, ...
+        'bindToModel did not preserve asymmetric muFL_in/muFL_out');
+
+    assignin('base', 'Vehicle', wsSnap.Vehicle);
+    batch_sim.Engine.configureManeuver('sm_car', 'CRG Balkans');
+    Vman = evalin('base', 'Vehicle');
+    Mman = evalin('base', 'Maneuver');
+    mb = struct('Vehicle', Vman, 'Maneuver', Mman, 'muDefaults', batch_sim.Params.readMuDefaults('sm_car'), ...
+        'finalLap', get_param('sm_car/Check', 'Final_lap'), ...
+        'timeLapFinal', get_param('sm_car/Check', 'Time_Lap_Final'));
+    batch_sim.Params.applyNormal('sm_car', struct('vGain', 0.55, 'finalLap', 3), mb, 1);
+    assert(strcmp(get_param('sm_car/Check', 'Final_lap'), '3'), 'applyNormal did not set finalLap');
+    batch_sim.Params.applyNormal('sm_car', struct(), mb, 1);
+    Mrest = evalin('base', 'Maneuver');
+    Vrest = evalin('base', 'Vehicle');
+    assert(strcmp(Vrest.Chassis.Tire.class.Value, 'MFMbody'), 'applyNormal clobbered Tire.class');
+    assert(abs(Mrest.vGain.Value - Mman.vGain.Value) < 1e-9, 'applyNormal leaked vGain across runs');
+    assert(strcmp(get_param('sm_car/Check', 'Final_lap'), mb.finalLap), 'applyNormal leaked finalLap across runs');
     clear cClose;
 end
 
@@ -223,18 +273,52 @@ function test_outputs(tmpDir, cfg2)
     assert(kpi.minWheelFz > 499 && kpi.minWheelFz < 501, 'minWheelFz KPI failed: %.2f', kpi.minWheelFz);
     assert(abs(kpi.maxTireUsage - 0.91) < 1e-6, 'maxTireUsage KPI failed');
 
-    % Verify early-only tick gives NaN lapTime and 0 completed laps
+    % Verify early-only tick gives NaN lapTime and 0 completed laps; jittered start gives nLap=1
     bus.DrvBus.Reference.nLap = timeseries(double(t >= 0.5), t);
     kpiEarly = batch_sim.Outputs.computeMetrics(wrap_outbus(bus), cfg2.runs(1), struct('stopTime', 60));
     assert(isnan(kpiEarly.lapTime) && kpiEarly.nLap == 0, 'Early-only start-line crossing should give NaN lapTime & 0 nLap');
 
-    % Filter + MAT + sm_car_plot_data
+    lpJitter = double(t >= 0.5) - double(t >= 1.0 & t < 1.5) + double(t >= 52.3);
+    bus.DrvBus.Reference.nLap = timeseries(lpJitter, t);
+    kpiJit = batch_sim.Outputs.computeMetrics(wrap_outbus(bus), cfg2.runs(1), struct('stopTime', 60));
+    assert(kpiJit.nLap == 1, 'Jittered start-line crossing should yield nLap=1, got %g', kpiJit.nLap);
+
+    % NaN samples in roll/pitch/power & trailing 10000 dist sentinel must not poison KPIs
+    busNan = bus;
+    rNan = 0.02 * sin(t); rNan(5) = NaN;
+    pNan = 0.01 * cos(t); pNan(5) = NaN;
+    pwNan = 36000 * ones(size(t)); pwNan(5) = NaN;
+    dSent = 15 * t; dSent(end) = 10000;
+    busNan.VehBus.Chassis.Body.CG.aRoll  = timeseries(rNan, t);
+    busNan.VehBus.Chassis.Body.CG.aPitch = timeseries(pNan, t);
+    busNan.VehBus.Power.Battery.Power    = timeseries(pwNan, t);
+    busNan.DrvBus.Reference.dist         = timeseries(dSent, t);
+    kpiNan = batch_sim.Outputs.computeMetrics(wrap_outbus(busNan), cfg2.runs(1), struct('stopTime', 60));
+    assert(isfinite(kpiNan.rmsRoll) && isfinite(kpiNan.rmsPitch) && isfinite(kpiNan.energyWh), ...
+        'NaN sample poisoned rmsRoll/rmsPitch/energyWh');
+    assert(kpiNan.distance < 9999 && kpiNan.distance > 800, 'Trailing 10000 dist sentinel leaked: %.1f', kpiNan.distance);
+
+    % Off-track checkStop must mark completed=false
+    busOff = bus;
+    busOff.DrvBus.Reference.latdev = timeseries(4.5 * ones(size(t)), t);
+    busOff.DrvBus.Reference.nLap   = timeseries(zeros(size(t)), t);
+    kpiOff = batch_sim.Outputs.computeMetrics(wrap_outbus(busOff), cfg2.runs(1), struct('stopTime', 120));
+    assert(strcmp(kpiOff.stopReason, 'checkStop') && ~kpiOff.completed, ...
+        'Off-track checkStop must set completed=false');
+
+    % Filter + atomic MAT + sm_car_plot_data + trailing-slash createZip
     dsFilt = batch_sim.Outputs.filterDataset(ds, {'VehBus.Chassis.Body.CG.*', 'DrvBus.Reference.dist'});
     pBus = sm_car_plot_data(dsFilt);
     assert(isfield(pBus, 'VehBus') && isfield(pBus, 'DrvBus') && ~isfield(pBus, 'PostBus'), 'Signal filter failed');
-    matP = fullfile(tmpDir, 'out.mat');
+    zipDir = fullfile(tmpDir, 'zip_case');
+    mkdir(zipDir);
+    matP = fullfile(zipDir, 'out.mat');
     batch_sim.Outputs.saveMat(matP, dsFilt);
     assert(isfile(matP), 'saveMat failed');
+    recZ = batch_sim.Engine.newRecord(cfg2.runs(1), 'OK');
+    recZ.matFile = matP;
+    zp = batch_sim.Outputs.createZip([zipDir filesep], recZ);
+    assert(isfile(zp) && endsWith(zp, 'zip_case.zip'), 'createZip failed with trailing slash: %s', zp);
 end
 
 function test_monitor(tmpDir, cfg2)
@@ -257,9 +341,11 @@ function test_monitor(tmpDir, cfg2)
     assert(~isempty(pr) && abs(pr.t - 2.0) < 1e-6, 'pollProgress failed');
 
     batch_sim.Monitor.requestStopLap(monDir);
-    assert(batch_sim.Monitor.hasStopLap(rw), 'hasStopLap parent check failed');
+    assert(batch_sim.Monitor.hasStopLap(rw, true) && ~batch_sim.Monitor.hasStopLap(rw, false), ...
+        'hasStopLap parent check flag failed');
     batch_sim.Monitor.requestStopNow(monDir);
-    assert(batch_sim.Monitor.hasStopNow(rw), 'hasStopNow parent check failed');
+    assert(batch_sim.Monitor.hasStopNow(rw, true) && ~batch_sim.Monitor.hasStopNow(rw, false), ...
+        'hasStopNow parent check flag failed');
     clear cMon;
 
     logTxt = fileread(fullfile(monDir, 'batch.log'));
@@ -269,9 +355,16 @@ end
 function test_engine_hash(rootDir)
     files = batch_sim.Engine.fingerprintFiles(rootDir);
     assert(any(endsWith(files, 'sm_car.slx')), 'Fingerprint missing sm_car.slx');
+    assert(any(endsWith(files, 'sm_car_outbus.sldd')), 'Fingerprint missing sm_car_outbus.sldd');
+    assert(any(endsWith(files, 'Tire_MFEval.slx')), 'Fingerprint missing Tire_MFEval.slx');
+    assert(any(endsWith(files, 'Custom_lib.slx')), 'Fingerprint missing Custom_lib.slx');
+    assert(any(endsWith(files, 'Params.m')), 'Fingerprint missing Params.m');
     assert(any(endsWith(files, 'DWPUSH.slx')), 'Fingerprint missing DWPUSH.slx');
     assert(any(endsWith(files, 'Damper_Nonlinear.slx')), 'Fingerprint missing Damper_Nonlinear.slx');
     assert(any(endsWith(files, '.tir')), 'Fingerprint missing .tir tire files');
+    assert(any(endsWith(files, '.crg')), 'Fingerprint missing .crg track files');
+    assert(~any(endsWith(files, 'Double_Lane_Change_trajectory_default.mat')), ...
+        'Fingerprint should exclude auto-regenerated Double_Lane_Change_trajectory_default.mat');
     assert(any(endsWith(files, 'sm_car_config_maneuver.m')), 'Fingerprint missing Configure_Event scripts');
     assert(any(endsWith(files, 'sm_car_gen_driver_database.m')), 'Fingerprint missing Libraries/Event scripts');
 
@@ -359,6 +452,36 @@ function test_resume_and_workdir(tmpDir, cfg2)
     assert(strcmp(r2(1).status, 'OK') && strcmp(r2(2).status, 'OK') && strcmp(r2(3).status, 'PENDING'), ...
         'Resume pass 2 mismatch');
     clear cMon3;
+
+    % Numeric-looking tags ("001","002") + stop_now exclusion on --resume
+    numDir = fullfile(tmpDir, 'resume_numtags');
+    cfgNum = batch_sim.Config.new('WOT Braking', 'outputDir', numDir, 'outputMode', 'metrics', 'resume', true);
+    cfgNum = batch_sim.Config.addRun(cfgNum, '001', struct());
+    cfgNum = batch_sim.Config.addRun(cfgNum, '002', struct());
+    cfgNum = batch_sim.Config.load(cfgNum);
+    monN1  = batch_sim.Monitor(cfgNum);
+    cMonN1 = onCleanup(@() monN1.close());
+    rN     = arrayfun(@(r) batch_sim.Engine.newRecord(r, 'PENDING'), cfgNum.runs(:));
+    rN(1).status = 'OK'; rN(1).wallTimeS = 5.0; rN(1).metrics.stopReason = 'stopTime'; rN(1).metrics.completed = true;
+    rN(2).status = 'OK'; rN(2).wallTimeS = 2.0; rN(2).metrics.stopReason = 'stop_now'; rN(2).metrics.completed = false;
+    monN1.updateManifest(rN);
+    monN1.updateMetrics(rN, cfgNum.runs);
+    clear cMonN1;
+
+    monN2  = batch_sim.Monitor(cfgNum);
+    cMonN2 = onCleanup(@() monN2.close());
+    rN2    = batch_sim.Engine.loadResumedRecords(cfgNum, arrayfun(@(r) batch_sim.Engine.newRecord(r, 'PENDING'), cfgNum.runs(:)), monN2);
+    assert(strcmp(rN2(1).status, 'OK') && strcmp(rN2(2).status, 'PENDING'), ...
+        'Numeric-tag resume or stop_now exclusion failed');
+    clear cMonN2;
+
+    % atomicClaim exclusivity & missing-parent failure guard
+    clDir = fullfile(tmpDir, 'claim_test', 'claim_001');
+    mkdir(fileparts(clDir));
+    assert(batch_sim.WorkerPool.atomicClaim(clDir), 'First atomicClaim should succeed');
+    assert(~batch_sim.WorkerPool.atomicClaim(clDir), 'Second atomicClaim on same slot must fail');
+    assert(~batch_sim.WorkerPool.atomicClaim(fullfile(tmpDir, 'no_such_parent', 'sub', 'claim_002')), ...
+        'atomicClaim in nonexistent parent must return false');
 end
 
 function test_montecarlo(tmpDir)
@@ -381,16 +504,19 @@ function test_montecarlo(tmpDir)
     cfgLoaded = batch_sim.Config.load(mc1.configPath);
     assert(numel(cfgLoaded.runs) == 8 && strcmp(cfgLoaded.outputMode, 'metrics'), 'MonteCarlo JSON reload failed');
 
-    % Group subset + ranges + unknown option rejection
+    % Group subset + ranges + defParams design.csv sync + unknown option/range rejection
     mcSub = batch_sim.MonteCarlo.generate('WOT Braking', 'nSamples', 4, ...
         'includeBaseline', false, 'groups', {'env'}, 'ranges', struct('muScale', [0.75 0.95]), ...
-        'outPrefix', fullfile(tmpDir, 'mc_sub'));
+        'params', struct('mass', 280), 'outPrefix', fullfile(tmpDir, 'mc_sub'));
     assert(isfile(mcSub.configPath) && isfile(mcSub.designPath), 'outPrefix output files missing');
     assert(all(mcSub.designTable.muScale >= 0.75 & mcSub.designTable.muScale <= 0.95), 'Custom range ignored');
+    assert(all(mcSub.designTable.mass == 280), 'defaults.params mass override not reflected in design.csv');
     assert(~isfield(mcSub.config.runs(1).params, 'springK_F') && isfield(mcSub.config.runs(1).params, 'muScale'), ...
         'Group subset leaked excluded group');
     expectError(@() batch_sim.MonteCarlo.generate('CRG Balkans', 'badOpt', 1), 'batch_sim:UnknownOption');
     expectError(@() batch_sim.MonteCarlo.generate('CRG Balkans', 'groups', {'bogus'}), 'batch_sim:InvalidGroups');
+    expectError(@() batch_sim.MonteCarlo.generate('CRG Balkans', 'ranges', struct('springK_F', [60000 90000])), ...
+        'batch_sim:InvalidRanges');
 end
 
 function test_cli_and_ui(rootDir)

@@ -67,34 +67,49 @@ classdef Outputs
 
             if ~isempty(tVx)
                 kpi.endTime = double(tVx(end));
-                kpi.maxVx   = max(vx);
+                vxFin = vx(isfinite(vx));
+                if ~isempty(vxFin), kpi.maxVx = max(vxFin); end
             end
             if ~isempty(gx)
-                kpi.maxAx = max(gx);
-                kpi.minAx = min(gx);
+                gxFin = gx(isfinite(gx));
+                if ~isempty(gxFin)
+                    kpi.maxAx = max(gxFin);
+                    kpi.minAx = min(gxFin);
+                end
             end
             if ~isempty(gy)
-                kpi.maxAbsGy = max(abs(gy));
+                gyFin = gy(isfinite(gy));
+                if ~isempty(gyFin), kpi.maxAbsGy = max(abs(gyFin)); end
             end
+            maxRollDeg = 0;
             if ~isempty(roll)
-                kpi.rmsRoll = sqrt(mean((roll * (180/pi)).^2));
+                rFin = roll(isfinite(roll));
+                if ~isempty(rFin)
+                    rDeg = rFin * (180/pi);
+                    kpi.rmsRoll = sqrt(mean(rDeg.^2));
+                    maxRollDeg  = max(abs(rDeg));
+                end
             end
             if ~isempty(ptch)
-                kpi.rmsPitch = sqrt(mean((ptch * (180/pi)).^2));
+                pFin = ptch(isfinite(ptch));
+                if ~isempty(pFin)
+                    kpi.rmsPitch = sqrt(mean((pFin * (180/pi)).^2));
+                end
             end
             if ~isempty(slip)
                 if ~isempty(vx) && numel(vx) == numel(slip)
-                    moving = abs(vx) > 1.0;
+                    moving = isfinite(vx) & isfinite(slip) & (abs(vx) > 1.0);
                     if any(moving)
                         kpi.maxSlipAngle = max(abs(slip(moving))) * (180/pi);
                     else
                         kpi.maxSlipAngle = 0;
                     end
                 else
-                    kpi.maxSlipAngle = max(abs(slip)) * (180/pi);
+                    sFin = slip(isfinite(slip));
+                    if ~isempty(sFin), kpi.maxSlipAngle = max(abs(sFin)) * (180/pi); end
                 end
             elseif ~isempty(vx) && ~isempty(vy) && numel(vx) == numel(vy)
-                moving = abs(vx) > 1.0;
+                moving = isfinite(vx) & isfinite(vy) & (abs(vx) > 1.0);
                 if any(moving)
                     kpi.maxSlipAngle = max(abs(atan2d(vy(moving), abs(vx(moving)))));
                 else
@@ -104,15 +119,22 @@ classdef Outputs
 
             % Distance: prefer DrvBus.Reference.dist (ignoring open-loop 10000 sentinel);
             % fall back to integrated x-y path length
-            hasValidDist = ~isempty(dist) && max(abs(dist)) > 1e-3 && ...
-                ~(min(dist) >= 9999 && max(dist) >= 9999);
-            if hasValidDist
-                kpi.distance = double(dist(end));
+            validDist = [];
+            if ~isempty(dist)
+                validDist = dist(isfinite(dist) & dist < 9999);
+            end
+            if ~isempty(validDist) && max(abs(validDist)) > 1e-3
+                kpi.distance = double(validDist(end));
             else
                 [~, wx] = batch_sim.Outputs.readTs(bus, {'VehBus.World.x', 'VehBus.Chassis.Body.CG.x'});
                 [~, wy] = batch_sim.Outputs.readTs(bus, {'VehBus.World.y', 'VehBus.Chassis.Body.CG.y'});
                 if numel(wx) > 1 && numel(wx) == numel(wy)
-                    kpi.distance = sum(hypot(diff(wx), diff(wy)));
+                    finXY = isfinite(wx) & isfinite(wy);
+                    if nnz(finXY) > 1
+                        kpi.distance = sum(hypot(diff(wx(finXY)), diff(wy(finXY))));
+                    else
+                        kpi.distance = 0;
+                    end
                 else
                     kpi.distance = 0;
                 end
@@ -120,17 +142,19 @@ classdef Outputs
 
             % Lap count and completed lap time (ignore open-loop 10000 sentinel and <5s start-line crossings)
             if ~isempty(lp)
-                lpFloor = floor(lp + 1e-6);
-                if min(lpFloor) >= 9999 && max(lpFloor) >= 9999
+                finLp = isfinite(lp) & isfinite(tLp);
+                lpV   = lp(finLp);
+                tLpV  = tLp(finLp);
+                lpFloor = floor(lpV + 1e-6);
+                if isempty(lpFloor) || (min(lpFloor) >= 9999 && max(lpFloor) >= 9999)
                     kpi.nLap = 0;
                 else
                     idxInc = find(diff(lpFloor) >= 1);
-                    nEarly = 0;
+                    tCross = [];
                     if ~isempty(idxInc)
-                        tAll   = tLp(idxInc + 1);
-                        early  = (tAll - tLp(1)) < 5.0;
-                        nEarly = nnz(early);
-                        tLap0  = tLp(1);
+                        tAll   = tLpV(idxInc + 1);
+                        early  = (tAll - tLpV(1)) < 5.0;
+                        tLap0  = tLpV(1);
                         if any(early)
                             tLap0 = tAll(find(early, 1, 'last'));
                         end
@@ -141,7 +165,7 @@ classdef Outputs
                             kpi.lapTime = double(tCross(1) - tLap0);
                         end
                     end
-                    kpi.nLap = max(0, double(lpFloor(end) - lpFloor(1)) - nEarly);
+                    kpi.nLap = numel(tCross);
                 end
             else
                 kpi.nLap = 0;
@@ -149,12 +173,18 @@ classdef Outputs
 
             % Battery energy (Wh)
             if ~isempty(pw) && numel(tPw) > 1
-                kpi.energyWh = trapz(tPw, pw) / 3600.0;
+                finP = isfinite(tPw) & isfinite(pw);
+                if nnz(finP) > 1
+                    kpi.energyWh = trapz(tPw(finP), pw(finP)) / 3600.0;
+                end
             else
                 [tV, bv] = batch_sim.Outputs.readTs(bus, {'VehBus.Power.Battery.v'});
                 [~,  bi] = batch_sim.Outputs.readTs(bus, {'VehBus.Power.Battery.i'});
                 if numel(tV) > 1 && numel(bv) == numel(bi)
-                    kpi.energyWh = trapz(tV, bv .* bi) / 3600.0;
+                    finB = isfinite(tV) & isfinite(bv) & isfinite(bi);
+                    if nnz(finB) > 1
+                        kpi.energyWh = trapz(tV(finB), bv(finB) .* bi(finB)) / 3600.0;
+                    end
                 end
             end
 
@@ -233,12 +263,14 @@ classdef Outputs
             elseif reachedStopTime
                 kpi.stopReason = 'stopTime';
                 kpi.completed  = true;
-            elseif reqFinalLap > 0 && kpi.nLap >= reqFinalLap
+            elseif (reqFinalLap > 0 && kpi.nLap >= reqFinalLap) || (reqFinalLap == 0 && kpi.nLap >= 1)
                 kpi.stopReason = 'finalLap';
                 kpi.completed  = true;
             else
                 kpi.stopReason = 'checkStop';
-                kpi.completed  = true;
+                isOffTrack = isfinite(kpi.maxLatDev) && kpi.maxLatDev >= 3.8;
+                isRollover = maxRollDeg >= 45.0;
+                kpi.completed  = ~(isOffTrack || isRollover);
             end
         end
 
@@ -297,19 +329,23 @@ classdef Outputs
         end
 
         function saveMat(matPath, data)
-            %SAVEMAT Save variable named `data` (SDI-compatible), auto-upgrading to -v7.3 > 2 GB.
+            %SAVEMAT Atomically save variable `data` (SDI-compatible), auto-upgrading to -v7.3 > 2 GB.
+            tmpPath = [matPath '.tmp.mat'];
+            cTmp = onCleanup(@() batch_sim.WorkerPool.safeDelete(tmpPath));
             wState = warning('off', 'MATLAB:save:sizeTooBigForMATFile');
-            c = onCleanup(@() warning(wState));
+            cWarn = onCleanup(@() warning(wState));
             lastwarn('');
             try
-                save(matPath, 'data', '-v7');
+                save(tmpPath, 'data', '-v7');
                 [~, wId] = lastwarn;
                 if strcmp(wId, 'MATLAB:save:sizeTooBigForMATFile')
-                    save(matPath, 'data', '-v7.3');
+                    save(tmpPath, 'data', '-v7.3');
                 end
             catch
-                save(matPath, 'data', '-v7.3');
+                save(tmpPath, 'data', '-v7.3');
             end
+            movefile(tmpPath, matPath, 'f');
+            clear cWarn cTmp;
         end
 
         function tbl = writeMetricsCsv(csvPath, records, runs)
@@ -403,8 +439,10 @@ classdef Outputs
             end
             zipPath = '';
             if isempty(files), return; end
-            [~, leaf] = fileparts(outputDir);
-            zipPath = fullfile(outputDir, [leaf '.zip']);
+            cleanDir = regexprep(char(outputDir), '[/\\]+$', '');
+            [~, leaf] = fileparts(cleanDir);
+            if isempty(leaf), leaf = 'batch_output'; end
+            zipPath = fullfile(cleanDir, [leaf '.zip']);
             zip(zipPath, files);
         end
     end

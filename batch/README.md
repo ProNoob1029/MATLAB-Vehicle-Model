@@ -1,6 +1,6 @@
 # `sm_car` Batch Simulation Toolkit (v2)
 
-Clean-slate, high-throughput batch runner for `sm_car.slx` (MATLAB **R2026b**, `Default` controller) using cached **Rapid Accelerator** (`raccel.tlc`) targets, native runtime `bp_*` parameter tuning (zero rebuilds across 25 vehicle/alignment/friction/env parameters), bounded multi-process `-nojvm` workers, and ML-ready CSV/SDI exports.
+Clean-slate, high-throughput batch runner for `sm_car.slx` (MATLAB **R2026b**, `Default` controller) using cached **Rapid Accelerator** (`raccel.tlc`) targets, native runtime `bp_*` parameter tuning (zero rebuilds across 25 vehicle/alignment/friction/env parameters), bounded multi-process headless workers (`-nojvm` on Windows), and ML-ready CSV/SDI exports.
 
 ---
 
@@ -71,7 +71,7 @@ Unknown top-level or run keys fail fast with `batch_sim:UnknownOption` / `batch_
 
 ## 3. Tunable Parameters (27 Total via `batch_sim.Params.specs()`)
 
-- **25 Runtime Parameters (Zero Rebuild, Native RTP via 30 `bp_*` Variables):**
+- **25 Runtime Parameters (Zero Rebuild, Native RTP via 34 `bp_*` Variables):**
   - *Chassis & Aero:* `mass`, `inertia` (`1x3`), `cgPos` (`1x3`), `copPos` (`1x3`), `aeroCL`, `aeroCD`, `brakeMaxBar_F`, `brakeMaxBar_R`
   - *Suspension & Alignment:* `springK_F`, `springK_R`, `springPreload_F`, `springPreload_R`, `arbK_F`, `arbK_R`, `camber_F`, `camber_R`, `toe_F`, `toe_R`
   - *Tire, Env & Driver:* `muScale` (scalar or `[FL FR RL RR]`, scales both `MFEval` and `MFMbody`), `airDensity`, `windForceN` (`1x3`), `windDelay`, `windDuration`, `vGain`, `finalLap`
@@ -98,11 +98,11 @@ Every batch writes `config_snapshot.json`, `batch.log`, incremental `manifest.cs
   ```matlab
   run_tests()
   ```
-  Verifies `checkcode` (0 warnings across all `batch/**/*.m`), `apply_model_patches(struct('verifyOnly', true))` (10/10), `Config`, `Params` (30 `bp_*` active-variant bindings), `Outputs`, `Monitor`, `Engine` (`targetKeyHash` + multi-pass `metrics` `--resume`), `WorkerPool` (stale `progress.json` cleanup), `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
+  Verifies `checkcode` (0 warnings across all `batch/**/*.m`), `apply_model_patches(struct('verifyOnly', true))` (13/13), `Config`, `Params` (34 `bp_*` active-variant bindings + Normal-mode baseline reset), `Outputs`, `Monitor`, `Engine` (`targetKeyHash` + numeric-tag / multi-pass `--resume`), `WorkerPool` (`atomicClaim` + stale `progress.json` cleanup), `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
 - **Re-Applying Upstream Model Patches:**
   After pulling future `.slx` updates from `upstream/main`, run `apply_model_patches()` (or `apply_model_patches(struct('verifyOnly', true))` to audit) to idempotently re-apply all behavior-preserving Phase 1 edits (`Chassis Inertia` runtime tuning, `MFMbody` `LMUX`/`LMUY` scaling + `OutBus` alignment, opt-in `Batch Control` in `sm_car/Check`).
 - **Target Cache (`work/targets/<12hex>/`):**
-  Automatically keyed by maneuver, tire class, `damperScale_F/R`, MATLAB release, C compiler, `sm_car.slx`, `Body_Utilities.slx`, `Tire_MFMbody.slx`, `DWPUSH.slx`, `Damper_Nonlinear.slx`, `sm_car_ARTTU_*.xlsx`, all `.tir` files under `Libraries/Vehicle/Tire/Data_TIR/`, and all event/maneuver/scene scripts under `Scripts_Data/Configure_Event/` and `Libraries/Event/`. Also caches a portable `workerVars` + relative project path bundle in `target_meta.mat` so headless multi-worker batches skip `openProject` in the coordinator (~0.35 GB coordinator RAM, ~3 s startup on cache hits).
+  Automatically keyed (`v2_bp4|`) by maneuver, tire class, `damperScale_F/R`, MATLAB release, platform arch, C compiler, `sm_car.slx`, `sm_car_outbus.sldd`, `Body_Utilities.slx`, `Custom_lib.slx`, `Tire_MFMbody.slx`, `Tire_MFEval.slx`, `DWPUSH.slx`, `Damper_Nonlinear.slx`, `sm_car_ARTTU_*.xlsx`, `Params.m`, `Scripts_Data/Data_Vehicle/*.m`, all `.tir` files under `Libraries/Vehicle/Tire/Data_TIR/`, and all event/maneuver/scene scripts & `.crg`/`.mat` assets under `Scripts_Data/Configure_Event/` and `Libraries/Event/`. Also caches a portable `workerVars` + relative project path bundle in `target_meta.mat` so headless multi-worker batches skip `openProject` in the coordinator (~0.35 GB coordinator RAM, ~3 s startup on cache hits).
 
 ---
 
@@ -112,8 +112,8 @@ Measured on `DESKTOP-DRAGOS` (4c/4t i3-8100, 16 GB RAM, MATLAB R2026b + MSVC 202
 
 | Metric | v1 (`legacy/batch-v1`) | v2 (`batch-v2`) | Notes |
 |---|---:|---:|---|
-| Runtime / CLI / UI / Docs LOC | ~10,250 LOC + 2 `.docx` | 4,755 LOC (Markdown docs) | **~54% smaller** (+1,008 LOC new `apply_model_patches` + `run_tests` tooling) |
-| Core MATLAB Files | 18 files (~8,010 LOC) | 8 files (3,490 LOC) | Eliminated RTP/XML parsing, `WorkerCache`, `ResourceGate`, `.tir` cloning |
+| Runtime / CLI / UI / Docs LOC | ~10,250 LOC + 2 `.docx` | 5,537 LOC (Markdown docs) | **~46% smaller** (+1,206 LOC new `apply_model_patches` + `run_tests` tooling) |
+| Core MATLAB Files | 18 files (~8,010 LOC) | 8 files (4,160 LOC) | Eliminated RTP/XML parsing, `WorkerCache`, `ResourceGate`, `.tir` cloning |
 | Cold Rebuilds on Setup/Alignment/`mu` Sweeps | ~21 min per structural change | **0 rebuilds** (1 cached target) | All 25 setup/alignment/`MFMbody` friction/env params tune natively via `bp_*` |
 | `WOT Braking` (`6 s`) Parity vs. Normal | Reference (`15.89417 m/s`) | `15.8937–15.8941 m/s` (`< 0.003%`) | `-nojvm` Rapid worker matches JVM bit-for-bit to 15 digits |
 | `CRG Balkans` (`4 s`, 3w Rapid, `MFMbody`) | Required `.tir` clones + `logsout` | `8/8 OK` MC LHS, unified `OutBus` | Filtered SDI `.mat`: `0.125 MB` (vs `1.29 MB` unfiltered); `metrics` mode: `0` `.mat` |

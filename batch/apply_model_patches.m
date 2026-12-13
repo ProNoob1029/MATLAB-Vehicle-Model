@@ -30,6 +30,9 @@ function report = apply_model_patches(opts)
 %           - Align MFMbody OutBus elements with Tire_MFEval / sm_car_outbus.sldd
 %             (r_eff, r_l; disable unused FreeRadius & RadialDeflection).
 
+    if isempty(which('batch_sim.Config')), addpath(fileparts(mfilename('fullpath'))); end
+    batch_sim.Config.ensureProjectLoaded();
+
     if nargin < 1 || isempty(opts)
         opts = struct();
     end
@@ -224,8 +227,8 @@ function report = patch_1e_batch_control(report, doSave)
     end
 
     if getSimulinkBlockHandle(bcSub) == -1 || getSimulinkBlockHandle(bcConst) == -1
-        if getSimulinkBlockHandle(bcSub) ~= -1,   delete_block(bcSub);   end
-        if getSimulinkBlockHandle(bcConst) ~= -1, delete_block(bcConst); end
+        del_blk_and_lines(bcSub);
+        del_blk_and_lines(bcConst);
 
         sumPos = get_param(sumBlk, 'Position');
         yBase  = sumPos(4) + 50;
@@ -275,6 +278,16 @@ function report = patch_1e_batch_control(report, doSave)
 
         report.changes{end+1} = '[1E] sm_car/Check: created and wired Batch Control subsystem';
         changed = true;
+    else
+        fcnBlk = [bcSub '/BatchControlFcn'];
+        sf    = sfroot;
+        chart = sf.find('-isa', 'Stateflow.EMChart', 'Path', fcnBlk);
+        desiredScript = batch_control_script();
+        if ~isempty(chart) && ~strcmp(chart.Script, desiredScript)
+            chart.Script = desiredScript;
+            report.changes{end+1} = '[1E] sm_car/Check/BatchControlFcn: updated script';
+            changed = true;
+        end
     end
 
     if doSave && (changed || strcmp(get_param('sm_car', 'Dirty'), 'on'))
@@ -306,9 +319,11 @@ function report = patch_1d_1f_mfmbody(report, doSave)
             '        tire_param.MODEL.TYRESIDE = ''Right'';\n' ...
             '    end\n' ...
             'end\n']);
-        initStr = strrep(initStr, 'tire_param = simscape.multibody.tirread(eval(tir_file));', ...
+        newInit = strrep(initStr, 'tire_param = simscape.multibody.tirread(eval(tir_file));', ...
             ['tire_param = simscape.multibody.tirread(eval(tir_file));' normCode]);
-        mo.Initialization = initStr;
+        assert(~strcmp(newInit, initStr), ...
+            'Could not find tirread anchor in Tire_MFMbody mask initialization.');
+        mo.Initialization = newInit;
         report.changes{end+1} = '[1D] Tire_MFMbody: added case-insensitive TYRESIDE normalization';
         changed = true;
     end
@@ -385,10 +400,11 @@ function report = patch_1d_1f_mfmbody(report, doSave)
     end
 
     % --- 1F: Align OutBus elements (mLR->r_l, mER->r_eff; drop mFR/mDef) ---
-    if strcmp(get_param(mfBlk, 'SenseFreeRadius'), 'on') || ...
-       strcmp(get_param(mfBlk, 'SenseRadialDeflection'), 'on') || ...
-       getSimulinkBlockHandle([sys '/Out Bus Element15']) ~= -1 || ...
-       getSimulinkBlockHandle([sys '/Out Bus Element18']) ~= -1
+    need1F = strcmp(get_param(mfBlk, 'SenseFreeRadius'), 'on') || ...
+             strcmp(get_param(mfBlk, 'SenseRadialDeflection'), 'on') || ...
+             getSimulinkBlockHandle([sys '/Out Bus Element15']) ~= -1 || ...
+             getSimulinkBlockHandle([sys '/Out Bus Element18']) ~= -1;
+    if need1F
         del_blk_and_lines([sys '/Out Bus Element15']);
         del_blk_and_lines([sys '/PS-Simulink Converter5']);
         del_blk_and_lines([sys '/Out Bus Element18']);
@@ -426,6 +442,17 @@ function report = patch_1d_1f_mfmbody(report, doSave)
 
         report.changes{end+1} = '[1F] Tire_MFMbody: aligned OutBus elements (r_eff, r_l) with sm_car_outbus.sldd';
         changed = true;
+    else
+        if getSimulinkBlockHandle([sys '/Out Bus Element16']) ~= -1 && ...
+                ~strcmp(get_param([sys '/Out Bus Element16'], 'Element'), 'r_l')
+            set_param([sys '/Out Bus Element16'], 'Element', 'r_l');
+            changed = true;
+        end
+        if getSimulinkBlockHandle([sys '/Out Bus Element17']) ~= -1 && ...
+                ~strcmp(get_param([sys '/Out Bus Element17'], 'Element'), 'r_eff')
+            set_param([sys '/Out Bus Element17'], 'Element', 'r_eff');
+            changed = true;
+        end
     end
 
     clear cLock;
@@ -452,15 +479,34 @@ function report = verify_all(report)
                         strcmp(get_param(inertiaBlk, 'MomentsOfInertia_conf'), 'runtime');
     end
 
+    moTire = Simulink.Mask.get('Tire_MFMbody/MFMbody');
+    tireInitOk = ~isempty(moTire) && contains(moTire.Initialization, 'TYRESIDE') && ...
+                 contains(moTire.Initialization, 'tire_lmux') && contains(moTire.Initialization, 'tire_lmuy');
+
+    moChk = Simulink.Mask.get('sm_car/Check');
+    chkMaskOk = ~isempty(moChk) && any(strcmp({moChk.Parameters.Name}, 'batchCtrlEnable')) && ...
+                numel(get_param('sm_car/Check/Sum', 'Inputs')) >= 9;
+
+    bcScriptOk = false;
+    try
+        sf = sfroot;
+        ch = sf.find('-isa', 'Stateflow.EMChart', 'Path', 'sm_car/Check/Batch Control/BatchControlFcn');
+        bcScriptOk = ~isempty(ch) && strcmp(ch.Script, batch_control_script());
+    catch
+    end
+
     checks = {
         '1C Body_Utilities sCG runtime',  strcmp(get_param('Body_Utilities/Body Sensor/Transform Sensor Offset', 'TranslationCartesianOffset_conf'), 'runtime')
         '1C sm_car Body Visual Zero-Mass', strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Body/Body Mass and Inertia', 'Mass'), '0')
         '1C sm_car Chassis Inertia Mass/MOI runtime+tunable', massTunableOk
         '1C sm_car Body sCG runtime',     strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Body/Transform Body CG', 'TranslationCartesianOffset_conf'), 'runtime')
         '1C sm_car Aero CoP runtime',     strcmp(get_param('sm_car/Vehicle/Vehicle/Chassis/Aero/Transform Center of Pressure', 'TranslationCartesianOffset_conf'), 'runtime')
+        '1D MFMbody TYRESIDE & lmux/lmuy', tireInitOk
         '1D MFMbody LMUX ProvidedByInput', strcmp(get_param('Tire_MFMbody/MFMbody/Magic Formula Tire Force and Torque', 'ScalingCoefficientLMUXMode'), 'ProvidedByInput')
         '1D MFMbody LMUY ProvidedByInput', strcmp(get_param('Tire_MFMbody/MFMbody/Magic Formula Tire Force and Torque', 'ScalingCoefficientLMUYMode'), 'ProvidedByInput')
+        '1E sm_car/Check mask & Sum(9)',  chkMaskOk
         '1E sm_car/Check Batch Control',  getSimulinkBlockHandle('sm_car/Check/Batch Control') ~= -1
+        '1E BatchControlFcn script sync', bcScriptOk
         '1F MFMbody r_l element',         strcmp(get_param('Tire_MFMbody/MFMbody/Out Bus Element16', 'Element'), 'r_l')
         '1F MFMbody r_eff element',       strcmp(get_param('Tire_MFMbody/MFMbody/Out Bus Element17', 'Element'), 'r_eff')
     };
@@ -507,7 +553,7 @@ function s = batch_control_script()
         '    return;', ...
         'end', ...
         '', ...
-        'if lapAtRequest < 0', ...
+        'if lapAtRequest < 0 && t >= 5.0', ...
         '    fLap = fopen(''stop_lap.flag'', ''r'');', ...
         '    if fLap ~= -1', ...
         '        fclose(fLap);', ...
