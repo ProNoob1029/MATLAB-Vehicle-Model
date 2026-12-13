@@ -172,7 +172,13 @@ if [[ ! -f "$CONFIG_ABS" ]]; then
 fi
 
 OVR_ARGS=""
-[[ -n "$WORKERS_OVR" ]] && OVR_ARGS="${OVR_ARGS}, 'workers', ${WORKERS_OVR}"
+if [[ -n "$WORKERS_OVR" ]]; then
+    if [[ ! "$WORKERS_OVR" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[ERROR] --workers must be a positive integer." >&2
+        exit 2
+    fi
+    OVR_ARGS="${OVR_ARGS}, 'workers', ${WORKERS_OVR}"
+fi
 [[ -n "$MODE_OVR" ]]    && OVR_ARGS="${OVR_ARGS}, 'mode', '$(escape_ml "$MODE_OVR")'"
 [[ -n "$OUTMODE_OVR" ]] && OVR_ARGS="${OVR_ARGS}, 'outputMode', '$(escape_ml "$OUTMODE_OVR")'"
 if [[ -n "$OUTDIR_OVR" ]]; then

@@ -47,7 +47,6 @@ classdef Engine
             tClass  = batch_sim.Engine.resolveTireClass(man);
             if isempty(tClass), tClass = 'default'; end
 
-            md = java.security.MessageDigest.getInstance('SHA-256');
             ccName = 'default';
             try
                 cc = mex.getCompilerConfigurations('C', 'Selected');
@@ -60,9 +59,29 @@ classdef Engine
                 lower(man), lower(tClass), ...
                 double(stParams.damperScale_F), double(stParams.damperScale_R), ...
                 version('-release'), ccName);
-            md.update(uint8(header));
 
+            hexStr = batch_sim.Engine.sha256Files(uint8(header), fpFiles, rootDir);
+            hash   = hexStr(1:12);
+        end
+
+        function hexStr = sha256Files(headerBytes, fpFiles, rootDir, forceNet)
+            %SHA256FILES Compute SHA-256 hex digest using JVM or .NET fallback (-nojvm safe on Windows).
+            if nargin < 4, forceNet = false; end
             rootPrefix = [rootDir filesep];
+            useJavaHash = ~forceNet && usejava('jvm');
+            if useJavaHash
+                md = java.security.MessageDigest.getInstance('SHA-256');
+                md.update(uint8(headerBytes));
+            elseif ispc && NET.isNETSupported
+                ms = System.IO.MemoryStream();
+                cMs = onCleanup(@() ms.Dispose());
+                if ~isempty(headerBytes)
+                    ms.Write(uint8(headerBytes), 0, numel(headerBytes));
+                end
+            else
+                error('batch_sim:NoSha256', 'SHA-256 requires JVM (or .NET on Windows).');
+            end
+
             for i = 1:numel(fpFiles)
                 fp = fpFiles{i};
                 if isfile(fp)
@@ -70,17 +89,32 @@ classdef Engine
                     if startsWith(rel, rootPrefix)
                         rel = rel((numel(rootPrefix) + 1):end);
                     end
-                    md.update(uint8([strrep(rel, '\', '/') '|']));
+                    tagB = uint8([strrep(rel, '\', '/') '|']);
                     fid = fopen(fp, 'r');
                     if fid ~= -1
-                        md.update(fread(fid, inf, '*uint8'));
+                        dataB = fread(fid, inf, '*uint8');
                         fclose(fid);
+                        if useJavaHash
+                            md.update(tagB);
+                            if ~isempty(dataB), md.update(dataB); end
+                        else
+                            ms.Write(tagB, 0, numel(tagB));
+                            if ~isempty(dataB), ms.Write(dataB, 0, numel(dataB)); end
+                        end
                     end
                 end
             end
-            digest = typecast(md.digest(), 'uint8');
+
+            if useJavaHash
+                digest = typecast(md.digest(), 'uint8');
+            else
+                ms.Position = 0;
+                sha = System.Security.Cryptography.SHA256.Create();
+                cSha = onCleanup(@() sha.Dispose());
+                digest = uint8(sha.ComputeHash(ms));
+                clear cSha cMs;
+            end
             hexStr = lower(reshape(dec2hex(digest, 2).', 1, []));
-            hash = hexStr(1:12);
         end
 
         function files = fingerprintFiles(rootDir)
@@ -562,19 +596,20 @@ classdef Engine
                 'structuralParams', stParams, ...
                 'buildTimeS',       buildTimeS, ...
                 'builtAt',          char(datetime('now', 'Format', 'yyyy-MM-dd HH:mm:ss')));
-            save(fullfile(buildDir, 'target_meta.mat'), '-struct', 'meta');
-
             if useTempStage
                 srcRaccel = fullfile(buildDir, 'slprj', 'raccel', 'sm_car');
                 dstRaccel = fullfile(targetDir, 'slprj', 'raccel', 'sm_car');
                 if ~isfolder(dstRaccel), mkdir(dstRaccel); end
                 copyfile(srcRaccel, dstRaccel);
-                copyfile(fullfile(buildDir, 'target_meta.mat'), fullfile(targetDir, 'target_meta.mat'));
                 if isfile(fullfile(buildDir, 'sm_car.slxc'))
                     copyfile(fullfile(buildDir, 'sm_car.slxc'), fullfile(targetDir, 'sm_car.slxc'));
                 end
-                clear cStage;
             end
+            % Publish target_meta.mat atomically last so isValidTarget never sees a partial build
+            tmpMeta = fullfile(targetDir, 'target_meta.tmp.mat');
+            save(tmpMeta, '-struct', 'meta');
+            movefile(tmpMeta, fullfile(targetDir, 'target_meta.mat'), 'f');
+            if useTempStage, clear cStage; end
             clear cRestore;
 
             if ~isempty(monitor)

@@ -119,9 +119,21 @@ if not exist "%CONFIG_ABS%" (
 )
 
 set "OVR_ARGS="
-if defined WORKERS_OVR set "OVR_ARGS=!OVR_ARGS!, 'workers', !WORKERS_OVR!"
-if defined MODE_OVR set "OVR_ARGS=!OVR_ARGS!, 'mode', '!MODE_OVR!'"
-if defined OUTMODE_OVR set "OVR_ARGS=!OVR_ARGS!, 'outputMode', '!OUTMODE_OVR!'"
+if defined WORKERS_OVR (
+    set "W_BAD="
+    for /f "delims=0123456789" %%X in ("!WORKERS_OVR!") do set "W_BAD=%%X"
+    if defined W_BAD goto bad_workers
+    if !WORKERS_OVR! LSS 1 goto bad_workers
+    set "OVR_ARGS=!OVR_ARGS!, 'workers', !WORKERS_OVR!"
+)
+if defined MODE_OVR (
+    set "MODE_ESC=!MODE_OVR:'=''!"
+    set "OVR_ARGS=!OVR_ARGS!, 'mode', '!MODE_ESC!'"
+)
+if defined OUTMODE_OVR (
+    set "OUTMODE_ESC=!OUTMODE_OVR:'=''!"
+    set "OVR_ARGS=!OVR_ARGS!, 'outputMode', '!OUTMODE_ESC!'"
+)
 if defined OUTDIR_OVR (
     call :resolve_path "%OUTDIR_OVR%" OUTDIR_ABS
     set "OUTDIR_ESC=!OUTDIR_ABS:'=''!"
@@ -190,6 +202,10 @@ for /f "delims=" %%D in ('dir /b /ad /o-n "C:\Program Files\MATLAB\R*" 2^>nul') 
     )
 )
 exit /b 0
+
+:bad_workers
+echo [ERROR] --workers must be a positive integer ^>= 1.
+exit /b 2
 
 :show_help
 echo sm_car Batch Simulation Toolkit v2 -- Headless CLI (Windows)

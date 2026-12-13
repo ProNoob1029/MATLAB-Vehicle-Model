@@ -176,7 +176,7 @@ classdef Config
 
             rawDef = batch_sim.Config.getField(raw, 'defaults', struct());
             if ~isstruct(rawDef), rawDef = struct(); end
-            defMan   = strtrim(char(batch_sim.Config.getField(rawDef, 'maneuver', 'CRG Balkans')));
+            defMan   = batch_sim.Engine.canonicalizeManeuver(batch_sim.Config.getField(rawDef, 'maneuver', 'CRG Balkans'));
             defStop  = batch_sim.Config.getField(rawDef, 'stopTime', []);
             if ~isempty(defStop), defStop = double(defStop); end
             defPar   = batch_sim.Config.getField(rawDef, 'params', struct());
@@ -213,7 +213,7 @@ classdef Config
                 if ~isempty(badRun)
                     error('batch_sim:UnknownRunField', 'Run #%d has unknown field "%s".', i, badRun{1});
                 end
-                man = strtrim(char(batch_sim.Config.getField(r, 'maneuver', cfg.defaults.maneuver)));
+                man = batch_sim.Engine.canonicalizeManeuver(batch_sim.Config.getField(r, 'maneuver', cfg.defaults.maneuver));
                 if isempty(man)
                     error('batch_sim:MissingManeuver', 'Run #%d has no maneuver and defaults.maneuver is empty.', i);
                 end
@@ -231,8 +231,11 @@ classdef Config
 
                 tag = strtrim(char(batch_sim.Config.getField(r, 'tag', sprintf('run_%02d', i))));
                 if isempty(tag), tag = sprintf('run_%02d', i); end
-                if any(strcmp(usedTags, tag))
-                    tag = sprintf('%s_%02d', tag, i);
+                baseTag = tag;
+                suffix  = i;
+                while any(strcmp(usedTags, tag))
+                    tag    = sprintf('%s_%02d', baseTag, suffix);
+                    suffix = suffix + 1;
                 end
                 usedTags{end+1} = tag; %#ok<AGROW>
 

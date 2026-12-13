@@ -128,6 +128,11 @@ function cfg2 = test_config(tmpDir)
     cfgT = batch_sim.Config.load(tbl);
     assert(numel(cfgT.runs) == 2 && cfgT.runs(2).params.mass == 290, 'fromTable failed');
 
+    % Hyperlink aliases canonicalize cleanly in Config.load
+    cfgAli = batch_sim.Config.load(batch_sim.Config.addRun(batch_sim.Config.new('Balkans'), 'r1', struct(), 'maneuver', 'FSG'));
+    assert(strcmp(cfgAli.defaults.maneuver, 'CRG Balkans') && strcmp(cfgAli.runs(1).maneuver, 'CRG Germania'), ...
+        'Config.load did not canonicalize hyperlink maneuver aliases');
+
     % Unknown top-level / override / run keys must error cleanly
     expectError(@() batch_sim.Config.new('WOT Braking', 'zipResults', true), 'batch_sim:UnknownOption');
     badCfg = struct('outMode', 'metrics', 'runs', struct('tag', 'r1'));
@@ -188,7 +193,10 @@ function test_outputs(tmpDir, cfg2)
     bus.VehBus.Chassis.Body.CG.gy        = timeseries(8*sin(0.5*t), t);
     bus.VehBus.Chassis.Body.CG.aRoll     = timeseries(0.02*sin(t), t);
     bus.VehBus.Chassis.Body.CG.aPitch    = timeseries(0.01*cos(t), t);
-    bus.VehBus.Chassis.Body.CG.aSideSlip = timeseries(0.05*sin(t), t);
+    % Inject standstill spike at t=0 (vx=0) to confirm maxSlipAngle ignores vx<=1 m/s
+    slipData = 0.05 * sin(t);
+    slipData(1) = 1.2;
+    bus.VehBus.Chassis.Body.CG.aSideSlip = timeseries(slipData, t);
     bus.VehBus.Chassis.WhlL1.Fz          = timeseries(600 + 100*sin(t), t);
     bus.VehBus.Chassis.WhlR1.Fz          = timeseries(600 - 100*sin(t), t);
     bus.VehBus.Chassis.WhlL2.Fz          = timeseries(650 + 50*cos(t), t);
@@ -208,15 +216,17 @@ function test_outputs(tmpDir, cfg2)
     ds = wrap_outbus(bus);
     kpi = batch_sim.Outputs.computeMetrics(ds, cfg2.runs(1), struct('stopTime', 60));
     assert(abs(kpi.lapTime - 51.8) < 1e-6, 'Start-line crossing lapTime guard failed: %.3f', kpi.lapTime);
+    assert(kpi.nLap == 1, 'Start-line crossing nLap guard failed: %g', kpi.nLap);
+    assert(kpi.maxSlipAngle < 4.0, 'maxSlipAngle did not filter standstill spike: %.2f', kpi.maxSlipAngle);
     assert(abs(kpi.maxLatDev - 0.8) < 1e-3 && isfinite(kpi.rmsLatDev), 'latDev KPI failed');
     assert(abs(kpi.meanUndersteerGrad - 1.5) < 1e-6, 'Understeer gradient KPI failed');
     assert(kpi.minWheelFz > 499 && kpi.minWheelFz < 501, 'minWheelFz KPI failed: %.2f', kpi.minWheelFz);
     assert(abs(kpi.maxTireUsage - 0.91) < 1e-6, 'maxTireUsage KPI failed');
 
-    % Verify early-only tick gives NaN lapTime
+    % Verify early-only tick gives NaN lapTime and 0 completed laps
     bus.DrvBus.Reference.nLap = timeseries(double(t >= 0.5), t);
     kpiEarly = batch_sim.Outputs.computeMetrics(wrap_outbus(bus), cfg2.runs(1), struct('stopTime', 60));
-    assert(isnan(kpiEarly.lapTime), 'Early-only start-line crossing should give NaN lapTime');
+    assert(isnan(kpiEarly.lapTime) && kpiEarly.nLap == 0, 'Early-only start-line crossing should give NaN lapTime & 0 nLap');
 
     % Filter + MAT + sm_car_plot_data
     dsFilt = batch_sim.Outputs.filterDataset(ds, {'VehBus.Chassis.Body.CG.*', 'DrvBus.Reference.dist'});
@@ -276,9 +286,22 @@ function test_engine_hash(rootDir)
                   batch_sim.Engine.targetKeyHash('CRG Balkans', st1)), 'Hyperlink alias hash mismatch');
     assert(strcmp(batch_sim.Engine.targetKeyHash('FSG', st1), ...
                   batch_sim.Engine.targetKeyHash('CRG Germania', st1)), 'FSG alias hash mismatch');
+    if ispc && usejava('jvm') && NET.isNETSupported
+        hJava = batch_sim.Engine.sha256Files(uint8('hdr|'), files(1:min(3, numel(files))), rootDir, false);
+        hNet  = batch_sim.Engine.sha256Files(uint8('hdr|'), files(1:min(3, numel(files))), rootDir, true);
+        assert(strcmp(hJava, hNet), '.NET SHA-256 fallback mismatch vs Java: %s vs %s', hNet, hJava);
+    end
 end
 
 function test_resume_and_workdir(tmpDir, cfg2)
+    % Stall watchdog handles pre-progress NaN, t=0 init grace, and t>0 stepping
+    [stPre, capPre] = batch_sim.WorkerPool.isStalled(NaN, 500, 300);
+    assert(~stPre && capPre == 600, 'Pre-progress init grace mismatch');
+    [stPreHit, ~]   = batch_sim.WorkerPool.isStalled(NaN, 650, 300);
+    assert(stPreHit, 'Pre-progress NaN hang must trigger stall watchdog');
+    [stRunHit, capRun] = batch_sim.WorkerPool.isStalled(2.5, 310, 300);
+    assert(stRunHit && capRun == 300, 'Mid-run stall threshold mismatch');
+
     % LPT ordering schedules longest stopTime first
     cfgLpt = batch_sim.Config.new('WOT Braking');
     for stVal = [10, 120, 30, 60]

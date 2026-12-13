@@ -71,15 +71,15 @@ classdef WorkerPool
                             end
 
                             hitRunCap = cfg.runTimeoutS > 0 && wallEl > cfg.runTimeoutS;
-                            stallCap  = cfg.stallTimeoutS;
-                            if isfinite(wLastProgT(w)) && wLastProgT(w) <= 1e-4
-                                stallCap = max(stallCap * 2, 600);
-                            end
-                            hitStall  = cfg.stallTimeoutS > 0 && isfinite(wLastProgT(w)) && ...
-                                        (nowUtc - wLastProgWall(w)) > stallCap;
+                            [hitStall, stallCap] = batch_sim.WorkerPool.isStalled( ...
+                                wLastProgT(w), nowUtc - wLastProgWall(w), cfg.stallTimeoutS);
                             if (hitRunCap || hitStall) && ~doneSet(a.runIndex)
                                 if hitStall
-                                    msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', w, wLastProgT(w), stallCap);
+                                    if isnan(wLastProgT(w))
+                                        msg = sprintf('Worker W%d produced no progress.json for >%.0fs.', w, stallCap);
+                                    else
+                                        msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', w, wLastProgT(w), stallCap);
+                                    end
                                 else
                                     msg = sprintf('Worker W%d exceeded runTimeoutS (%.0fs).', w, cfg.runTimeoutS);
                                 end
@@ -255,6 +255,19 @@ classdef WorkerPool
                 clear c;
                 movefile(tmp, p, 'f');
             end
+        end
+
+        function [stalled, capS] = isStalled(lastProgT, elapsedSinceProgS, stallTimeoutS)
+            %ISSTALLED True when worker has exceeded stall timeout (with init/startup grace window).
+            capS = double(stallTimeoutS);
+            if capS <= 0
+                stalled = false;
+                return;
+            end
+            if isnan(lastProgT) || lastProgT <= 1e-4
+                capS = max(capS * 2, 600);
+            end
+            stalled = double(elapsedSinceProgS) > capS;
         end
 
         function ordered = orderByLpt(cfg, compiledIdx)

@@ -83,7 +83,16 @@ classdef Outputs
                 kpi.rmsPitch = sqrt(mean((ptch * (180/pi)).^2));
             end
             if ~isempty(slip)
-                kpi.maxSlipAngle = max(abs(slip)) * (180/pi);
+                if ~isempty(vx) && numel(vx) == numel(slip)
+                    moving = abs(vx) > 1.0;
+                    if any(moving)
+                        kpi.maxSlipAngle = max(abs(slip(moving))) * (180/pi);
+                    else
+                        kpi.maxSlipAngle = 0;
+                    end
+                else
+                    kpi.maxSlipAngle = max(abs(slip)) * (180/pi);
+                end
             elseif ~isempty(vx) && ~isempty(vy) && numel(vx) == numel(vy)
                 moving = abs(vx) > 1.0;
                 if any(moving)
@@ -115,11 +124,12 @@ classdef Outputs
                 if min(lpFloor) >= 9999 && max(lpFloor) >= 9999
                     kpi.nLap = 0;
                 else
-                    kpi.nLap = double(lpFloor(end));
                     idxInc = find(diff(lpFloor) >= 1);
+                    nEarly = 0;
                     if ~isempty(idxInc)
                         tAll   = tLp(idxInc + 1);
                         early  = (tAll - tLp(1)) < 5.0;
+                        nEarly = nnz(early);
                         tLap0  = tLp(1);
                         if any(early)
                             tLap0 = tAll(find(early, 1, 'last'));
@@ -131,6 +141,7 @@ classdef Outputs
                             kpi.lapTime = double(tCross(1) - tLap0);
                         end
                     end
+                    kpi.nLap = max(0, double(lpFloor(end) - lpFloor(1)) - nEarly);
                 end
             else
                 kpi.nLap = 0;
