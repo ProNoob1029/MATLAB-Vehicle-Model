@@ -102,7 +102,7 @@ Every batch writes `config_snapshot.json`, `batch.log`, incremental `manifest.cs
 - **Re-Applying Upstream Model Patches:**
   After pulling future `.slx` updates from `upstream/main`, run `apply_model_patches()` (or `apply_model_patches(struct('verifyOnly', true))` to audit) to idempotently re-apply all behavior-preserving Phase 1 edits (`Chassis Inertia` runtime tuning, `MFMbody` `LMUX`/`LMUY` scaling + `OutBus` alignment, opt-in `Batch Control` in `sm_car/Check`).
 - **Target Cache (`work/targets/<12hex>/`):**
-  Automatically keyed by maneuver, `damperScale_F/R`, MATLAB release, C compiler, `sm_car.slx`, `Body_Utilities.slx`, `Tire_MFMbody.slx`, `DWPUSH.slx`, `Damper_Nonlinear.slx`, `sm_car_ARTTU_*.xlsx`, all `.tir` files under `Libraries/Vehicle/Tire/Data_TIR/`, and all event/maneuver/scene scripts under `Scripts_Data/Configure_Event/` and `Libraries/Event/`.
+  Automatically keyed by maneuver, tire class, `damperScale_F/R`, MATLAB release, C compiler, `sm_car.slx`, `Body_Utilities.slx`, `Tire_MFMbody.slx`, `DWPUSH.slx`, `Damper_Nonlinear.slx`, `sm_car_ARTTU_*.xlsx`, all `.tir` files under `Libraries/Vehicle/Tire/Data_TIR/`, and all event/maneuver/scene scripts under `Scripts_Data/Configure_Event/` and `Libraries/Event/`. Also caches a portable `workerVars` + relative project path bundle in `target_meta.mat` so headless multi-worker batches skip `openProject` in the coordinator (~0.35 GB coordinator RAM, ~3 s startup on cache hits).
 
 ---
 

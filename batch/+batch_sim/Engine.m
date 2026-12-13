@@ -17,6 +17,14 @@ classdef Engine
             compiledIdx = find(pending & ~isNormal)';
             normalIdx   = find(pending &  isNormal)';
 
+            % Thin headless coordinator: skip ~2 GB / ~40 s openProject when all remaining
+            % runs dispatch to multi-process compiled workers (builds run isolated in children).
+            isHeadless  = batchStartupOptionUsed || strcmp(getenv('SM_CAR_HEADLESS'), '1');
+            thinCoord   = isHeadless && isempty(normalIdx) && cfg.workers > 1 && numel(compiledIdx) > 1;
+            if ~thinCoord && (~isempty(compiledIdx) || ~isempty(normalIdx))
+                batch_sim.Config.ensureProjectLoaded();
+            end
+
             if ~isempty(compiledIdx)
                 targetDirs = batch_sim.Engine.prepareTargets(cfg, compiledIdx, monitor);
                 if cfg.workers <= 1 || isscalar(compiledIdx)
@@ -526,6 +534,8 @@ classdef Engine
 
             [manCanon, tClass] = batch_sim.Engine.configureManeuver('sm_car', maneuver);
             nativeStopTime = str2double(get_param('sm_car', 'StopTime'));
+            workerVars     = batch_sim.WorkerPool.captureWorkerWorkspace();
+            relPaths       = batch_sim.WorkerPool.captureProjectRelPaths();
             batch_sim.Params.applyStructural(stParams, baseVehicle);
             bindInfo = batch_sim.Params.bindToModel('sm_car');
             set_param('sm_car', ...
@@ -544,6 +554,8 @@ classdef Engine
                 'rtp',              rtp, ...
                 'baseDefaults',     bindInfo.baseDefaults, ...
                 'boundVars',        {bindInfo.boundVars}, ...
+                'workerVars',       workerVars, ...
+                'relPaths',         {relPaths}, ...
                 'nativeStopTime',   nativeStopTime, ...
                 'maneuver',         manCanon, ...
                 'tireClass',        tClass, ...

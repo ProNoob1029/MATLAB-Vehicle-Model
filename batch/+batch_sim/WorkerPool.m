@@ -11,10 +11,9 @@ classdef WorkerPool
             cCleanQ = onCleanup(@() batch_sim.WorkerPool.safeRmdir(queueDir));
 
             compiledIdx = batch_sim.WorkerPool.orderByLpt(cfg, compiledIdx);
-            workerPath  = path;
-            workerVars  = batch_sim.WorkerPool.captureWorkerWorkspace();
+            [workerPath, workerRelPaths, workerVars] = batch_sim.WorkerPool.resolveWorkerBundle(targetDirs{compiledIdx(1)}, monitor);
             save(fullfile(queueDir, 'batch_jobs.mat'), ...
-                'cfg', 'compiledIdx', 'targetDirs', 'workerPath', 'workerVars');
+                'cfg', 'compiledIdx', 'targetDirs', 'workerPath', 'workerRelPaths', 'workerVars');
             batch_sim.WorkerPool.trimCoordinatorMemory(trimCoordinator);
 
             nWorkers = min(cfg.workers, numel(compiledIdx));
@@ -283,6 +282,51 @@ classdef WorkerPool
             batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
         end
 
+        function wv = captureWorkerWorkspace()
+            %CAPTUREWORKERWORKSPACE Snapshot lightweight base vars needed by Rapid workers.
+            wv = struct();
+            for vn = {'Vehicle', 'Control', 'Visual', 'Init', 'Maneuver', 'Driver'}
+                if evalin('base', sprintf('exist(''%s'', ''var'')', vn{1}))
+                    wv.(vn{1}) = evalin('base', vn{1});
+                end
+            end
+        end
+
+        function rel = captureProjectRelPaths()
+            %CAPTUREPROJECTRELPATHS Capture MATLAB path entries under projectRoot as relative paths.
+            rootDir = batch_sim.Config.projectRoot();
+            pParts  = strsplit(path, pathsep);
+            prefix  = [rootDir filesep];
+            rel     = {};
+            for i = 1:numel(pParts)
+                p = pParts{i};
+                if strcmpi(p, rootDir)
+                    rel{end+1} = '.'; %#ok<AGROW>
+                elseif startsWith(p, prefix, 'IgnoreCase', ispc)
+                    rel{end+1} = strrep(p((numel(prefix) + 1):end), '\', '/'); %#ok<AGROW>
+                end
+            end
+            rel = unique(rel, 'stable');
+        end
+
+        function absPaths = resolveProjectPaths(relPaths)
+            %RESOLVEPROJECTPATHS Expand relative project paths against current projectRoot.
+            rootDir  = batch_sim.Config.projectRoot();
+            absPaths = {};
+            for i = 1:numel(relPaths)
+                r = strtrim(char(string(relPaths{i})));
+                if isempty(r), continue; end
+                if strcmp(r, '.')
+                    cand = rootDir;
+                else
+                    cand = fullfile(rootDir, strrep(r, '/', filesep));
+                end
+                if isfolder(cand)
+                    absPaths{end+1} = cand; %#ok<AGROW>
+                end
+            end
+        end
+
         function safeDelete(p)
             if isfile(p), try delete(p); catch, end; end
         end
@@ -318,9 +362,45 @@ classdef WorkerPool
             end
         end
 
+        function [workerPath, workerRelPaths, workerVars] = resolveWorkerBundle(sampleTargetDir, monitor)
+            %RESOLVEWORKERBUNDLE Prefer cached target_meta bundle in thin headless mode; else capture live.
+            workerPath     = '';
+            workerRelPaths = {};
+            hasLiveProj    = ~isempty(which('sm_car_outbus.sldd')) && ...
+                             ~isempty(which('sm_car_config_maneuver')) && ...
+                             evalin('base', 'exist(''Vehicle'', ''var'')');
+            if hasLiveProj
+                workerPath = path;
+                workerVars = batch_sim.WorkerPool.captureWorkerWorkspace();
+                return;
+            end
+            metaPath = fullfile(sampleTargetDir, 'target_meta.mat');
+            if isfile(metaPath)
+                try
+                    m = load(metaPath, 'workerVars', 'relPaths');
+                    if isfield(m, 'workerVars') && isstruct(m.workerVars) && ...
+                            isfield(m.workerVars, 'Vehicle') && ...
+                            isfield(m, 'relPaths') && ~isempty(m.relPaths)
+                        workerRelPaths = m.relPaths;
+                        workerVars     = m.workerVars;
+                        monitor.log('[parallel] Thin coordinator mode active (skipped openProject; using cached worker bundle).');
+                        return;
+                    end
+                catch
+                end
+            end
+            % Fallback for legacy targets built before workerVars/relPaths caching
+            batch_sim.Config.ensureProjectLoaded();
+            workerPath = path;
+            workerVars = batch_sim.WorkerPool.captureWorkerWorkspace();
+        end
+
         function bootstrapWorker(qData, queueDir)
             if isfield(qData, 'workerPath') && ~isempty(qData.workerPath)
                 path(qData.workerPath);
+            elseif isfield(qData, 'workerRelPaths') && ~isempty(qData.workerRelPaths)
+                absP = batch_sim.WorkerPool.resolveProjectPaths(qData.workerRelPaths);
+                if ~isempty(absP), addpath(absP{:}); end
             end
             if isfield(qData, 'workerVars') && isstruct(qData.workerVars)
                 fns = fieldnames(qData.workerVars);
@@ -372,15 +452,6 @@ classdef WorkerPool
                 pause(0.5);
             end
             cGate = onCleanup(@() []);
-        end
-
-        function wv = captureWorkerWorkspace()
-            wv = struct();
-            for vn = {'Vehicle', 'Control', 'Visual', 'Init', 'Maneuver', 'Driver'}
-                if evalin('base', sprintf('exist(''%s'', ''var'')', vn{1}))
-                    wv.(vn{1}) = evalin('base', vn{1});
-                end
-            end
         end
 
         function proc = spawn(queueDir, workerId)

@@ -15,8 +15,6 @@ function res = sm_car_batch(input, varargin)
     exitCode   = 0;
 
     try
-        batch_sim.Config.ensureProjectLoaded();
-
         cfg     = batch_sim.Config.load(input, varargin{:});
         monitor = batch_sim.Monitor(cfg);
         cMon    = onCleanup(@() monitor.close());

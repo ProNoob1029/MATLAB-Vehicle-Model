@@ -288,6 +288,16 @@ function test_resume_and_workdir(tmpDir, cfg2)
     ord = batch_sim.WorkerPool.orderByLpt(cfgLpt, 1:4);
     assert(isequal(ord, [2, 4, 3, 1]), 'LPT ordering mismatch: %s', mat2str(ord));
 
+    % Thin-coordinator portable relative project path capture & resolution
+    relP = batch_sim.WorkerPool.captureProjectRelPaths();
+    assert(~isempty(relP) && any(strcmp(relP, 'batch')) && any(contains(relP, 'Scripts_Data')), ...
+        'captureProjectRelPaths missed expected project folders');
+    absP = batch_sim.WorkerPool.resolveProjectPaths(relP);
+    assert(numel(absP) == numel(relP) && all(cellfun(@isfolder, absP)), ...
+        'resolveProjectPaths returned invalid folders');
+    wv = batch_sim.WorkerPool.captureWorkerWorkspace();
+    assert(isfield(wv, 'Vehicle') && isfield(wv, 'Control'), 'captureWorkerWorkspace missing Vehicle/Control');
+
     % Stale progress.json must be cleared by prepareRunWorkDir
     rw = fullfile(tmpDir, 'stale_run');
     mkdir(rw);
