@@ -227,12 +227,12 @@
 </div>
 
 <script>
+// All 10 sm_car.slx hyperlink maneuvers first, followed by additional native events
 const MANEUVERS = [
-  "CRG Balkans", "CRG Balkans End", "CRG Dej Wide F", "CRG Germania F",
-  "CRG Hockenheim F", "Skidpad", "WOT Braking", "Double Lane Change",
-  "Double Lane Change ISO3888", "Slalom", "Constant Radius Closed-Loop",
-  "Turn", "Fishhook", "Sine with Dwell", "Ramp Steer",
-  "Straight Constant Speed", "Ice Patch", "Mallory Park"
+  "CRG Balkans", "CRG Balkans End", "CRG Germania", "Skidpad", "WOT Braking",
+  "Double Lane Change", "Slalom", "Turn", "Ramp Steer", "Straight Constant Speed",
+  "CRG Dej Wide F", "CRG Germania F", "CRG Hockenheim F",
+  "Constant Radius Closed-Loop", "Fishhook", "Sine with Dwell", "Ice Patch", "Mallory Park"
 ];
 
 // Exact mirror of batch/+batch_sim/Params.m specs() (27 entries)
@@ -269,7 +269,7 @@ const SPEC_BY_NAME = Object.fromEntries(PARAM_SPECS.map(s => [s.name, s]));
 
 let state = {
   outputDir: "",
-  workers: 3,
+  workers: 2,
   mode: "compiled",
   rebuild: false,
   resume: false,

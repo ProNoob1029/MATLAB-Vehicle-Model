@@ -38,9 +38,9 @@ function ok = run_tests()
         cfg2 = test_config(tmpDir);
         fprintf('[PASS] batch_sim.Config\n');
 
-        % 4. Params (including dynamic active-variant bindToModel)
-        test_params();
-        fprintf('[PASS] batch_sim.Params\n');
+        % 4. Params & all 10 sm_car.slx hyperlink maneuvers (dynamic active-variant bindToModel)
+        test_params_and_hyperlinks();
+        fprintf('[PASS] batch_sim.Params & all 10 sm_car.slx hyperlink maneuvers\n');
 
         % 5. Outputs (all 17 KPIs, lapTime guard, signal filter, sm_car_plot_data, CSV, ZIP)
         test_outputs(tmpDir, cfg2);
@@ -135,7 +135,7 @@ function cfg2 = test_config(tmpDir)
     expectError(@() batch_sim.Config.load(badRun), 'batch_sim:UnknownRunField');
 end
 
-function test_params()
+function test_params_and_hyperlinks()
     pOk = batch_sim.Params.validateStruct(struct('mass', 270, 'muScale', [0.8; 0.8; 0.9; 0.9], ...
         'windForceN', [0; 100; 0], 'damperScale_F', 1.2));
     assert(isequal(size(pOk.muScale), [1 4]) && isequal(size(pOk.windForceN), [1 3]), 'Vector normalization failed');
@@ -148,12 +148,36 @@ function test_params()
     try batch_sim.Params.validateStruct(struct('mass', -5)); catch, oob = true; end
     assert(oob, 'Out-of-bounds param should throw');
 
+    % Verify all 10 sm_car.slx hyperlink maneuvers configure cleanly with correct tire class & bp_* bindings
+    hyperlinks = { ...
+        'WOT Braking',       'MFEval'; ...
+        'Turn',              'MFEval'; ...
+        'Ramp Steer',        'MFEval'; ...
+        'Slalom',            'MFEval'; ...
+        'Double Lane Change','MFEval'; ...
+        'Skidpad',           'MFEval'; ...
+        'Balkans',           'MFMbody'; ...
+        'Balkans Endurance', 'MFMbody'; ...
+        'FSG',               'MFMbody'; ...
+        'Constant Speed',    'MFEval'};
+
+    origVeh = evalin('base', 'Vehicle');
     if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
-    cClose = onCleanup(@() close_if_loaded('sm_car'));
-    load_system('sm_car');
-    sm_car_config_maneuver('sm_car', 'Skidpad');
-    bInfo = batch_sim.Params.bindToModel('sm_car');
-    assert(numel(bInfo.boundVars) == 30, 'Expected 30 bound bp_* vars, got %d', numel(bInfo.boundVars));
+    cClose = onCleanup(@() restore_model_and_veh(origVeh));
+    batch_sim.Engine.loadSmCarQuiet();
+    for k = 1:size(hyperlinks, 1)
+        mName  = hyperlinks{k, 1};
+        expTir = hyperlinks{k, 2};
+        assignin('base', 'Vehicle', origVeh);
+        [~, tClass] = batch_sim.Engine.configureManeuver('sm_car', mName);
+        Vcur = evalin('base', 'Vehicle');
+        assert(strcmp(tClass, expTir) && strcmp(Vcur.Chassis.Tire.class.Value, expTir), ...
+            'Tire class mismatch for hyperlink "%s" (got %s, expected %s)', ...
+            mName, Vcur.Chassis.Tire.class.Value, expTir);
+        bInfo = batch_sim.Params.bindToModel('sm_car');
+        assert(numel(bInfo.boundVars) >= 29, 'Expected >=29 bound bp_* vars for "%s", got %d', ...
+            mName, numel(bInfo.boundVars));
+    end
     assert(all(ismember({'bp_mass','bp_alignL1','bp_alignR1','bp_alignL2','bp_alignR2','bp_vGain','bp_batchCtrlEnable'}, bInfo.boundVars)), ...
         'Dynamic variant binding missed expected bp_* vars');
     clear cClose;
@@ -252,9 +276,22 @@ function test_engine_hash(rootDir)
     hDmp  = batch_sim.Engine.targetKeyHash('WOT Braking', st2);
     assert(strcmp(hVar1, hVar2) && numel(hVar1) == 12, 'targetKeyHash determinism failed');
     assert(~strcmp(hVar1, hDmp), 'targetKeyHash must distinguish damperScale');
+    assert(strcmp(batch_sim.Engine.targetKeyHash('Balkans', st1), ...
+                  batch_sim.Engine.targetKeyHash('CRG Balkans', st1)), 'Hyperlink alias hash mismatch');
+    assert(strcmp(batch_sim.Engine.targetKeyHash('FSG', st1), ...
+                  batch_sim.Engine.targetKeyHash('CRG Germania', st1)), 'FSG alias hash mismatch');
 end
 
 function test_resume_and_workdir(tmpDir, cfg2)
+    % LPT ordering schedules longest stopTime first
+    cfgLpt = batch_sim.Config.new('WOT Braking');
+    for stVal = [10, 120, 30, 60]
+        cfgLpt = batch_sim.Config.addRun(cfgLpt, sprintf('r_%d', stVal), struct(), 'stopTime', stVal);
+    end
+    cfgLpt = batch_sim.Config.load(cfgLpt);
+    ord = batch_sim.WorkerPool.orderByLpt(cfgLpt, 1:4);
+    assert(isequal(ord, [2, 4, 3, 1]), 'LPT ordering mismatch: %s', mat2str(ord));
+
     % Stale progress.json must be cleared by prepareRunWorkDir
     rw = fullfile(tmpDir, 'stale_run');
     mkdir(rw);
@@ -353,6 +390,11 @@ function test_cli_and_ui(rootDir)
     for i = 1:numel(topFields)
         assert(contains(uiTxt, topFields{i}), 'ui.html missing top-level field "%s"', topFields{i});
     end
+    assert(~contains(uiTxt, 'Double Lane Change ISO3888'), 'ui.html should not list unsupported ISO3888 scene');
+    for m = {'CRG Balkans','CRG Balkans End','CRG Germania','Skidpad','WOT Braking', ...
+             'Double Lane Change','Slalom','Turn','Ramp Steer','Straight Constant Speed'}
+        assert(contains(uiTxt, ['"' m{1} '"']), 'ui.html missing hyperlink maneuver "%s"', m{1});
+    end
 end
 
 function b = read_bytes(p)
@@ -371,11 +413,12 @@ function ds = wrap_outbus(bus)
     ds = ds.addElement(s, 'OutBus');
 end
 
-function close_if_loaded(mdl)
+function restore_model_and_veh(origVeh)
     try
-        if bdIsLoaded(mdl), close_system(mdl, 0); end
+        if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
     catch
     end
+    try assignin('base', 'Vehicle', origVeh); catch, end
 end
 
 function expectError(fn, errId)

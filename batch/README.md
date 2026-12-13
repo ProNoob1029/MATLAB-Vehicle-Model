@@ -64,7 +64,7 @@ Unknown top-level or run keys fail fast with `batch_sim:UnknownOption` / `batch_
 | `continueOnError` | `true` | Continue remaining runs after an `ERROR`/`TIMEOUT` |
 | `stallTimeoutS` | `300` | Kill worker if stepping stalls > N s (`t=0` init gets `max(2*N, 600)` s grace) |
 | `runTimeoutS` | `0` | Hard per-run wall-time cap in seconds (`0` = disabled) |
-| `defaults` | `{maneuver, stopTime, params}` | Inherited defaults for all runs (native `sm_car_config_maneuver` event names) |
+| `defaults` | `{maneuver, stopTime, params}` | Inherited defaults for all runs (supports all 10 `sm_car.slx` hyperlink maneuvers + aliases: `Balkans`, `Balkans Endurance`, `FSG`, `Constant Speed`, with automatic `MFMbody`/`MFEval` tire switching) |
 | `runs` | `[...]` | List of `{tag, maneuver?, stopTime?, params}` run specs |
 
 ---

@@ -35,6 +35,9 @@ classdef Engine
             %TARGETKEYHASH Compute deterministic 12-hex-char structural cache key.
             rootDir = batch_sim.Config.projectRoot();
             fpFiles = batch_sim.Engine.fingerprintFiles(rootDir);
+            man     = batch_sim.Engine.canonicalizeManeuver(maneuver);
+            tClass  = batch_sim.Engine.resolveTireClass(man);
+            if isempty(tClass), tClass = 'default'; end
 
             md = java.security.MessageDigest.getInstance('SHA-256');
             ccName = 'default';
@@ -45,8 +48,8 @@ classdef Engine
                 end
             catch
             end
-            header = sprintf('v2_bp3|%s|dF=%.6g|dR=%.6g|%s|%s|', ...
-                lower(strtrim(char(maneuver))), ...
+            header = sprintf('v2_bp3|%s|tire=%s|dF=%.6g|dR=%.6g|%s|%s|', ...
+                lower(man), lower(tClass), ...
                 double(stParams.damperScale_F), double(stParams.damperScale_R), ...
                 version('-release'), ccName);
             md.update(uint8(header));
@@ -209,6 +212,64 @@ classdef Engine
             end
         end
 
+        function man = canonicalizeManeuver(rawName)
+            %CANONICALIZEMANEUVER Map sm_car.slx hyperlink labels to sm_car_config_maneuver names.
+            man = strtrim(char(string(rawName)));
+            switch lower(man)
+                case 'balkans',           man = 'CRG Balkans';
+                case 'balkans endurance', man = 'CRG Balkans End';
+                case 'fsg',               man = 'CRG Germania';
+                case 'constant speed',    man = 'Straight Constant Speed';
+            end
+        end
+
+        function tClass = resolveTireClass(maneuver)
+            %RESOLVETIRECLASS Match sm_car.slx hyperlinks & sm_car_config_road tire requirements.
+            m = lower(batch_sim.Engine.canonicalizeManeuver(maneuver));
+            if startsWith(m, 'crg ')
+                tClass = 'MFMbody';
+            elseif any(strcmp(m, { ...
+                    'wot braking', 'turn', 'ramp steer', 'slalom', ...
+                    'double lane change', 'skidpad', 'straight constant speed', ...
+                    'ice patch', 'plateau z only', 'rough road z only', ...
+                    'low speed steer', 'mallory park', 'mallory park ccw', ...
+                    'fishhook', 'sine with dwell', 'constant radius closed-loop'}))
+                tClass = 'MFEval';
+            else
+                tClass = '';
+            end
+        end
+
+        function [man, tClass] = configureManeuver(mdl, maneuver)
+            %CONFIGUREMANEUVER Set required Tire.class and invoke sm_car_config_maneuver.
+            man    = batch_sim.Engine.canonicalizeManeuver(maneuver);
+            tClass = batch_sim.Engine.resolveTireClass(man);
+            if ~isempty(tClass) && evalin('base', 'exist(''Vehicle'', ''var'')')
+                V = evalin('base', 'Vehicle');
+                if isstruct(V) && isfield(V, 'Chassis') && isfield(V.Chassis, 'Tire') && ...
+                        isfield(V.Chassis.Tire, 'class')
+                    V.Chassis.Tire.class.Value = tClass;
+                    assignin('base', 'Vehicle', V);
+                end
+            end
+            sm_car_config_maneuver(mdl, man);
+        end
+
+        function buildTargetMain(maneuver, dF, dR, targetDir, key)
+            %BUILDTARGETMAIN Entry point for isolated child MATLAB Rapid target builds.
+            exitCode = 0;
+            try
+                batch_sim.Config.ensureProjectLoaded();
+                baseVehicle = batch_sim.Engine.captureBaseVehicle();
+                stParams    = struct('damperScale_F', double(dF), 'damperScale_R', double(dR));
+                batch_sim.Engine.buildTarget(maneuver, stParams, baseVehicle, targetDir, key, []);
+            catch ME
+                fprintf(2, '[buildTargetMain FATAL] %s\n', getReport(ME, 'extended', 'hyperlinks', 'off'));
+                exitCode = 1;
+            end
+            batch_sim.WorkerPool.haltIfHeadless(exitCode);
+        end
+
         function loadSmCarQuiet()
             if bdIsLoaded('sm_car'), return; end
             cWarn = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
@@ -308,7 +369,7 @@ classdef Engine
         end
 
         function cWarn = quietSimWarnings()
-            %QUIETSIMWARNINGS Suppress benign Simulink/MFEval chatter; keeps "Unable to tune" enabled.
+            %QUIETSIMWARNINGS Suppress benign Simulink/MFeval 4.0 chatter; keeps "Unable to tune" enabled.
             wIds = { ...
                 'Simulink:Commands:SetParamLinkChangeWarn', ...
                 'Simulink:Blocks:ParamOverrideInsideLibLink', ...
@@ -317,7 +378,15 @@ classdef Engine
                 'Simulink:SL_DataStoreNotRead', ...
                 'MATLAB:strrep:InvalidInputType', ...
                 'Simulink:Commands:FindSystemInvalidParamValue', ...
-                'mfeval:eval:OutOfBounds'};
+                'MFeval:Results:Muy', ...
+                'Solver:Limits:Exceeded', ...
+                'Solver:CoeffChecks:Ex', ...
+                'Solver:CoeffChecks:EHyp', ...
+                'Solver:CoeffChecks:Ey', ...
+                'Solver:CoeffChecks:Et', ...
+                'Solver:CoeffChecks:Exa', ...
+                'Solver:CoeffChecks:Eyk', ...
+                'Solver:Radius:NegativeRho'};
             prev  = cellfun(@(id) warning('off', id), wIds, 'UniformOutput', false);
             cWarn = onCleanup(@() cellfun(@warning, prev));
         end
@@ -344,6 +413,8 @@ classdef Engine
                 if ~cfg.rebuild && batch_sim.Engine.isValidTarget(tDir)
                     monitor.log('[target] Cache HIT: %s (maneuver="%s", damper=[%.2g,%.2g])', ...
                         key, r.maneuver, st.damperScale_F, st.damperScale_R);
+                elseif cfg.workers > 1 && numel(compiledIdx) > 1
+                    batch_sim.Engine.buildTargetIsolated(r.maneuver, st, tDir, key, monitor);
                 else
                     if isempty(baseVehicle)
                         baseVehicle = batch_sim.Engine.captureBaseVehicle();
@@ -377,9 +448,50 @@ classdef Engine
             end
         end
 
-        function buildTarget(maneuver, stParams, baseVehicle, targetDir, key, monitor)
-            monitor.log('[target] Building Rapid Accelerator target %s (maneuver="%s", damper=[%.2g,%.2g])...', ...
+        function buildTargetIsolated(maneuver, stParams, targetDir, key, monitor)
+            %BUILDTARGETISOLATED Build Rapid target in a short-lived child MATLAB process
+            %   so ~6-10 GB C-codegen/MSVC build heap returns to OS before parallel workers launch.
+            monitor.log('[target] Spawning isolated builder for %s (maneuver="%s", damper=[%.2g,%.2g])...', ...
                 key, maneuver, stParams.damperScale_F, stParams.damperScale_R);
+            t0 = tic;
+            rootDir  = batch_sim.Config.projectRoot();
+            batchDir = fullfile(rootDir, 'batch');
+            if ~isfolder(targetDir), mkdir(targetDir); end
+            logFile  = fullfile(targetDir, 'build.log');
+            cmdStr   = sprintf( ...
+                'addpath(''%s''); batch_sim.Engine.buildTargetMain(''%s'', %.12g, %.12g, ''%s'', ''%s'');', ...
+                strrep(batchDir, '''', ''''''), strrep(char(maneuver), '''', ''''''), ...
+                double(stParams.damperScale_F), double(stParams.damperScale_R), ...
+                strrep(targetDir, '''', ''''''), strrep(key, '''', ''''''));
+
+            prevH = getenv('SM_CAR_HEADLESS');
+            setenv('SM_CAR_HEADLESS', '1');
+            cEnv = onCleanup(@() setenv('SM_CAR_HEADLESS', prevH));
+            if ispc
+                matlabBin = fullfile(matlabroot, 'bin', 'matlab.exe');
+                shCmd = sprintf('"%s" -batch "%s" -logfile "%s"', matlabBin, cmdStr, logFile);
+            else
+                matlabBin = fullfile(matlabroot, 'bin', 'matlab');
+                shCmd = sprintf('"%s" -batch "%s" > "%s" 2>&1', matlabBin, strrep(cmdStr, '"', '\"'), logFile);
+            end
+            [st, outTxt] = system(shCmd);
+            clear cEnv;
+            if st ~= 0 || ~batch_sim.Engine.isValidTarget(targetDir)
+                logTxt = outTxt;
+                if isfile(logFile), logTxt = fileread(logFile); end
+                error('batch_sim:IsolatedBuildFailed', ...
+                    'Isolated target build failed for %s (exit=%d):\n%s', key, st, logTxt);
+            end
+            meta = load(fullfile(targetDir, 'target_meta.mat'), 'rtp');
+            monitor.log('[target] Built %s in %.1fs (%d tunable bp_* vars, isolated heap released).', ...
+                key, toc(t0), numel(batch_sim.Params.rtpVarNames(meta.rtp)));
+        end
+
+        function buildTarget(maneuver, stParams, baseVehicle, targetDir, key, monitor)
+            if ~isempty(monitor)
+                monitor.log('[target] Building Rapid Accelerator target %s (maneuver="%s", damper=[%.2g,%.2g])...', ...
+                    key, maneuver, stParams.damperScale_F, stParams.damperScale_R);
+            end
             t0 = tic;
 
             batch_sim.WorkerPool.safeDelete(fullfile(targetDir, 'target_meta.mat'));
@@ -387,19 +499,32 @@ classdef Engine
             batch_sim.WorkerPool.safeRmdir(fullfile(targetDir, 'slprj'));
             if ~isfolder(targetDir), mkdir(targetDir); end
 
+            % Guard Windows 260-char MAX_PATH on long clone paths (>115 chars)
+            useTempStage = ispc && strlength(targetDir) > 115;
+            if useTempStage
+                buildDir = fullfile(tempdir, ['smr_' key]);
+                batch_sim.WorkerPool.safeRmdir(buildDir);
+                mkdir(buildDir);
+                cStage = onCleanup(@() batch_sim.WorkerPool.safeRmdir(buildDir));
+            else
+                buildDir = targetDir;
+            end
+
             origDir  = pwd;
             origFgc  = Simulink.fileGenControl('getConfig');
-            cRestore = onCleanup(@() batch_sim.Engine.restoreBuildEnv(origDir, origFgc, baseVehicle));
+            wsSnap   = batch_sim.Engine.snapshotBaseVars();
+            wsSnap.Vehicle = baseVehicle;
+            cRestore = onCleanup(@() batch_sim.Engine.restoreBuildEnv(origDir, origFgc, wsSnap));
 
-            Simulink.fileGenControl('set', 'CacheFolder', targetDir, ...
-                'CodeGenFolder', targetDir, 'createDir', true);
-            cd(targetDir);
+            Simulink.fileGenControl('set', 'CacheFolder', buildDir, ...
+                'CodeGenFolder', buildDir, 'createDir', true);
+            cd(buildDir);
 
             if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
             assignin('base', 'Vehicle', baseVehicle);
             batch_sim.Engine.loadSmCarQuiet();
 
-            sm_car_config_maneuver('sm_car', maneuver);
+            [manCanon, tClass] = batch_sim.Engine.configureManeuver('sm_car', maneuver);
             nativeStopTime = str2double(get_param('sm_car', 'StopTime'));
             batch_sim.Params.applyStructural(stParams, baseVehicle);
             bindInfo = batch_sim.Params.bindToModel('sm_car');
@@ -420,14 +545,30 @@ classdef Engine
                 'baseDefaults',     bindInfo.baseDefaults, ...
                 'boundVars',        {bindInfo.boundVars}, ...
                 'nativeStopTime',   nativeStopTime, ...
-                'maneuver',         char(maneuver), ...
+                'maneuver',         manCanon, ...
+                'tireClass',        tClass, ...
                 'structuralParams', stParams, ...
                 'buildTimeS',       buildTimeS, ...
                 'builtAt',          char(datetime('now', 'Format', 'yyyy-MM-dd HH:mm:ss')));
-            save(fullfile(targetDir, 'target_meta.mat'), '-struct', 'meta');
+            save(fullfile(buildDir, 'target_meta.mat'), '-struct', 'meta');
 
-            monitor.log('[target] Built %s in %.1fs (%d tunable bp_* vars).', ...
-                key, buildTimeS, numel(batch_sim.Params.rtpVarNames(rtp)));
+            if useTempStage
+                srcRaccel = fullfile(buildDir, 'slprj', 'raccel', 'sm_car');
+                dstRaccel = fullfile(targetDir, 'slprj', 'raccel', 'sm_car');
+                if ~isfolder(dstRaccel), mkdir(dstRaccel); end
+                copyfile(srcRaccel, dstRaccel);
+                copyfile(fullfile(buildDir, 'target_meta.mat'), fullfile(targetDir, 'target_meta.mat'));
+                if isfile(fullfile(buildDir, 'sm_car.slxc'))
+                    copyfile(fullfile(buildDir, 'sm_car.slxc'), fullfile(targetDir, 'sm_car.slxc'));
+                end
+                clear cStage;
+            end
+            clear cRestore;
+
+            if ~isempty(monitor)
+                monitor.log('[target] Built %s in %.1fs (%d tunable bp_* vars).', ...
+                    key, buildTimeS, numel(batch_sim.Params.rtpVarNames(rtp)));
+            end
         end
 
         function records = runCompiledSerial(cfg, compiledIdx, targetDirs, records, monitor)
@@ -458,8 +599,11 @@ classdef Engine
 
         function records = runNormalSerial(cfg, normalIdx, records, monitor)
             baseVehicle   = batch_sim.Engine.captureBaseVehicle();
+            wsSnap        = batch_sim.Engine.snapshotBaseVars();
+            wsSnap.Vehicle = baseVehicle;
+            preSdiIds     = batch_sim.Engine.safeSdiRunIds();
             origDir       = pwd;
-            cRest         = onCleanup(@() batch_sim.Engine.restoreNormalEnv(origDir, baseVehicle));
+            cRest         = onCleanup(@() batch_sim.Engine.restoreNormalEnv(origDir, wsSnap));
             lastManeuver  = '';
             dirtyFromHook = false;
             nativeStop    = 40.0;
@@ -482,7 +626,7 @@ classdef Engine
                         if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
                         assignin('base', 'Vehicle', baseVehicle);
                         batch_sim.Engine.loadSmCarQuiet();
-                        sm_car_config_maneuver('sm_car', runSpec.maneuver);
+                        batch_sim.Engine.configureManeuver('sm_car', runSpec.maneuver);
                         set_param('sm_car', 'SimMechanicsOpenEditorOnUpdate', 'off');
                         nativeStop    = str2double(get_param('sm_car', 'StopTime'));
                         lastManeuver  = runSpec.maneuver;
@@ -498,8 +642,7 @@ classdef Engine
 
                     cd(runWorkDir);
                     cTmr   = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
-                    wState = warning('off', 'all');
-                    cWarn  = onCleanup(@() warning(wState));
+                    cWarn  = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
                     simOut = sim('sm_car', ...
                         'SimulationMode', 'normal', ...
                         'StopTime', num2str(stopT, 12), ...
@@ -512,15 +655,18 @@ classdef Engine
                     cd(origDir);
 
                     rec = batch_sim.Engine.captureRunResult(simOut, runSpec, cfg, runWorkDir, stopT, toc(t0));
+                    clear simOut;
                 catch ME
                     cd(origDir);
                     dirtyFromHook = true;
                     rec = batch_sim.Engine.captureRunError(runSpec, ME, toc(t0));
                 end
 
+                batch_sim.Engine.cleanupNewSdiRuns(preSdiIds);
                 batch_sim.WorkerPool.safeRmdir(runWorkDir);
                 records = batch_sim.Engine.recordAndPersist(records, idx, rec, cfg, monitor);
             end
+            clear cRest;
         end
 
         function cTmr = startProgressTimer(monitor, workerId, runSpec, runWorkDir, stopT)
@@ -531,12 +677,48 @@ classdef Engine
             start(tmr);
         end
 
-        function restoreBuildEnv(origDir, origFgc, baseVehicle)
+        function snap = snapshotBaseVars()
+            snap = struct();
+            for vn = {'Vehicle', 'Maneuver', 'Init', 'Driver'}
+                if evalin('base', sprintf('exist(''%s'', ''var'')', vn{1}))
+                    snap.(vn{1}) = evalin('base', vn{1});
+                end
+            end
+        end
+
+        function restoreBaseVars(snap)
+            if ~isstruct(snap), return; end
+            fns = fieldnames(snap);
+            for k = 1:numel(fns)
+                try assignin('base', fns{k}, snap.(fns{k})); catch, end
+            end
+        end
+
+        function ids = safeSdiRunIds()
+            ids = [];
+            try
+                ids = Simulink.sdi.getAllRunIDs();
+            catch
+            end
+        end
+
+        function cleanupNewSdiRuns(preIds)
+            try
+                curIds = Simulink.sdi.getAllRunIDs();
+                newIds = setdiff(curIds, preIds);
+                for k = 1:numel(newIds)
+                    try Simulink.sdi.deleteRun(newIds(k)); catch, end
+                end
+            catch
+            end
+        end
+
+        function restoreBuildEnv(origDir, origFgc, wsSnap)
             try
                 if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
             catch
             end
-            try assignin('base', 'Vehicle', baseVehicle); catch, end
+            batch_sim.Engine.restoreBaseVars(wsSnap);
             try cd(origDir); catch, end
             try Simulink.fileGenControl('setConfig', 'config', origFgc); catch, end
         end
@@ -546,13 +728,13 @@ classdef Engine
             try Simulink.fileGenControl('setConfig', 'config', origFgc); catch, end
         end
 
-        function restoreNormalEnv(origDir, baseVehicle)
+        function restoreNormalEnv(origDir, wsSnap)
             try cd(origDir); catch, end
             try
                 if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
             catch
             end
-            try assignin('base', 'Vehicle', baseVehicle); catch, end
+            batch_sim.Engine.restoreBaseVars(wsSnap);
         end
 
         function stopTimer(tmr)

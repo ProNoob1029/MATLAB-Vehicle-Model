@@ -10,8 +10,9 @@ classdef WorkerPool
             if ~isfolder(queueDir), mkdir(queueDir); end
             cCleanQ = onCleanup(@() batch_sim.WorkerPool.safeRmdir(queueDir));
 
-            workerPath = path;
-            workerVars = batch_sim.WorkerPool.captureWorkerWorkspace();
+            compiledIdx = batch_sim.WorkerPool.orderByLpt(cfg, compiledIdx);
+            workerPath  = path;
+            workerVars  = batch_sim.WorkerPool.captureWorkerWorkspace();
             save(fullfile(queueDir, 'batch_jobs.mat'), ...
                 'cfg', 'compiledIdx', 'targetDirs', 'workerPath', 'workerVars');
             batch_sim.WorkerPool.trimCoordinatorMemory(trimCoordinator);
@@ -254,6 +255,25 @@ classdef WorkerPool
                 clear c;
                 movefile(tmp, p, 'f');
             end
+        end
+
+        function ordered = orderByLpt(cfg, compiledIdx)
+            %ORDERBYLPT Sort compiled run indices by descending stopTime (LPT) to avoid tail stragglers.
+            if numel(compiledIdx) <= 1
+                ordered = compiledIdx;
+                return;
+            end
+            est = zeros(size(compiledIdx));
+            for k = 1:numel(compiledIdx)
+                st = cfg.runs(compiledIdx(k)).stopTime;
+                if ~isempty(st) && isfinite(st)
+                    est(k) = double(st);
+                else
+                    est(k) = 1e6; % Unknown/native stopTime scheduled early
+                end
+            end
+            [~, perm] = sort(est, 'descend');
+            ordered = compiledIdx(perm);
         end
 
         function runWorkDir = prepareRunWorkDir(runWorkDir)
