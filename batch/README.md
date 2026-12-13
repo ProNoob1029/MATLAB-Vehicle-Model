@@ -1,5 +1,120 @@
 # `sm_car` Batch Simulation Toolkit (v2)
 
-This directory contains the v2 batch simulation toolkit for `sm_car.slx` (registered on the `SSVT_FSAE.prj` MATLAB Project path).
+Clean-slate, high-throughput batch runner for `sm_car.slx` (MATLAB **R2026b**, `Default` controller) using cached **Rapid Accelerator** (`raccel.tlc`) targets, native runtime `bp_*` parameter tuning (zero rebuilds across 25 vehicle/alignment/friction/env parameters), bounded multi-process `-nojvm` workers, and ML-ready CSV/SDI exports.
 
-See [`BATCH_V2_PLAN.md`](../BATCH_V2_PLAN.md) for the rewrite plan and Phase 2–3 deliverables.
+---
+
+## 1. Quick Start
+
+### MATLAB API
+```matlab
+% 1. Run from a v2 JSON config (built manually or exported from batch/ui.html)
+res = sm_car_batch('my_sweep.json');
+
+% 2. Quick inline Cartesian sweep (zero rebuilds across runtime params)
+cfg = batch_sim.Config.new('CRG Balkans', 'workers', 2, 'outputMode', 'metrics', 'stopTime', 60);
+cfg = batch_sim.Config.addSweep(cfg, 'muScale', [0.70 0.85 1.00], 'arbK_R', [3.0 5.5]);
+res = sm_car_batch(cfg);
+
+% 3. Constrained Maximin LHS Monte Carlo -> v2 JSON + design.csv -> metrics.csv
+mc  = batch_sim.MonteCarlo.generate('CRG Balkans', 'nSamples', 100, 'outputMode', 'metrics');
+res = sm_car_batch(mc.configPath);
+
+% 4. Time-series ML / autoencoder dataset (compressed -v7 .mat with selected channels)
+mc  = batch_sim.MonteCarlo.generate('CRG Balkans', 'nSamples', 100, 'outputMode', 'full', ...
+    'signals', {'VehBus.Chassis.Body.CG.*', 'VehBus.Chassis.Whl*.Fz', 'DrvBus.Reference.*', 'PostBus.*'});
+res = sm_car_batch(mc.configPath);
+```
+
+### Headless CLI Launchers
+- **Windows** (`batch/run_headless.bat`, strict ASCII + CRLF):
+  ```bat
+  batch\run_headless.bat --config work\runs\mc\mc_config.json --workers 2
+  batch\run_headless.bat --stop-lap work\runs\mc
+  batch\run_headless.bat --stop-now work\runs\mc
+  batch\run_headless.bat --config work\runs\mc\mc_config.json --resume
+  ```
+- **Linux / macOS** (`batch/run_headless.sh`, strict ASCII + LF):
+  ```bash
+  ./batch/run_headless.sh --config work/runs/mc/mc_config.json --workers 2
+  ./batch/run_headless.sh --stop-now work/runs/mc
+  ./batch/run_headless.sh --config work/runs/mc/mc_config.json --resume
+  ```
+- Supported CLI flags: `--config`, `--workers`, `--mode` (`compiled`|`normal`), `--output-mode` (`full`|`metrics`), `--output-dir`, `--rebuild`, `--resume`, `--zip`, `--stop-now <dir>`, `--stop-lap <dir>`, `--help`.
+
+### Zero-Dependency Browser Config Builder
+Open `batch/ui.html` directly in any browser (`file://`, no server or CDN required) to configure all **13 v2 schema fields**, browse/add from all **27 `Params.specs()`** parameters, build Cartesian sweeps, validate bounds live, and import/export v2 JSON configs.
+
+---
+
+## 2. v2 JSON Config Schema (13 Top-Level Fields, Strict Validation)
+
+Unknown top-level or run keys fail fast with `batch_sim:UnknownOption` / `batch_sim:UnknownRunField`.
+
+| Field | Default | Description |
+|---|---|---|
+| `outputDir` | auto | Output folder (`work/runs/<timestamp>_<maneuver>` if blank) |
+| `workers` | RAM/core cap | Parallel workers (`2` default on 16 GB; explicit `--workers 3` supported) |
+| `mode` | `"compiled"` | `"compiled"` (Rapid Accelerator cache) or `"normal"` (Simulink Normal fallback) |
+| `rebuild` | `false` | Wipe and rebuild cached Rapid Accelerator target |
+| `resume` | `false` | Clear stale stop flags, restore `OK` runs from `manifest.csv`, run remaining |
+| `outputMode` | `"full"` | `"full"` (`-v7` SDI `.mat` + `metrics.csv`) or `"metrics"` (KPIs CSV only) |
+| `signals` | `[]` | OutBus wildcard filters for `outputMode="full"` (empty = full `OutBus`) |
+| `zipOutput` | `false` | Archive `.mat`, `metrics.csv`, `manifest.csv`, `batch.log`, and config snapshot |
+| `continueOnError` | `true` | Continue remaining runs after an `ERROR`/`TIMEOUT` |
+| `stallTimeoutS` | `300` | Kill worker if stepping stalls > N s (`t=0` init gets `max(2*N, 600)` s grace) |
+| `runTimeoutS` | `0` | Hard per-run wall-time cap in seconds (`0` = disabled) |
+| `defaults` | `{maneuver, stopTime, params}` | Inherited defaults for all runs (native `sm_car_config_maneuver` event names) |
+| `runs` | `[...]` | List of `{tag, maneuver?, stopTime?, params}` run specs |
+
+---
+
+## 3. Tunable Parameters (27 Total via `batch_sim.Params.specs()`)
+
+- **25 Runtime Parameters (Zero Rebuild, Native RTP via 30 `bp_*` Variables):**
+  - *Chassis & Aero:* `mass`, `inertia` (`1x3`), `cgPos` (`1x3`), `copPos` (`1x3`), `aeroCL`, `aeroCD`, `brakeMaxBar_F`, `brakeMaxBar_R`
+  - *Suspension & Alignment:* `springK_F`, `springK_R`, `springPreload_F`, `springPreload_R`, `arbK_F`, `arbK_R`, `camber_F`, `camber_R`, `toe_F`, `toe_R`
+  - *Tire, Env & Driver:* `muScale` (scalar or `[FL FR RL RR]`, scales both `MFEval` and `MFMbody`), `airDensity`, `windForceN` (`1x3`), `windDelay`, `windDuration`, `vGain`, `finalLap`
+- **2 Compile-Time Parameters (Separate Cached Target Key):** `damperScale_F`, `damperScale_R` (101-pt `Damper_Nonlinear.slx` TLU kept compile-time to avoid +17.6% solver overhead).
+
+---
+
+## 4. Outputs & 19 Scalar KPIs
+
+Every batch writes `config_snapshot.json`, `batch.log`, incremental `manifest.csv`, incremental `metrics.csv` (joined with flattened run params), and `errors/` (full stack traces on failure).
+
+- **`outputMode: "full"`:** Saves compressed `-v7` `.mat` (auto-upgrading to `-v7.3` > 2 GB) containing variable `data` (`Simulink.SimulationData.Dataset`, compatible with `sm_car_plot_data(data)` and Simulink Data Inspector).
+- **`outputMode: "metrics"`:** Computes all 19 KPIs in memory and discards raw time-series (`< 5 MB` for 500 runs):
+  - *Pace & Distance:* `lapTime` (s, ignores `< 5 s` start-line crossings), `endTime` (s), `distance` (m), `nLap`
+  - *Kinematics & Energy:* `maxVx` (m/s), `maxAx` / `minAx` (m/s²), `maxAbsGy` (m/s²), `rmsRoll` / `rmsPitch` (deg), `maxSlipAngle` (deg), `energyWh` (Wh)
+  - *FSAE Stability:* `maxLatDev` / `rmsLatDev` (m), `meanUndersteerGrad` (deg/g), `minWheelFz` (N for `t >= 0.2 s`; `0.001 N` indicates MFMbody inside-wheel lift), `maxTireUsage` (`%` peak combined utilization from `PostBus.TireUsage_Comb.*`)
+  - *Status:* `completed` (`0`/`1`), `stopReason` (`stopTime`, `finalLap`, `stop_lap`, `stop_now`, `checkStop`, `timeout`, `error`)
+
+---
+
+## 5. Developer Guide & Maintenance
+
+- **Self-Test Suite (~25 s, zero build):**
+  ```matlab
+  run_tests()
+  ```
+  Verifies `checkcode` (0 warnings across all `batch/**/*.m`), `apply_model_patches(struct('verifyOnly', true))` (10/10), `Config`, `Params` (30 `bp_*` active-variant bindings), `Outputs`, `Monitor`, `Engine` (`targetKeyHash` + multi-pass `metrics` `--resume`), `WorkerPool` (stale `progress.json` cleanup), `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
+- **Re-Applying Upstream Model Patches:**
+  After pulling future `.slx` updates from `upstream/main`, run `apply_model_patches()` (or `apply_model_patches(struct('verifyOnly', true))` to audit) to idempotently re-apply all behavior-preserving Phase 1 edits (`Chassis Inertia` runtime tuning, `MFMbody` `LMUX`/`LMUY` scaling + `OutBus` alignment, opt-in `Batch Control` in `sm_car/Check`).
+- **Target Cache (`work/targets/<12hex>/`):**
+  Automatically keyed by maneuver, `damperScale_F/R`, MATLAB release, C compiler, `sm_car.slx`, `Body_Utilities.slx`, `Tire_MFMbody.slx`, `DWPUSH.slx`, `Damper_Nonlinear.slx`, `sm_car_ARTTU_*.xlsx`, all `.tir` files under `Libraries/Vehicle/Tire/Data_TIR/`, and all event/maneuver/scene scripts under `Scripts_Data/Configure_Event/` and `Libraries/Event/`.
+
+---
+
+## 6. Benchmark Summary (v1 vs. v2 on `DESKTOP-DRAGOS`)
+
+Measured on `DESKTOP-DRAGOS` (4c/4t i3-8100, 16 GB RAM, MATLAB R2026b + MSVC 2026, `Achilles_DWishbone`):
+
+| Metric | v1 (`legacy/batch-v1`) | v2 (`batch-v2`) | Notes |
+|---|---:|---:|---|
+| Runtime / CLI / UI / Docs LOC | ~10,250 LOC + 2 `.docx` | ~4,630 LOC (Markdown docs) | **~55% smaller** (+957 LOC new `apply_model_patches` + `run_tests` tooling) |
+| Core MATLAB Files | 18 files (~8,010 LOC) | 8 files (3,325 LOC) | Eliminated RTP/XML parsing, `WorkerCache`, `ResourceGate`, `.tir` cloning |
+| Cold Rebuilds on Setup/Alignment/`mu` Sweeps | ~21 min per structural change | **0 rebuilds** (1 cached target) | All 25 setup/alignment/`MFMbody` friction/env params tune natively via `bp_*` |
+| `WOT Braking` (`6 s`) Parity vs. Normal | Reference (`15.89417 m/s`) | `15.8937–15.8941 m/s` (`< 0.003%`) | `-nojvm` Rapid worker matches JVM bit-for-bit to 15 digits |
+| `CRG Balkans` (`4 s`, 3w Rapid, `MFMbody`) | Required `.tir` clones + `logsout` | `8/8 OK` MC LHS, unified `OutBus` | Filtered SDI `.mat`: `0.125 MB` (vs `1.29 MB` unfiltered); `metrics` mode: `0` `.mat` |
+| 16 GB RAM Behavior (3w vs. 2w default) | Normal+FR: ~8.5 GB / 2w | 3w `-nojvm` + load gate: `8.80 GB` MATLAB + `1.28 GB` sim host | `Config.defaultWorkers()` defaults to `2` on 16 GB (`~3+ GB` free); `--workers 3` opt-in |

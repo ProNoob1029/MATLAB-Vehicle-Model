@@ -207,8 +207,8 @@ res = sm_car_batch(mc.configPath);
 | **Phase 0** | **Done** | `rsim.tlc` vs `raccel.tlc` spike benchmark | `WOT Braking` compiled, `< 0.1%` physics parity, RAM & wall time measured; locked `raccel.tlc` |
 | **Phase 1** | **Done** | Isolated upstream commits (`startup_sm_car.m`, `sm_car.slx` runtime params & `Batch Control`, `Tire_MFMbody.slx` `muScale`, `OutBus`, `SSVT_FSAE.prj`, `apply_model_patches.m`) | Normal MATLAB Desktop runs (`WOT Braking`, `Skidpad`, `CRG Balkans`) match unmodified `main` (`2436b43`); every new runtime param changes physics accurately with zero rebuild |
 | **Phase 2** | **Done** | Core `batch/` package (`Config`, `Params`, `Engine`, `WorkerPool`, `Outputs`, `Monitor`, `sm_car_batch.m`, `run_tests.m`) | `checkcode` 0 warnings across 9 files; unit tests green; live 3-worker `WOT Braking` + `CRG Balkans` E2E sweeps; `stop_lap.flag`, `stop_now.flag`, pause/resume, and Normal fallback verified |
-| **Phase 3** | **Next** | `MonteCarlo.m`, `run_headless.bat`/`.sh`, `ui.html`, `batch/README.md`, `targetKeyHash` expansion | End-to-end headless CLI run from UI-exported v2 JSON; 8-run `MonteCarlo` LHS sweep in `metrics` mode produces joined `design.csv` + `metrics.csv`; ASCII+CRLF / Unix LF line-ending checks pass |
-| **Phase 4** | **Pending** | Final benchmark & docs | Document v1 vs. v2 wall-time, RAM, concurrency, and LOC numbers in `batch/README.md` |
+| **Phase 3** | **Done** | `MonteCarlo.m`, `run_headless.bat`/`.sh`, `ui.html`, `batch/README.md`, expanded `targetKeyHash`, `-nojvm` + load-gate + solver-patch workers | `run_tests()` PASS (`checkcode` 0 warnings across 10 files, `apply_model_patches` 10/10, launcher ASCII+CRLF/LF & `ui.html` schema checks); live CLI `--stop-now`/`--stop-lap`/`--resume` PASS; 8/8 `MonteCarlo` LHS sweep (`CRG Balkans`) PASS with joined `design.csv` + `metrics.csv` |
+| **Phase 4** | **Done** | Final benchmark & docs | Documented measured v1 vs. v2 wall-time, RAM (`-nojvm` + `.queue/load_gate.lock` + `defaultWorkers()` 16 GB cap), KPI audit (`minWheelFz`/`maxTireUsage`), and LOC summary in `batch/README.md` |
 
 ---
 
@@ -331,28 +331,22 @@ res = sm_car_batch(mc.configPath);
 - **Phase 0, Phase 1, and Phase 2 (including reliability, FSAE KPIs, `WorkerPool` split, and strict config validation) are 100% COMPLETED, verified E2E, and pushed** on `batch-v2` (through `f697e0d`).
 - **Warm Compiled Targets on `DESKTOP-DRAGOS`:** Both `WOT Braking` (`work/targets/9bf60de8f869/`) and `CRG Balkans` (`work/targets/4ab7ef8d3db9/`) are already compiled and cached under `work/targets/` for instant Phase 3 E2E testing.
 
-#### Deferred Fixes — Address in Phase 3 / Phase 4
-1. **Expand `Engine.targetKeyHash` fingerprint (`batch/+batch_sim/Engine.m`):**
-   - Currently hashes `sm_car.slx`, `Body_Utilities.slx`, `Tire_MFMbody.slx`, and `sm_car_ARTTU_*.xlsx`.
-   - Extend to also fingerprint `DWPUSH.slx`, `Damper_Nonlinear.slx`, active `.tir` files, and maneuver/driver scripts under `Scripts_Data/Data_Maneuver/` and `Scripts_Data/Configure_Event/` so edits to tire files, linkage libraries, or trajectories auto-invalidate cached targets without requiring `'rebuild', true`.
-   - *Execution tip:* Run quick Phase 3 CLI/MonteCarlo smoke tests against the warm `9bf60de8f869` / `4ab7ef8d3db9` targets first, then expand `targetKeyHash` before the final Phase 3/4 E2E benchmark run (since changing the hash triggers a one-time ~22 min rebuild per maneuver).
-2. **Opt-in Fixed-Step Solver Study (Optional Speed Lever, Phase 3/4):**
+#### Deferred Fixes — Resolution Status (Completed in Phase 3 / Phase 4)
+1. **Expand `Engine.targetKeyHash` fingerprint (`batch/+batch_sim/Engine.m`) — DONE:**
+   - Added `Engine.fingerprintFiles(rootDir)` and bumped cache key prefix to `v2_bp3|`, hashing `sm_car.slx`, `Body_Utilities.slx`, `Tire_MFMbody.slx`, `DWPUSH.slx`, `Damper_Nonlinear.slx`, `sm_car_ARTTU_*.xlsx`, all `.tir` files under `Libraries/Vehicle/Tire/Data_TIR/`, and all event/maneuver/scene scripts under `Scripts_Data/Configure_Event/` and `Libraries/Event/`.
+2. **Opt-in Fixed-Step Solver Study (Optional Speed Lever) — DEFERRED TO FUTURE:**
    - Live testing on `Achilles_DWishbone` showed explicit `ode1` and `ode3` at `2 ms` both hit Simscape Multibody kinematic constraint violations (`Spherical Bellcrank Shock` / `Spherical UA Upright`) on the stiff pushrod suspension (and upstream `sm_car_config_solver` calls `switchTarget` which re-enables Mechanics Explorer).
-   - Keep `ode23t` (`variable step`) as the default; if fixed-step screening is revisited in Phase 3/4, evaluate implicit `ode14x` or smaller fixed steps (`<= 0.5–1 ms`) on both `WOT Braking` and `CRG Balkans` (`MFMbody`) before exposing `"solver": "fixed"`.
-3. **High-ROI Worker Speedup — Call Solver Patches in Parallel Workers (`batch/+batch_sim/WorkerPool.m`):**
-   - `bootstrapWorker` restores `workerPath`/`workerVars` directly, so `Config.ensureProjectLoaded()` skips `startup_sm_car.m` and **`limitDerivativePerturbations()` / `daesscSetMultibody()` never execute on worker processes** (v1 explicitly mirrored both in every worker).
-   - Add `try limitDerivativePerturbations(); catch, end` and `try daesscSetMultibody(); catch, end` inside `WorkerPool.bootstrapWorker`.
-4. **High-ROI RAM & Swap Fix on 16 GB Machines (`batch/+batch_sim/WorkerPool.m`, `batch/+batch_sim/Config.m`):**
-   - Live 3-worker `CRG Balkans` (`_p3_mc8`) peaked at `9.12 GB` MATLAB + `1.36 GB` `matlab_sim_host` (`0.57 GB` free RAM) because 4 MATLABs (1 coordinator + 3 workers) loaded `sm_car.slx` concurrently (`2 s` stagger).
-   - Serialize `loadSmCarQuiet()` across workers with a `.queue/load_gate.lock` (matching v1's serialized load peak) so only one worker hits the ~3 GB model-load spike at a time.
-   - Free ~2.0–2.5 GB coordinator RAM before spawning workers (close `sm_car` and clear heavy `IDatabase`/`MDatabase`/`DDatabase`/`Scene` after writing `batch_jobs.mat`, or have the coordinator run as Worker 1 and spawn `nWorkers - 1` children).
-   - Tighten `Config.defaultWorkers()` to account for coordinator + OS headroom on 16 GB machines.
-5. **Test `-nojvm` on Headless Rapid Workers (`batch/+batch_sim/WorkerPool.m`):**
-   - Verify whether R2026b `sim('sm_car', 'SimulationMode', 'rapid', ...)` works cleanly when worker processes launch with `-nojvm` (`WorkerPool` already has a pure-MATLAB `mkdir` fallback for `atomicClaim` and uses `.NET` `TerminateProcess` on Windows); if supported, enable `-nojvm` on workers to save another ~300–500 MB RAM per worker.
-6. **Verify `minWheelFz` & `maxTireUsage` KPIs (`batch/+batch_sim/Outputs.m`):**
-   - In `_p3_mc8` `metrics.csv`, `minWheelFz` reported `0.001` across all 8 runs (check whether `t >= 0.2 s` settling is too short or `MFMbody` `Fz` has a floor/sign convention) and `maxTireUsage` reported `67–73` (percentage vs `0–1` ratio). Verify/normalize both before ML dataset generation.
-7. **Add Regression Unit Tests (`batch/run_tests.m`):**
-   - Add tests covering multi-pass `--resume` in `metrics` mode (empty/`<missing>` `matFile` cells in `manifest.csv`), stale `progress.json` deletion before run start, and the expanded `Engine.targetKeyHash` fingerprint.
+   - Keep `ode23t` (`variable step`) as the default; evaluate implicit `ode14x` or smaller fixed steps (`<= 0.5–1 ms`) on both `WOT Braking` and `CRG Balkans` (`MFMbody`) before exposing `"solver": "fixed"`.
+3. **Call Solver Patches in Parallel Workers (`batch/+batch_sim/WorkerPool.m`) — DONE:**
+   - Added `try limitDerivativePerturbations(); catch, end` and `try daesscSetMultibody(); catch, end` inside `WorkerPool.bootstrapWorker`.
+4. **RAM & Swap Fix on 16 GB Machines (`batch/+batch_sim/WorkerPool.m`, `batch/+batch_sim/Config.m`) — DONE:**
+   - Serialized `loadSmCarQuiet()` across workers via `.queue/load_gate.lock`, trimmed coordinator RAM before spawning (`close_system('sm_car', 0)` + headless DB cleanup), and tightened `Config.defaultWorkers()` (`floor((ramGB - 6.0) / 3.5)`, defaulting to `2` safe workers on 16 GB with `--workers 3` still opt-in).
+5. **Test & Enable `-nojvm` on Headless Rapid Workers (`batch/+batch_sim/WorkerPool.m`) — DONE:**
+   - Verified bit-identical R2026b Rapid Accelerator execution under `-nojvm` (`WOT Braking` probe + 3-worker `CRG Balkans` matching JVM to 15 digits); enabled `-nojvm` for Windows workers (with `.NET` `TerminateProcess` exit guard and `usejava('jvm')`-guarded `atomicClaim`).
+6. **Verify `minWheelFz` & `maxTireUsage` KPIs (`batch/+batch_sim/Outputs.m`) — DONE:**
+   - Audited `CRG Balkans` `OutBus` timeseries: `minWheelFz = 0.001 N` is real inside-wheel lift hitting `MFMbody`'s `1e-3 N` vertical-load floor (`WhlR1` stayed `>= 93.7 N`; `WOT Braking` reported `613.7–742.9 N`), and `maxTireUsage` (`64.8–73.4`) is native `PostBus.TireUsage_Comb.*` percentage (`%`). Documented both in `Outputs.m` and `batch/README.md`.
+7. **Add Regression Unit Tests (`batch/run_tests.m`) — DONE:**
+   - Added unit tests covering multi-pass `--resume` in `metrics` mode (empty/`<missing>` `matFile` cells), `WorkerPool.prepareRunWorkDir` stale `progress.json` cleanup, expanded `Engine.targetKeyHash`/`fingerprintFiles`, `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
 
 #### Recommended Phase 3 Execution Order
 1. **`batch/+batch_sim/MonteCarlo.m`** (~200 LOC, register in `SSVT_FSAE.prj`) — Constrained Maximin LHS generator (`MonteCarlo.generate(maneuver, varargin)`) sampling across all 3 runtime parameter groups (chassis/aero, suspension/alignment, tire/env/driver) using `Params.specs()` bounds, outputting a v2 JSON config + ML-ready `design.csv`.

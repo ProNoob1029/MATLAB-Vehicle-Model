@@ -22,7 +22,7 @@ classdef Engine
                 if cfg.workers <= 1 || isscalar(compiledIdx)
                     records = batch_sim.Engine.runCompiledSerial(cfg, compiledIdx, targetDirs, records, monitor);
                 else
-                    records = batch_sim.WorkerPool.runParallel(cfg, compiledIdx, targetDirs, records, monitor);
+                    records = batch_sim.WorkerPool.runParallel(cfg, compiledIdx, targetDirs, records, monitor, isempty(normalIdx));
                 end
             end
 
@@ -34,13 +34,7 @@ classdef Engine
         function hash = targetKeyHash(maneuver, stParams)
             %TARGETKEYHASH Compute deterministic 12-hex-char structural cache key.
             rootDir = batch_sim.Config.projectRoot();
-            fpFiles = { ...
-                fullfile(rootDir, 'sm_car.slx'), ...
-                fullfile(rootDir, 'Libraries', 'Vehicle', 'Utilities', 'Body_Utilities.slx'), ...
-                fullfile(rootDir, 'Libraries', 'Vehicle', 'Tire', 'MFMbody', 'MFMbody', 'Tire_MFMbody.slx'), ...
-                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Brakes.xlsx'), ...
-                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Chassis.xlsx'), ...
-                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Powertrain.xlsx')};
+            fpFiles = batch_sim.Engine.fingerprintFiles(rootDir);
 
             md = java.security.MessageDigest.getInstance('SHA-256');
             ccName = 'default';
@@ -51,15 +45,22 @@ classdef Engine
                 end
             catch
             end
-            header = sprintf('v2_bp2|%s|dF=%.6g|dR=%.6g|%s|%s|', ...
+            header = sprintf('v2_bp3|%s|dF=%.6g|dR=%.6g|%s|%s|', ...
                 lower(strtrim(char(maneuver))), ...
                 double(stParams.damperScale_F), double(stParams.damperScale_R), ...
                 version('-release'), ccName);
             md.update(uint8(header));
 
+            rootPrefix = [rootDir filesep];
             for i = 1:numel(fpFiles)
-                if isfile(fpFiles{i})
-                    fid = fopen(fpFiles{i}, 'r');
+                fp = fpFiles{i};
+                if isfile(fp)
+                    rel = fp;
+                    if startsWith(rel, rootPrefix)
+                        rel = rel((numel(rootPrefix) + 1):end);
+                    end
+                    md.update(uint8([strrep(rel, '\', '/') '|']));
+                    fid = fopen(fp, 'r');
                     if fid ~= -1
                         md.update(fread(fid, inf, '*uint8'));
                         fclose(fid);
@@ -69,6 +70,39 @@ classdef Engine
             digest = typecast(md.digest(), 'uint8');
             hexStr = lower(reshape(dec2hex(digest, 2).', 1, []));
             hash = hexStr(1:12);
+        end
+
+        function files = fingerprintFiles(rootDir)
+            %FINGERPRINTFILES Return sorted list of structural model, tire, and event files.
+            if nargin < 1 || isempty(rootDir)
+                rootDir = batch_sim.Config.projectRoot();
+            end
+            fixed = { ...
+                fullfile(rootDir, 'sm_car.slx'); ...
+                fullfile(rootDir, 'Libraries', 'Vehicle', 'Utilities', 'Body_Utilities.slx'); ...
+                fullfile(rootDir, 'Libraries', 'Vehicle', 'Tire', 'MFMbody', 'MFMbody', 'Tire_MFMbody.slx'); ...
+                fullfile(rootDir, 'Libraries', 'Vehicle', 'Linkage', 'DW Pushrod', 'DWPUSH.slx'); ...
+                fullfile(rootDir, 'Libraries', 'Vehicle', 'Dampers', 'Damper', 'Damper_Nonlinear.slx'); ...
+                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Brakes.xlsx'); ...
+                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Chassis.xlsx'); ...
+                fullfile(rootDir, 'Scripts_Data', 'Data_Vehicle', 'sm_car_ARTTU_Powertrain.xlsx')};
+
+            globs = { ...
+                fullfile(rootDir, 'Libraries', 'Vehicle', 'Tire', 'Data_TIR', '*.tir'); ...
+                fullfile(rootDir, 'Scripts_Data', 'Configure_Event', '*.m'); ...
+                fullfile(rootDir, 'Libraries', 'Event', '*.m'); ...
+                fullfile(rootDir, 'Libraries', 'Event', 'Scene', '**', '*.m')};
+
+            dyn = {};
+            for g = 1:numel(globs)
+                dd = dir(globs{g});
+                for k = 1:numel(dd)
+                    if ~dd(k).isdir
+                        dyn{end+1, 1} = fullfile(dd(k).folder, dd(k).name); %#ok<AGROW>
+                    end
+                end
+            end
+            files = unique([fixed; sort(dyn)], 'stable');
         end
 
         function rec = executeCompiledRun(runSpec, targetDir, targetMeta, cfg, runWorkDir)
@@ -180,44 +214,9 @@ classdef Engine
             cWarn = batch_sim.Engine.quietSimWarnings(); %#ok<NASGU>
             load_system('sm_car');
         end
-    end
-
-    methods (Static, Access = private)
-        function rec = captureRunResult(simOut, runSpec, cfg, runWorkDir, stopT, wallS)
-            meta = struct( ...
-                'stopTime',        stopT, ...
-                'stopNowDetected', batch_sim.Monitor.hasStopNow(runWorkDir), ...
-                'stopLapDetected', batch_sim.Monitor.hasStopLap(runWorkDir));
-            [kpi, matFile, matBytes] = batch_sim.Outputs.processRunOutput(simOut, runSpec, cfg, meta);
-            rec           = batch_sim.Engine.newRecord(runSpec, 'OK');
-            rec.metrics   = kpi;
-            rec.matFile   = matFile;
-            rec.matBytes  = matBytes;
-            rec.wallTimeS = wallS;
-        end
-
-        function rec = captureRunError(runSpec, ME, wallS)
-            rec = batch_sim.Engine.newRecord(runSpec, 'ERROR', ME.message, ...
-                getReport(ME, 'extended', 'hyperlinks', 'off'));
-            rec.wallTimeS = wallS;
-        end
-
-        function cWarn = quietSimWarnings()
-            %QUIETSIMWARNINGS Suppress benign Simulink/MFEval chatter; keeps "Unable to tune" enabled.
-            wIds = { ...
-                'Simulink:Commands:SetParamLinkChangeWarn', ...
-                'Simulink:Blocks:ParamOverrideInsideLibLink', ...
-                'Simulink:Engine:OutputNotConnected', ...
-                'Simulink:blocks:TDelayTimeTooSmall', ...
-                'Simulink:SL_DataStoreNotRead', ...
-                'MATLAB:strrep:InvalidInputType', ...
-                'Simulink:Commands:FindSystemInvalidParamValue', ...
-                'mfeval:eval:OutOfBounds'};
-            prev  = cellfun(@(id) warning('off', id), wIds, 'UniformOutput', false);
-            cWarn = onCleanup(@() cellfun(@warning, prev));
-        end
 
         function records = loadResumedRecords(cfg, records, monitor)
+            %LOADRESUMEDRECORDS Restore previously completed OK runs from manifest.csv/metrics.csv.
             for fl = {'stop_now.flag', 'stop_lap.flag'}
                 fp = fullfile(cfg.outputDir, fl{1});
                 if isfile(fp)
@@ -285,6 +284,42 @@ classdef Engine
                 monitor.log('[resume] Restored %d/%d previously completed run(s); %d remaining.', ...
                     nResumed, numel(records), numel(records) - nResumed);
             end
+        end
+    end
+
+    methods (Static, Access = private)
+        function rec = captureRunResult(simOut, runSpec, cfg, runWorkDir, stopT, wallS)
+            meta = struct( ...
+                'stopTime',        stopT, ...
+                'stopNowDetected', batch_sim.Monitor.hasStopNow(runWorkDir), ...
+                'stopLapDetected', batch_sim.Monitor.hasStopLap(runWorkDir));
+            [kpi, matFile, matBytes] = batch_sim.Outputs.processRunOutput(simOut, runSpec, cfg, meta);
+            rec           = batch_sim.Engine.newRecord(runSpec, 'OK');
+            rec.metrics   = kpi;
+            rec.matFile   = matFile;
+            rec.matBytes  = matBytes;
+            rec.wallTimeS = wallS;
+        end
+
+        function rec = captureRunError(runSpec, ME, wallS)
+            rec = batch_sim.Engine.newRecord(runSpec, 'ERROR', ME.message, ...
+                getReport(ME, 'extended', 'hyperlinks', 'off'));
+            rec.wallTimeS = wallS;
+        end
+
+        function cWarn = quietSimWarnings()
+            %QUIETSIMWARNINGS Suppress benign Simulink/MFEval chatter; keeps "Unable to tune" enabled.
+            wIds = { ...
+                'Simulink:Commands:SetParamLinkChangeWarn', ...
+                'Simulink:Blocks:ParamOverrideInsideLibLink', ...
+                'Simulink:Engine:OutputNotConnected', ...
+                'Simulink:blocks:TDelayTimeTooSmall', ...
+                'Simulink:SL_DataStoreNotRead', ...
+                'MATLAB:strrep:InvalidInputType', ...
+                'Simulink:Commands:FindSystemInvalidParamValue', ...
+                'mfeval:eval:OutOfBounds'};
+            prev  = cellfun(@(id) warning('off', id), wIds, 'UniformOutput', false);
+            cWarn = onCleanup(@() cellfun(@warning, prev));
         end
 
         function targetDirs = prepareTargets(cfg, compiledIdx, monitor)
@@ -410,9 +445,7 @@ classdef Engine
                 targetDir  = targetDirs{idx};
                 tMeta      = load(fullfile(targetDir, 'target_meta.mat'));
                 stopT      = batch_sim.Engine.resolveStopTime(runSpec, tMeta.nativeStopTime);
-                runWorkDir = fullfile(cfg.outputDir, sprintf('.run_%03d', idx));
-                if ~isfolder(runWorkDir), mkdir(runWorkDir); end
-                batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
+                runWorkDir = batch_sim.WorkerPool.prepareRunWorkDir(fullfile(cfg.outputDir, sprintf('.run_%03d', idx)));
 
                 cTmr = batch_sim.Engine.startProgressTimer(monitor, 1, runSpec, runWorkDir, stopT); %#ok<NASGU>
                 rec  = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
@@ -441,9 +474,7 @@ classdef Engine
                 end
 
                 runSpec    = cfg.runs(idx);
-                runWorkDir = fullfile(cfg.outputDir, sprintf('.run_%03d', idx));
-                if ~isfolder(runWorkDir), mkdir(runWorkDir); end
-                batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
+                runWorkDir = batch_sim.WorkerPool.prepareRunWorkDir(fullfile(cfg.outputDir, sprintf('.run_%03d', idx)));
 
                 t0 = tic;
                 try

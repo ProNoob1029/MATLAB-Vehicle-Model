@@ -168,6 +168,7 @@ classdef Outputs
                 end
             end
 
+            % Minimum wheel vertical load Fz (N) for t >= 0.2 s (0.001 N indicates MFMbody wheel-lift floor)
             minFz = inf;
             for wName = {'WhlL1', 'WhlR1', 'WhlL2', 'WhlR2'}
                 [tFz, fz] = batch_sim.Outputs.readTs(bus, {['VehBus.Chassis.' wName{1} '.Fz']});
@@ -182,6 +183,7 @@ classdef Outputs
                 kpi.minWheelFz = minFz;
             end
 
+            % Peak combined tire utilization (%) in native PostBus.TireUsage_Comb scale (0-100+%)
             maxTu = -inf;
             for tuName = {'FL_Fcomb_', 'FR_Fcomb_', 'RL_Fcomb_', 'RR_Fcomb_'}
                 [~, tu] = batch_sim.Outputs.readTs(bus, {['PostBus.TireUsage_Comb.' tuName{1}]});

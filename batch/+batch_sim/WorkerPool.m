@@ -3,8 +3,9 @@ classdef WorkerPool
 %   queue, stall/timeout watchdog, and R2026b headless TerminateProcess guard.
 
     methods (Static)
-        function records = runParallel(cfg, compiledIdx, targetDirs, records, monitor)
+        function records = runParallel(cfg, compiledIdx, targetDirs, records, monitor, trimCoordinator)
             %RUNPARALLEL Dispatch compiled runs across bounded headless MATLAB workers.
+            if nargin < 6, trimCoordinator = true; end
             queueDir = fullfile(cfg.outputDir, '.queue');
             if ~isfolder(queueDir), mkdir(queueDir); end
             cCleanQ = onCleanup(@() batch_sim.WorkerPool.safeRmdir(queueDir));
@@ -13,6 +14,7 @@ classdef WorkerPool
             workerVars = batch_sim.WorkerPool.captureWorkerWorkspace();
             save(fullfile(queueDir, 'batch_jobs.mat'), ...
                 'cfg', 'compiledIdx', 'targetDirs', 'workerPath', 'workerVars');
+            batch_sim.WorkerPool.trimCoordinatorMemory(trimCoordinator);
 
             nWorkers = min(cfg.workers, numel(compiledIdx));
             monitor.log('[parallel] Spawning %d headless worker process(es) for %d compiled run(s)...', ...
@@ -153,7 +155,7 @@ classdef WorkerPool
                 compiledIdx = qData.compiledIdx;
                 targetDirs  = qData.targetDirs;
 
-                batch_sim.WorkerPool.bootstrapWorker(qData);
+                batch_sim.WorkerPool.bootstrapWorker(qData, queueDir);
 
                 activeFile = fullfile(queueDir, sprintf('active_W%d.json', workerId));
                 cClean     = onCleanup(@() batch_sim.WorkerPool.safeDelete(activeFile));
@@ -167,9 +169,7 @@ classdef WorkerPool
 
                     runSpec    = cfg.runs(idx);
                     targetDir  = targetDirs{idx};
-                    runWorkDir = fullfile(cfg.outputDir, sprintf('.run_%03d', idx));
-                    if ~isfolder(runWorkDir), mkdir(runWorkDir); end
-                    batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
+                    runWorkDir = batch_sim.WorkerPool.prepareRunWorkDir(fullfile(cfg.outputDir, sprintf('.run_%03d', idx)));
 
                     tMeta = load(fullfile(targetDir, 'target_meta.mat'));
                     stopT = batch_sim.Engine.resolveStopTime(runSpec, tMeta.nativeStopTime);
@@ -256,6 +256,12 @@ classdef WorkerPool
             end
         end
 
+        function runWorkDir = prepareRunWorkDir(runWorkDir)
+            %PREPARERUNWORKDIR Ensure run working dir exists and has no stale progress.json.
+            if ~isfolder(runWorkDir), mkdir(runWorkDir); end
+            batch_sim.WorkerPool.safeDelete(fullfile(runWorkDir, 'progress.json'));
+        end
+
         function safeDelete(p)
             if isfile(p), try delete(p); catch, end; end
         end
@@ -291,7 +297,7 @@ classdef WorkerPool
             end
         end
 
-        function bootstrapWorker(qData)
+        function bootstrapWorker(qData, queueDir)
             if isfield(qData, 'workerPath') && ~isempty(qData.workerPath)
                 path(qData.workerPath);
             end
@@ -302,7 +308,49 @@ classdef WorkerPool
                 end
             end
             batch_sim.Config.ensureProjectLoaded();
+            try limitDerivativePerturbations(); catch, end
+            try daesscSetMultibody(); catch, end
+
+            cGate = batch_sim.WorkerPool.acquireLoadGate(queueDir); %#ok<NASGU>
             batch_sim.Engine.loadSmCarQuiet();
+            clear cGate;
+        end
+
+        function trimCoordinatorMemory(trimWorkspace)
+            try
+                if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
+            catch
+            end
+            if trimWorkspace && (batchStartupOptionUsed || strcmp(getenv('SM_CAR_HEADLESS'), '1'))
+                try
+                    evalin('base', 'clear IDatabase MDatabase DDatabase CDatabase Scene');
+                catch
+                end
+            end
+            try
+                if usejava('jvm'), java.lang.System.gc(); end
+            catch
+            end
+        end
+
+        function cGate = acquireLoadGate(queueDir)
+            lockDir = fullfile(queueDir, 'load_gate.lock');
+            tWait = tic;
+            while toc(tWait) < 240
+                if batch_sim.WorkerPool.atomicClaim(lockDir)
+                    cGate = onCleanup(@() batch_sim.WorkerPool.safeRmdir(lockDir));
+                    return;
+                end
+                if isfolder(lockDir)
+                    d = dir(lockDir);
+                    if ~isempty(d) && seconds(datetime('now') - datetime(d(1).datenum, 'ConvertFrom', 'datenum')) > 180
+                        batch_sim.WorkerPool.safeRmdir(lockDir);
+                        continue;
+                    end
+                end
+                pause(0.5);
+            end
+            cGate = onCleanup(@() []);
         end
 
         function wv = captureWorkerWorkspace()
@@ -328,7 +376,7 @@ classdef WorkerPool
 
                 psi = System.Diagnostics.ProcessStartInfo();
                 psi.FileName         = fullfile(matlabroot, 'bin', 'matlab.exe');
-                psi.Arguments        = sprintf('-batch "%s" -logfile "%s"', cmdStr, logFile);
+                psi.Arguments        = sprintf('-nojvm -batch "%s" -logfile "%s"', cmdStr, logFile);
                 psi.WorkingDirectory = rootDir;
                 psi.UseShellExecute  = false;
                 psi.CreateNoWindow   = true;
@@ -375,9 +423,9 @@ classdef WorkerPool
         end
 
         function ok = atomicClaim(claimDir)
-            try
+            if usejava('jvm')
                 ok = logical(java.io.File(claimDir).mkdir());
-            catch
+            else
                 [~, ~, msgId] = mkdir(claimDir);
                 ok = ~strcmp(msgId, 'MATLAB:MKDIR:DirectoryExists');
             end

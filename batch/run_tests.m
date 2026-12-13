@@ -50,9 +50,10 @@ function ok = run_tests()
         test_monitor(tmpDir, cfg2);
         fprintf('[PASS] batch_sim.Monitor\n');
 
-        % 7. Engine targetKeyHash
-        test_engine_hash();
-        fprintf('[PASS] batch_sim.Engine\n');
+        % 7. Engine targetKeyHash, multi-pass metrics resume & stale progress cleanup
+        test_engine_hash(rootDir);
+        test_resume_and_workdir(tmpDir, cfg2);
+        fprintf('[PASS] batch_sim.Engine & WorkerPool regressions\n');
 
         % 8. MonteCarlo
         test_montecarlo(tmpDir);
@@ -235,7 +236,15 @@ function test_monitor(tmpDir, cfg2)
     assert(contains(logTxt, '| -- |') && ~contains(logTxt, '10000m'), 'Sentinel formatting failed in batch.log');
 end
 
-function test_engine_hash()
+function test_engine_hash(rootDir)
+    files = batch_sim.Engine.fingerprintFiles(rootDir);
+    assert(any(endsWith(files, 'sm_car.slx')), 'Fingerprint missing sm_car.slx');
+    assert(any(endsWith(files, 'DWPUSH.slx')), 'Fingerprint missing DWPUSH.slx');
+    assert(any(endsWith(files, 'Damper_Nonlinear.slx')), 'Fingerprint missing Damper_Nonlinear.slx');
+    assert(any(endsWith(files, '.tir')), 'Fingerprint missing .tir tire files');
+    assert(any(endsWith(files, 'sm_car_config_maneuver.m')), 'Fingerprint missing Configure_Event scripts');
+    assert(any(endsWith(files, 'sm_car_gen_driver_database.m')), 'Fingerprint missing Libraries/Event scripts');
+
     st1 = struct('damperScale_F', 1, 'damperScale_R', 1);
     st2 = struct('damperScale_F', 1.2, 'damperScale_R', 1);
     hVar1 = batch_sim.Engine.targetKeyHash('WOT Braking', st1);
@@ -243,6 +252,47 @@ function test_engine_hash()
     hDmp  = batch_sim.Engine.targetKeyHash('WOT Braking', st2);
     assert(strcmp(hVar1, hVar2) && numel(hVar1) == 12, 'targetKeyHash determinism failed');
     assert(~strcmp(hVar1, hDmp), 'targetKeyHash must distinguish damperScale');
+end
+
+function test_resume_and_workdir(tmpDir, cfg2)
+    % Stale progress.json must be cleared by prepareRunWorkDir
+    rw = fullfile(tmpDir, 'stale_run');
+    mkdir(rw);
+    pFile = fullfile(rw, 'progress.json');
+    fid = fopen(pFile, 'w'); fprintf(fid, '{"t":3.0,"dist":20,"nLap":1}\n'); fclose(fid);
+    assert(isfile(pFile), 'Failed to seed stale progress.json');
+    batch_sim.WorkerPool.prepareRunWorkDir(rw);
+    assert(~isfile(pFile), 'prepareRunWorkDir did not remove stale progress.json');
+
+    % Multi-pass resume in metrics mode (empty / <missing> matFile cells in manifest.csv)
+    resDir = fullfile(tmpDir, 'resume_metrics');
+    cfgR   = batch_sim.Config.load(cfg2, 'outputDir', resDir, 'outputMode', 'metrics', 'resume', true);
+    mon1   = batch_sim.Monitor(cfgR);
+    cMon1  = onCleanup(@() mon1.close());
+    recs   = arrayfun(@(r) batch_sim.Engine.newRecord(r, 'PENDING'), cfgR.runs(:));
+    recs(1).status = 'OK'; recs(1).wallTimeS = 12.5; recs(1).metrics.endTime = 10; recs(1).metrics.stopReason = 'stopTime';
+    recs(2).status = 'TIMEOUT'; recs(2).metrics.stopReason = 'timeout';
+    mon1.updateManifest(recs);
+    mon1.updateMetrics(recs, cfgR.runs);
+    clear cMon1;
+
+    % Pass 1 resume
+    mon2  = batch_sim.Monitor(cfgR);
+    cMon2 = onCleanup(@() mon2.close());
+    r1    = batch_sim.Engine.loadResumedRecords(cfgR, arrayfun(@(r) batch_sim.Engine.newRecord(r, 'PENDING'), cfgR.runs(:)), mon2);
+    assert(strcmp(r1(1).status, 'OK') && strcmp(r1(2).status, 'PENDING'), 'Resume pass 1 mismatch');
+    r1(2).status = 'OK'; r1(2).wallTimeS = 14.0; r1(2).metrics.endTime = 10; r1(2).metrics.stopReason = 'stopTime';
+    mon2.updateManifest(r1);
+    mon2.updateMetrics(r1, cfgR.runs);
+    clear cMon2;
+
+    % Pass 2 resume (verifies empty/<missing> matFile does not crash char conversion)
+    mon3  = batch_sim.Monitor(cfgR);
+    cMon3 = onCleanup(@() mon3.close());
+    r2    = batch_sim.Engine.loadResumedRecords(cfgR, arrayfun(@(r) batch_sim.Engine.newRecord(r, 'PENDING'), cfgR.runs(:)), mon3);
+    assert(strcmp(r2(1).status, 'OK') && strcmp(r2(2).status, 'OK') && strcmp(r2(3).status, 'PENDING'), ...
+        'Resume pass 2 mismatch');
+    clear cMon3;
 end
 
 function test_montecarlo(tmpDir)

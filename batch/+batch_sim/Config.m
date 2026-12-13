@@ -304,7 +304,7 @@ classdef Config
         end
 
         function n = defaultWorkers()
-            %DEFAULTWORKERS Return core- and RAM-bounded worker count (leaves 1 core & ~4 GB for OS).
+            %DEFAULTWORKERS Return core- and RAM-bounded worker count (leaves 1 core & OS/coordinator headroom).
             nCores = 1;
             try
                 nCores = max(1, feature('numcores') - 1);
@@ -322,7 +322,8 @@ classdef Config
                 end
                 if isfinite(ramBytes) && ramBytes > 0
                     ramGB = ramBytes / (1024^3);
-                    nRam  = max(1, floor((ramGB - 4.0) / 2.5));
+                    % Reserve ~6 GB for OS + coordinator MATLAB, ~3.5 GB per worker + sim host
+                    nRam  = max(1, floor((ramGB - 6.0) / 3.5));
                 end
             catch
             end
