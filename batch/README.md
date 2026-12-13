@@ -112,8 +112,8 @@ Measured on `DESKTOP-DRAGOS` (4c/4t i3-8100, 16 GB RAM, MATLAB R2026b + MSVC 202
 
 | Metric | v1 (`legacy/batch-v1`) | v2 (`batch-v2`) | Notes |
 |---|---:|---:|---|
-| Runtime / CLI / UI / Docs LOC | ~10,250 LOC + 2 `.docx` | ~4,630 LOC (Markdown docs) | **~55% smaller** (+957 LOC new `apply_model_patches` + `run_tests` tooling) |
-| Core MATLAB Files | 18 files (~8,010 LOC) | 8 files (3,325 LOC) | Eliminated RTP/XML parsing, `WorkerCache`, `ResourceGate`, `.tir` cloning |
+| Runtime / CLI / UI / Docs LOC | ~10,250 LOC + 2 `.docx` | 4,755 LOC (Markdown docs) | **~54% smaller** (+1,008 LOC new `apply_model_patches` + `run_tests` tooling) |
+| Core MATLAB Files | 18 files (~8,010 LOC) | 8 files (3,490 LOC) | Eliminated RTP/XML parsing, `WorkerCache`, `ResourceGate`, `.tir` cloning |
 | Cold Rebuilds on Setup/Alignment/`mu` Sweeps | ~21 min per structural change | **0 rebuilds** (1 cached target) | All 25 setup/alignment/`MFMbody` friction/env params tune natively via `bp_*` |
 | `WOT Braking` (`6 s`) Parity vs. Normal | Reference (`15.89417 m/s`) | `15.8937–15.8941 m/s` (`< 0.003%`) | `-nojvm` Rapid worker matches JVM bit-for-bit to 15 digits |
 | `CRG Balkans` (`4 s`, 3w Rapid, `MFMbody`) | Required `.tir` clones + `logsout` | `8/8 OK` MC LHS, unified `OutBus` | Filtered SDI `.mat`: `0.125 MB` (vs `1.29 MB` unfiltered); `metrics` mode: `0` `.mat` |
