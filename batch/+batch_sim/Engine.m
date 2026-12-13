@@ -514,7 +514,7 @@ classdef Engine
             origFgc  = Simulink.fileGenControl('getConfig');
             wsSnap   = batch_sim.Engine.snapshotBaseVars();
             wsSnap.Vehicle = baseVehicle;
-            cRestore = onCleanup(@() batch_sim.Engine.restoreBuildEnv(origDir, origFgc, wsSnap));
+            cRestore = onCleanup(@() batch_sim.Engine.restoreModelEnv(origDir, wsSnap, origFgc));
 
             Simulink.fileGenControl('set', 'CacheFolder', buildDir, ...
                 'CodeGenFolder', buildDir, 'createDir', true);
@@ -603,7 +603,7 @@ classdef Engine
             wsSnap.Vehicle = baseVehicle;
             preSdiIds     = batch_sim.Engine.safeSdiRunIds();
             origDir       = pwd;
-            cRest         = onCleanup(@() batch_sim.Engine.restoreNormalEnv(origDir, wsSnap));
+            cRest         = onCleanup(@() batch_sim.Engine.restoreModelEnv(origDir, wsSnap));
             lastManeuver  = '';
             dirtyFromHook = false;
             nativeStop    = 40.0;
@@ -713,28 +713,21 @@ classdef Engine
             end
         end
 
-        function restoreBuildEnv(origDir, origFgc, wsSnap)
+        function restoreModelEnv(origDir, wsSnap, origFgc)
+            try cd(origDir); catch, end
             try
                 if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
             catch
             end
             batch_sim.Engine.restoreBaseVars(wsSnap);
-            try cd(origDir); catch, end
-            try Simulink.fileGenControl('setConfig', 'config', origFgc); catch, end
+            if nargin >= 3 && ~isempty(origFgc)
+                try Simulink.fileGenControl('setConfig', 'config', origFgc); catch, end
+            end
         end
 
         function restoreRunEnv(origDir, origFgc)
             try cd(origDir); catch, end
             try Simulink.fileGenControl('setConfig', 'config', origFgc); catch, end
-        end
-
-        function restoreNormalEnv(origDir, wsSnap)
-            try cd(origDir); catch, end
-            try
-                if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
-            catch
-            end
-            batch_sim.Engine.restoreBaseVars(wsSnap);
         end
 
         function stopTimer(tmr)

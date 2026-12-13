@@ -6,7 +6,7 @@ function res = sm_car_batch(input, varargin)
 %   res = sm_car_batch(runTable)
 %   res = sm_car_batch(..., 'workers', 3, 'mode', 'compiled', 'outputMode', 'metrics')
 %
-%   See also batch_sim.Config, batch_sim.Params, batch_sim.Engine, batch_sim.Monitor.
+%   See also batch_sim.Config, batch_sim.Params, batch_sim.Engine, batch_sim.Monitor, batch_sim.MonteCarlo.
 
     tBatch   = tic;
     batchDir = fileparts(mfilename('fullpath'));

@@ -6,12 +6,13 @@ function ok = run_tests()
 %   Verifies:
 %     1. checkcode 0 warnings across all batch/*.m and batch/+batch_sim/*.m
 %     2. apply_model_patches(verifyOnly=true) 10/10 PASS
-%     3. batch_sim.Config (schema, sweeps, table, JSON roundtrip, solver/resume/timeouts, RAM workers)
-%     4. batch_sim.Params (validation, bounds, dynamic active-variant bindToModel)
-%     5. batch_sim.Outputs (17 KPIs incl. FSAE metrics, lapTime guard, signal filter, MAT/CSV/ZIP)
+%     3. batch_sim.Config (schema, sweeps, table, JSON roundtrip, resume/timeouts, RAM workers)
+%     4. batch_sim.Params & all 10 sm_car.slx hyperlink maneuvers (tire class & bp_* bindToModel)
+%     5. batch_sim.Outputs (19 KPIs incl. FSAE metrics, lapTime guard, signal filter, MAT/CSV)
 %     6. batch_sim.Monitor (progress.json ETA & sentinel, stop flags, manifest/metrics/errors)
-%     7. batch_sim.Engine (targetKeyHash determinism/damper/file fingerprinting)
+%     7. batch_sim.Engine & WorkerPool (targetKeyHash, LPT order, multi-pass resume, stale progress)
 %     8. batch_sim.MonteCarlo (constrained Maximin LHS, all 3 groups, design.csv + v2 JSON)
+%     9. Launchers (strict ASCII + CRLF/LF) & ui.html schema/maneuver coverage
 
     batchDir = fileparts(mfilename('fullpath'));
     if isempty(which('batch_sim.Config')), addpath(batchDir); end
@@ -42,7 +43,7 @@ function ok = run_tests()
         test_params_and_hyperlinks();
         fprintf('[PASS] batch_sim.Params & all 10 sm_car.slx hyperlink maneuvers\n');
 
-        % 5. Outputs (all 17 KPIs, lapTime guard, signal filter, sm_car_plot_data, CSV, ZIP)
+        % 5. Outputs (all 19 KPIs, lapTime guard, signal filter, sm_car_plot_data, MAT)
         test_outputs(tmpDir, cfg2);
         fprintf('[PASS] batch_sim.Outputs\n');
 
@@ -140,13 +141,8 @@ function test_params_and_hyperlinks()
         'windForceN', [0; 100; 0], 'damperScale_F', 1.2));
     assert(isequal(size(pOk.muScale), [1 4]) && isequal(size(pOk.windForceN), [1 3]), 'Vector normalization failed');
 
-    bad = false;
-    try batch_sim.Params.validateStruct(struct('unknownField', 1)); catch, bad = true; end
-    assert(bad, 'Unknown param should throw');
-
-    oob = false;
-    try batch_sim.Params.validateStruct(struct('mass', -5)); catch, oob = true; end
-    assert(oob, 'Out-of-bounds param should throw');
+    expectError(@() batch_sim.Params.validateStruct(struct('unknownField', 1)), 'batch_sim:UnknownParam');
+    expectError(@() batch_sim.Params.validateStruct(struct('mass', -5)), 'batch_sim:ParamOutOfBounds');
 
     % Verify all 10 sm_car.slx hyperlink maneuvers configure cleanly with correct tire class & bp_* bindings
     hyperlinks = { ...
@@ -161,14 +157,14 @@ function test_params_and_hyperlinks()
         'FSG',               'MFMbody'; ...
         'Constant Speed',    'MFEval'};
 
-    origVeh = evalin('base', 'Vehicle');
+    wsSnap = snapshot_ws();
     if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
-    cClose = onCleanup(@() restore_model_and_veh(origVeh));
+    cClose = onCleanup(@() restore_model_and_ws(wsSnap));
     batch_sim.Engine.loadSmCarQuiet();
     for k = 1:size(hyperlinks, 1)
         mName  = hyperlinks{k, 1};
         expTir = hyperlinks{k, 2};
-        assignin('base', 'Vehicle', origVeh);
+        assignin('base', 'Vehicle', wsSnap.Vehicle);
         [~, tClass] = batch_sim.Engine.configureManeuver('sm_car', mName);
         Vcur = evalin('base', 'Vehicle');
         assert(strcmp(tClass, expTir) && strcmp(Vcur.Chassis.Tire.class.Value, expTir), ...
@@ -413,12 +409,24 @@ function ds = wrap_outbus(bus)
     ds = ds.addElement(s, 'OutBus');
 end
 
-function restore_model_and_veh(origVeh)
+function snap = snapshot_ws()
+    snap = struct();
+    for vn = {'Vehicle', 'Maneuver', 'Init', 'Driver'}
+        if evalin('base', sprintf('exist(''%s'', ''var'')', vn{1}))
+            snap.(vn{1}) = evalin('base', vn{1});
+        end
+    end
+end
+
+function restore_model_and_ws(snap)
     try
         if bdIsLoaded('sm_car'), close_system('sm_car', 0); end
     catch
     end
-    try assignin('base', 'Vehicle', origVeh); catch, end
+    fns = fieldnames(snap);
+    for k = 1:numel(fns)
+        try assignin('base', fns{k}, snap.(fns{k})); catch, end
+    end
 end
 
 function expectError(fn, errId)

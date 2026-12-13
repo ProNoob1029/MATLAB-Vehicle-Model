@@ -23,7 +23,7 @@ classdef WorkerPool
 
             procs = cell(1, nWorkers);
             for w = 1:nWorkers
-                if w > 1, pause(2.0); end % Stagger JVM/Simulink boot to reduce I/O contention
+                if w > 1, pause(2.0); end % Brief stagger for process startup I/O
                 procs{w} = batch_sim.WorkerPool.spawn(queueDir, w);
             end
 
@@ -98,6 +98,7 @@ classdef WorkerPool
                         try
                             a = jsondecode(fileread(activeFile));
                             batch_sim.WorkerPool.safeDelete(activeFile);
+                            batch_sim.WorkerPool.safeDelete(fullfile(a.runWorkDir, 'progress.json'));
                             wLastRunIdx(w) = 0;
                             if ~doneSet(a.runIndex)
                                 msg = sprintf('Worker W%d terminated unexpectedly.', w);

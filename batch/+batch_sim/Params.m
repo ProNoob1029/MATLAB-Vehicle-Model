@@ -300,9 +300,7 @@ classdef Params
                 muVec = v(1:4);
             end
         end
-    end
 
-    methods (Static, Access = private)
         function tbl = vehFieldMap()
             %VEHFIELDMAP Single source of truth mapping v2 param names to Vehicle struct paths.
             tbl = { ...
@@ -327,7 +325,9 @@ classdef Params
                 'brakeMaxBar_R',   {'Brakes','Axle2','Caliper','pMax','Value'} ...
             };
         end
+    end
 
+    methods (Static, Access = private)
         function bindings = maskBindings(mdl)
             %MASKBINDINGS Active-variant-aware block path -> mask parameter -> bp_* mapping.
             v  = [mdl '/Vehicle/Vehicle'];
@@ -487,8 +487,6 @@ classdef Params
                 [fLap, tLap] = batch_sim.Params.resolveFinalLap(runParams.finalLap);
                 ov.bp_finalLap     = fLap;
                 ov.bp_timeLapFinal = tLap;
-            elseif isfield(baseDefaults, 'bp_finalLap')
-                % Leave target baseline untouched
             end
         end
 

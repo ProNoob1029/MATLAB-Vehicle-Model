@@ -17,8 +17,8 @@ classdef MonteCarlo
             if nargin < 1 || isempty(maneuver)
                 maneuver = 'CRG Balkans';
             end
-            maneuver = strtrim(char(maneuver));
-            opts = batch_sim.MonteCarlo.parseOptions(maneuver, varargin{:});
+            maneuver = batch_sim.Engine.canonicalizeManeuver(maneuver);
+            [opts, cfgArgs] = batch_sim.MonteCarlo.parseOptions(maneuver, varargin{:});
 
             prevRng = rng(opts.seed, 'twister');
             cRng    = onCleanup(@() rng(prevRng));
@@ -30,21 +30,8 @@ classdef MonteCarlo
 
             samples = batch_sim.MonteCarlo.sampleConstrainedLhs(nLhs, base, opts.groups, opts.ranges, specMap);
 
-            % Build run list and design rows
-            cfg = batch_sim.Config.new(maneuver, ...
-                'outputDir',       opts.outputDir, ...
-                'workers',         opts.workers, ...
-                'mode',            opts.mode, ...
-                'rebuild',         opts.rebuild, ...
-                'resume',          opts.resume, ...
-                'outputMode',      opts.outputMode, ...
-                'signals',         opts.signals, ...
-                'zipOutput',       opts.zipOutput, ...
-                'continueOnError', opts.continueOnError, ...
-                'stallTimeoutS',   opts.stallTimeoutS, ...
-                'runTimeoutS',     opts.runTimeoutS, ...
-                'stopTime',        opts.stopTime, ...
-                'params',          opts.defaultParams);
+            % Delegate all v2 config defaults & validation to Config.new
+            cfg = batch_sim.Config.new(maneuver, cfgArgs{:});
 
             rows   = cell(nTotal, 1);
             tagFmt = sprintf('mc%%0%dd_%%s', max(2, numel(num2str(nTotal))));
@@ -84,7 +71,7 @@ classdef MonteCarlo
             cfgSave.outputDir = cfgValid.outputDir;
             batch_sim.Config.save(cfgSave, configPath);
 
-            designTable = batch_sim.MonteCarlo.buildDesignTable(rows);
+            designTable = struct2table([rows{:}], 'AsArray', true);
             writetable(designTable, designPath);
 
             info = struct( ...
@@ -123,24 +110,14 @@ classdef MonteCarlo
             if evalin('base', 'exist(''Vehicle'', ''var'')')
                 try
                     V = evalin('base', 'Vehicle');
-                    base.mass            = double(V.Chassis.Body.m.Value);
-                    base.cgPos           = double(V.Chassis.Body.sCG.Value(:)');
-                    base.copPos          = double(V.Chassis.Aero.sPressureCentre.Value(:)');
-                    base.aeroCL          = double(V.Chassis.Aero.CL.Value);
-                    base.aeroCD          = double(V.Chassis.Aero.CD.Value);
-                    base.airDensity      = double(V.Chassis.Aero.rho_air.Value);
-                    base.springK_F       = double(V.Chassis.Spring.Axle1.K.Value);
-                    base.springK_R       = double(V.Chassis.Spring.Axle2.K.Value);
-                    base.springPreload_F = double(V.Chassis.Spring.Axle1.xPreload.Value);
-                    base.springPreload_R = double(V.Chassis.Spring.Axle2.xPreload.Value);
-                    base.arbK_F          = double(V.Chassis.SuspA1.AntiRollBar.k.Value);
-                    base.arbK_R          = double(V.Chassis.SuspA2.AntiRollBar.k.Value);
-                    base.camber_F        = double(V.Chassis.SuspA1.Linkage.Upright.aCamber.Value);
-                    base.camber_R        = double(V.Chassis.SuspA2.Linkage.Upright.aCamber.Value);
-                    base.toe_F           = double(V.Chassis.SuspA1.Linkage.Upright.aToe.Value);
-                    base.toe_R           = double(V.Chassis.SuspA2.Linkage.Upright.aToe.Value);
-                    base.brakeMaxBar_F   = double(V.Brakes.Axle1.Caliper.pMax.Value);
-                    base.brakeMaxBar_R   = double(V.Brakes.Axle2.Caliper.pMax.Value);
+                    vMap = batch_sim.Params.vehFieldMap();
+                    for k = 1:size(vMap, 1)
+                        fn = vMap{k, 1};
+                        if isfield(base, fn)
+                            val = double(getfield(V, vMap{k, 2}{:}));
+                            base.(fn) = val(:)';
+                        end
+                    end
                 catch
                 end
             end
@@ -148,7 +125,7 @@ classdef MonteCarlo
     end
 
     methods (Static, Access = private)
-        function opts = parseOptions(maneuver, varargin)
+        function [opts, cfgArgs] = parseOptions(maneuver, varargin)
             if isscalar(varargin) && isstruct(varargin{1})
                 s = varargin{1};
                 fns = fieldnames(s);
@@ -169,28 +146,26 @@ classdef MonteCarlo
                 'groups',          {{'chassis', 'suspension', 'env'}}, ...
                 'ranges',          struct(), ...
                 'outPrefix',       '', ...
-                'outputDir',       '', ...
-                'workers',         batch_sim.Config.defaultWorkers(), ...
-                'mode',            'compiled', ...
-                'rebuild',         false, ...
-                'resume',          false, ...
-                'outputMode',      'metrics', ...
-                'signals',         {{}}, ...
-                'zipOutput',       false, ...
-                'continueOnError', true, ...
-                'stallTimeoutS',   300, ...
-                'runTimeoutS',     0, ...
-                'stopTime',        [], ...
-                'finalLap',        [], ...
-                'params',          struct());
+                'finalLap',        []);
+            mcFields = fieldnames(opts);
 
-            allowed = fieldnames(opts);
+            cfgArgs    = {'outputMode', 'metrics'};
+            hasOutDir  = false;
+            defParams  = struct();
             for k = 1:2:numel(varargin)
                 nm = char(varargin{k});
-                if ~any(strcmp(allowed, nm))
-                    error('batch_sim:UnknownOption', 'Unknown MonteCarlo option "%s".', nm);
+                vl = varargin{k+1};
+                if any(strcmp(mcFields, nm))
+                    opts.(nm) = vl;
+                elseif strcmp(nm, 'params')
+                    if isstruct(vl), defParams = vl; end
+                else
+                    if strcmp(nm, 'outputDir') && ~isempty(strtrim(char(string(vl))))
+                        hasOutDir = true;
+                    end
+                    cfgArgs{end+1} = nm; %#ok<AGROW>
+                    cfgArgs{end+1} = vl; %#ok<AGROW>
                 end
-                opts.(nm) = varargin{k+1};
             end
 
             opts.nSamples        = max(1, round(double(opts.nSamples)));
@@ -199,18 +174,18 @@ classdef MonteCarlo
             opts.groups          = batch_sim.MonteCarlo.normalizeGroups(opts.groups);
             if ~isstruct(opts.ranges), opts.ranges = struct(); end
             opts.outPrefix       = strtrim(char(string(opts.outPrefix)));
-            opts.outputDir       = strtrim(char(string(opts.outputDir)));
 
-            opts.defaultParams = opts.params;
-            if ~isstruct(opts.defaultParams), opts.defaultParams = struct(); end
             if ~isempty(opts.finalLap)
-                opts.defaultParams.finalLap = double(opts.finalLap);
+                defParams.finalLap = double(opts.finalLap);
             end
-
-            if isempty(opts.outputDir)
+            if ~isempty(fieldnames(defParams))
+                cfgArgs = [cfgArgs, {'params', defParams}];
+            end
+            if ~hasOutDir
                 ts = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
-                opts.outputDir = fullfile('work', 'runs', sprintf('%s_mc_%s_%dr', ...
+                autoDir = fullfile('work', 'runs', sprintf('%s_mc_%s_%dr', ...
                     ts, batch_sim.Config.slug(maneuver, 'batch'), opts.nSamples));
+                cfgArgs = [cfgArgs, {'outputDir', autoDir}];
             end
         end
 
@@ -542,10 +517,6 @@ classdef MonteCarlo
                 'windAz_deg',        round(m.windAz_deg, 1), ...
                 'estBumpMarginF_mm', round(m.estBumpMarginF_mm, 2), ...
                 'estBumpMarginR_mm', round(m.estBumpMarginR_mm, 2));
-        end
-
-        function tbl = buildDesignTable(rows)
-            tbl = struct2table([rows{:}], 'AsArray', true);
         end
     end
 end
