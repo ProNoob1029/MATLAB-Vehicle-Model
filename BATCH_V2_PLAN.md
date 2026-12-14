@@ -233,6 +233,9 @@ res = sm_car_batch(mc.configPath);
   - Phase 0B showed stock `2 ms` Backward Euler + `ode1` ran `2.8×` faster on an earlier vehicle config, but Phase 2 live testing on `Achilles_DWishbone` showed explicit `ode1` and `ode3` at `2 ms` both hit Simscape Multibody kinematic constraint violations on the stiff pushrod suspension (and upstream `sm_car_config_solver` calls `switchTarget`, re-enabling Mechanics Explorer). Keep `ode23t` (`variable step`) as default; any future opt-in study should evaluate implicit `ode14x` or smaller step sizes (`<= 0.5–1 ms`) with `SimMechanicsOpenEditorOnUpdate = 'off'` on both `WOT Braking` and `CRG Balkans`.
 - **Optional Live Terminal Dashboard (TUI):**
   - Currently `Monitor.m` streams plain timestamped console lines mirrored to `batch.log`. Since active workers already flush `.run_NNN/progress.json` every `0.5 s` alongside `manifest.csv` and `metrics.csv`, an optional ANSI-refreshed TUI status dashboard (worker progress bars, ETA, RAM/CPU, interactive `stop_lap` / `stop_now` controls) can be layered on later without touching the simulation engine if deemed worth the extra LOC.
+- **Adaptive Worker Startup / Init Staggering & Working-Set Trim (TODO for High-Core Machines):**
+  - Measured 3-worker `CRG Balkans End` RAM telemetry showed `MATLAB` + `matlab_sim_host` peak at `8.54 GB` (`13.31 / 15.87 GB` system used) during serialized `load_system` + overlapping `t = 0` OpenCRG init, then drop to just `0.52 GB` combined active working set (`5.81 GB` system used, `10.06 GB` free) once stepping.
+  - On high-core / RAM-tight machines (`N >= 6` workers on 16–32 GB) or `outputMode = "full"` sweeps, gate worker spawn/init until the prior worker crosses `t >= 0.5 s` (or bound simultaneous `t = 0` inits to 2–3 and call Win32 `EmptyWorkingSet` before `sim()`) to prevent startup RAM overlap, `t = 0` OpenCRG init thrashing, and lockstep end-of-wave `.mat` export storms — while skipping extra stagger on short runs (`< 3 min`).
 
 ---
 
@@ -377,6 +380,9 @@ Candidate optional tracks (independent — pick any):
    - Add a separate pre-baked LUT variant leaving stock `FLC_DYC_V3` untouched, wire controller gains via `bp_*` in `Params.m`, and add `Vehicle.Chassis.TireA1/A2` shim if `Torque Vector 4 Motor` is enabled.
 4. **Option D — Repo Merge & Disk Cleanup:**
    - Merge/PR `batch-v2` → `main` (upstream commits `790546d..bf107de` are cleanly isolated ahead of `batch/` commits) and optionally delete superseded `work/targets/9bf60de8f869/`, `work/targets/4ab7ef8d3db9/`, and `work/runs/_p3_*`.
+5. **Option E — TODO: Adaptive Worker Staggering & Working-Set Trim (High-Core / RAM-Tight Scaling):**
+   - Extend `WorkerPool.m` beyond the current `2 s` spawn stagger + `load_gate.lock` (`load_system` only): on high-worker-count (`N >= 6`) or long-run (`outputMode = "full"`) batches, hold the next worker's spawn/init until the prior worker crosses `t >= 0.5 s` (or cap concurrent `t = 0` OpenCRG inits at 2–3 and optionally trim the idle MATLAB working set via Win32 `EmptyWorkingSet` on entering `sim()`).
+   - Benefits: lets high-core machines pack ~1.5–2× more workers per GB of RAM (since active stepping takes only `~150–200 MB/worker` vs `~2.5 GB/worker` during boot), prevents OpenCRG `t = 0` init thrashing, and de-synchronizes end-of-wave `OutBus` `.mat` flush spikes. Keep disabled / minimal for short runs (`< 3 min`).
 
 
 
