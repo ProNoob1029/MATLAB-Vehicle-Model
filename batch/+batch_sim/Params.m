@@ -278,17 +278,31 @@ classdef Params
                     'tWind', num2str(wT, 8));
             end
 
-            % Check block: Final_lap + batchCtrlEnable (restore baseline when finalLap omitted)
+            % Check block: Final_lap + batchCtrlEnable (when batchCtrlEnable=1, BatchControlFcn
+            % enforces exact >= completed laps with t>=5s seam latch while raw Check '>' is silenced).
             chkBlk = [mdl '/Check'];
             if getSimulinkBlockHandle(chkBlk) ~= -1
+                useBc = logical(batchCtrlEnable);
                 if isfield(p, 'finalLap')
                     [fLap, tLap] = batch_sim.Params.resolveFinalLap(p.finalLap);
+                    if useBc, tLap = 1e6; end
                     set_param(chkBlk, 'Final_lap', num2str(fLap), 'Time_Lap_Final', num2str(tLap));
                 elseif isfield(baseline, 'finalLap') && isfield(baseline, 'timeLapFinal')
-                    set_param(chkBlk, 'Final_lap', char(baseline.finalLap), ...
-                        'Time_Lap_Final', char(baseline.timeLapFinal));
+                    baseTLap = str2double(char(baseline.timeLapFinal));
+                    if useBc
+                        if isnan(baseTLap) || baseTLap >= 9999
+                            set_param(chkBlk, 'Final_lap', '9999', 'Time_Lap_Final', '1000000');
+                        else
+                            set_param(chkBlk, 'Final_lap', char(baseline.finalLap), 'Time_Lap_Final', '1000000');
+                        end
+                    else
+                        set_param(chkBlk, 'Final_lap', char(baseline.finalLap), ...
+                            'Time_Lap_Final', char(baseline.timeLapFinal));
+                    end
+                elseif useBc
+                    set_param(chkBlk, 'Time_Lap_Final', '1000000');
                 end
-                set_param(chkBlk, 'batchCtrlEnable', num2str(double(logical(batchCtrlEnable))));
+                set_param(chkBlk, 'batchCtrlEnable', num2str(double(useBc)));
             end
         end
 
@@ -478,7 +492,15 @@ classdef Params
         end
 
         function ov = toBpMap(runParams, baseDefaults, batchCtrlEnable)
-            ov = struct('bp_batchCtrlEnable', double(logical(batchCtrlEnable)));
+            useBc = logical(batchCtrlEnable);
+            ov = struct('bp_batchCtrlEnable', double(useBc));
+            if useBc
+                % Silence raw sm_car/Check '>' (Less Than6) so BatchControlFcn enforces exact >= laps
+                ov.bp_timeLapFinal = 1e6;
+                if isfield(baseDefaults, 'bp_timeLapFinal') && baseDefaults.bp_timeLapFinal >= 9999
+                    ov.bp_finalLap = 9999.0;
+                end
+            end
             if isempty(runParams) || ~isstruct(runParams)
                 return;
             end
@@ -532,7 +554,11 @@ classdef Params
             if isfield(runParams, 'finalLap')
                 [fLap, tLap] = batch_sim.Params.resolveFinalLap(runParams.finalLap);
                 ov.bp_finalLap     = fLap;
-                ov.bp_timeLapFinal = tLap;
+                if useBc
+                    ov.bp_timeLapFinal = 1e6;
+                else
+                    ov.bp_timeLapFinal = tLap;
+                end
             end
         end
 

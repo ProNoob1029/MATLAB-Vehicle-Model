@@ -249,8 +249,9 @@ classdef Outputs
             reachedStopTime = isfinite(targetStop) && isfinite(kpi.endTime) && ...
                 (kpi.endTime >= targetStop - max(0.05, 1e-3 * targetStop));
 
+            hasReqFinalLap = isstruct(runSpec) && isfield(runSpec, 'params') && isfield(runSpec.params, 'finalLap');
             reqFinalLap = 0;
-            if isstruct(runSpec) && isfield(runSpec, 'params') && isfield(runSpec.params, 'finalLap')
+            if hasReqFinalLap
                 reqFinalLap = round(double(runSpec.params.finalLap));
             end
 
@@ -263,7 +264,7 @@ classdef Outputs
             elseif reachedStopTime
                 kpi.stopReason = 'stopTime';
                 kpi.completed  = true;
-            elseif (reqFinalLap > 0 && kpi.nLap >= reqFinalLap) || (reqFinalLap == 0 && kpi.nLap >= 1)
+            elseif (reqFinalLap > 0 && kpi.nLap >= reqFinalLap) || (~hasReqFinalLap && kpi.nLap >= 1)
                 kpi.stopReason = 'finalLap';
                 kpi.completed  = true;
             else

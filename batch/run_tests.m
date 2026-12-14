@@ -231,6 +231,8 @@ function test_params_and_hyperlinks()
     assert(strcmp(Vrest.Chassis.Tire.class.Value, 'MFMbody'), 'applyNormal clobbered Tire.class');
     assert(abs(Mrest.vGain.Value - Mman.vGain.Value) < 1e-9, 'applyNormal leaked vGain across runs');
     assert(strcmp(get_param('sm_car/Check', 'Final_lap'), mb.finalLap), 'applyNormal leaked finalLap across runs');
+    assert(strcmp(get_param('sm_car/Check', 'Time_Lap_Final'), '1000000'), ...
+        'applyNormal did not silence raw Check > lap stop when batchCtrlEnable=1');
     clear cClose;
 end
 
