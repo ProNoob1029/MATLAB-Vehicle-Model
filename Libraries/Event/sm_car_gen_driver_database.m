@@ -406,6 +406,32 @@ for Mi = 1:num_M
     end
 end
 
+% Exceptions - track/circuit maneuvers default to Pure Pursuit (lookahead for tight corners)
+cl_manv_tracks = { ...
+    'CRG_Dej';
+    'CRG_Dej_Wide';
+    'CRG_Hockenheim';
+    'CRG_Kyalami';
+    'CRG_Mallory_Park';
+    'CRG_Nurburgring_N';
+    'CRG_Pikes_Peak';
+    'CRG_Suzuka';
+    'CRG_Teste';
+    'CRG_Germania';
+    'CRG_Germania_F';
+    'CRG_Balkans';
+    'CRG_Balkans_F';
+    'CRG_Balkans_End';
+    'CRG_Balkans_End_F';
+    'Mallory_Park'};
+for Ti = 1:length(cl_manv_tracks)
+    ManvName = cl_manv_tracks{Ti};
+    for Vi = 1:num_V
+        VehName = Vnames{Vi};
+        DDatabase.(ManvName).(VehName).Lateral.class.Value = 'Pure_Pursuit';
+    end
+end
+
 % Exceptions - large vehicles, steering linkage, tight position requirements
 DDatabase.Double_Lane_Change.Sedan_HambaLG.Lateral.NForward.Value      = 3.0;
 DDatabase.Double_Lane_Change.Bus_Makhulu.Lateral.NForward.Value        = 3.0;
