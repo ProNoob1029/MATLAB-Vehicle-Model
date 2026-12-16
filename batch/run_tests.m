@@ -397,6 +397,20 @@ function test_resume_and_workdir(tmpDir, cfg2)
     [stRunHit, capRun] = batch_sim.WorkerPool.isStalled(2.5, 310, 300);
     assert(stRunHit && capRun == 300, 'Mid-run stall threshold mismatch');
 
+    % Bootstrap vs post-job idle watchdog (prevents false-positive kill / orphaned claim after long runs)
+    [hBootOk, capBoot, kBoot] = batch_sim.WorkerPool.isBootstrapOrIdleHung(false, 500, 300, 0);
+    assert(~hBootOk && capBoot == 600 && strcmp(kBoot, 'bootstrap'), 'Initial bootstrap grace mismatch');
+    [hBootHit, capBoot900, kBoot900] = batch_sim.WorkerPool.isBootstrapOrIdleHung(false, 1850, 900, 0);
+    assert(hBootHit && capBoot900 == 1800 && strcmp(kBoot900, 'bootstrap'), 'Bootstrap hang trigger mismatch');
+    [hBootCap, capBootRun, ~] = batch_sim.WorkerPool.isBootstrapOrIdleHung(false, 210, 300, 200);
+    assert(hBootCap && capBootRun == 200, 'Bootstrap runTimeoutS cap mismatch');
+    [hIdleOk, capIdle, kIdle] = batch_sim.WorkerPool.isBootstrapOrIdleHung(true, 1.0, 900, 0);
+    assert(~hIdleOk && capIdle == 120 && strcmp(kIdle, 'idle'), 'Post-job transition must not trip bootstrap hang');
+    [hIdleHit, ~, kIdleHit] = batch_sim.WorkerPool.isBootstrapOrIdleHung(true, 125, 900, 0);
+    assert(hIdleHit && strcmp(kIdleHit, 'idle'), 'True post-job idle hang must trigger');
+    [hOff, capOff, ~] = batch_sim.WorkerPool.isBootstrapOrIdleHung(true, 9999, 0, 0);
+    assert(~hOff && capOff == 0, 'Disabled timeouts must not trigger idle watchdog');
+
     % LPT ordering schedules longest stopTime first
     cfgLpt = batch_sim.Config.new('WOT Braking');
     for stVal = [10, 120, 30, 60]
@@ -484,6 +498,50 @@ function test_resume_and_workdir(tmpDir, cfg2)
     assert(~batch_sim.WorkerPool.atomicClaim(clDir), 'Second atomicClaim on same slot must fail');
     assert(~batch_sim.WorkerPool.atomicClaim(fullfile(tmpDir, 'no_such_parent', 'sub', 'claim_002')), ...
         'atomicClaim in nonexistent parent must return false');
+
+    % Serialized sm_car load + adaptive stagger policy & incremental spawn gate
+    cfgShort = batch_sim.Config.load(batch_sim.Config.addRun(batch_sim.Config.new('WOT Braking', 'stopTime', 6), 's1', struct()));
+    polShort = batch_sim.WorkerPool.computeStaggerPolicy(cfgShort, 3, 1, 16);
+    assert(polShort.serializeLoad && polShort.isShortBatch && polShort.maxConcurrentInit == 3, ...
+        'Short batch should serialize load while skipping extra t>=0.5s stagger');
+    polHiCore = batch_sim.WorkerPool.computeStaggerPolicy(cfgShort, 6, 1, 64);
+    assert(polHiCore.serializeLoad && polHiCore.maxConcurrentInit == 1, ...
+        'High-core N>=6 should cap maxConcurrentInit=1');
+
+    cfgLong = batch_sim.Config.load(batch_sim.Config.addRun(batch_sim.Config.new('CRG Balkans End', 'stopTime', 120), 'l1', struct()));
+    polTight = batch_sim.WorkerPool.computeStaggerPolicy(cfgLong, 3, 1, 16);
+    assert(polTight.serializeLoad && ~polTight.isShortBatch && polTight.maxConcurrentInit == 1, ...
+        'RAM-tight long CRG batch should cap maxConcurrentInit=1');
+    polWide = batch_sim.WorkerPool.computeStaggerPolicy(cfgLong, 2, 1, 32);
+    assert(polWide.serializeLoad && ~polWide.isShortBatch && polWide.maxConcurrentInit == 2, ...
+        'Abundant-RAM 2-worker long batch should allow maxConcurrentInit=2');
+
+    % Spawn gate: blocks during sm_car load, blocks during t<0.5 init when capped, releases at t>=0.5
+    assert(~batch_sim.WorkerPool.canSpawnNextWorker([true false], [true false], [false false], [NaN NaN], [NaN NaN], true, false, polTight), ...
+        'Spawn gate must hold W2 while W1 is still loading sm_car');
+    assert(~batch_sim.WorkerPool.canSpawnNextWorker([true false], [true false], [true false], [0.0 NaN], [30 NaN], true, false, polTight), ...
+        'Spawn gate must hold W2 while W1 is in t<0.5 init under maxConcurrentInit=1');
+    assert(batch_sim.WorkerPool.canSpawnNextWorker([true false], [true false], [true false], [0.5 NaN], [30 NaN], true, false, polTight), ...
+        'Spawn gate must release W2 once W1 crosses t>=0.5');
+    assert(batch_sim.WorkerPool.canSpawnNextWorker([true false], [true false], [true false], [NaN NaN], [polTight.initWaitCapS + 5, NaN], true, false, polTight), ...
+        'Spawn gate initWaitCapS safety escape failed');
+    assert(batch_sim.WorkerPool.canSpawnNextWorker([true false], [false false], [false false], [NaN NaN], [NaN NaN], true, false, polTight), ...
+        'Spawn gate must not deadlock when prior worker exited');
+    assert(~batch_sim.WorkerPool.canSpawnNextWorker([true false], [true false], [true false], [1.0 NaN], [10 NaN], false, false, polTight), ...
+        'Spawn gate must not spawn when no unclaimed runs remain');
+    assert(~batch_sim.WorkerPool.canSpawnNextWorker([true false], [true false], [true false], [1.0 NaN], [10 NaN], true, true, polTight), ...
+        'Spawn gate must not spawn when stop flag is active');
+
+    % Explicit memory release & Win32 working-set trim helpers
+    memInfo = batch_sim.WorkerPool.releaseMemory();
+    assert(isstruct(memInfo) && isfield(memInfo, 'wsTrimmed'), 'releaseMemory returned invalid struct');
+    if ispc && NET.isNETSupported
+        assert(memInfo.tbbCleaned && memInfo.heapMinOk && memInfo.heapsCompacted >= 1 && memInfo.wsTrimmed, ...
+            'Win32 releaseMemory did not exercise all reclamation paths');
+        assert(batch_sim.WorkerPool.trimPidWorkingSet(double(matlabProcessID)), ...
+            'trimPidWorkingSet failed on current process PID');
+    end
+    assert(~batch_sim.WorkerPool.trimPidWorkingSet(-1), 'trimPidWorkingSet(-1) must return false');
 end
 
 function test_montecarlo(tmpDir)

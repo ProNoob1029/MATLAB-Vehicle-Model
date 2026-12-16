@@ -687,6 +687,7 @@ classdef Engine
 
         function records = runCompiledSerial(cfg, compiledIdx, targetDirs, records, monitor)
             batch_sim.Engine.loadSmCarQuiet();
+            batch_sim.WorkerPool.releaseMemory();
             for k = 1:numel(compiledIdx)
                 idx = compiledIdx(k);
                 stopNow = batch_sim.Monitor.hasStopNow(cfg.outputDir, false);
@@ -710,6 +711,7 @@ classdef Engine
                 rec  = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
                 clear cTmr;
                 batch_sim.WorkerPool.safeRmdir(runWorkDir);
+                batch_sim.WorkerPool.releaseMemory();
 
                 records = batch_sim.Engine.recordAndPersist(records, idx, rec, cfg, monitor);
             end

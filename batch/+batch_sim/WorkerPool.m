@@ -18,17 +18,28 @@ classdef WorkerPool
             batch_sim.WorkerPool.trimCoordinatorMemory(trimCoordinator);
 
             nWorkers = min(cfg.workers, numel(compiledIdx));
-            monitor.log('[parallel] Spawning %d headless worker process(es) for %d compiled run(s)...', ...
-                nWorkers, numel(compiledIdx));
+            stagger  = batch_sim.WorkerPool.computeStaggerPolicy(cfg, nWorkers, compiledIdx);
+            monitor.log('[parallel] Dispatching %d compiled run(s) across up to %d worker(s) (serialized load + mem release, maxConcurrentInit=%d)...', ...
+                numel(compiledIdx), nWorkers, stagger.maxConcurrentInit);
 
-            procs      = cell(1, nWorkers);
-            wSpawnedAt = zeros(1, nWorkers);
-            wActive    = true(1, nWorkers);
-            for w = 1:nWorkers
-                if w > 1, pause(2.0); end % Brief stagger for process startup I/O
-                procs{w}      = batch_sim.WorkerPool.spawn(queueDir, w);
-                wSpawnedAt(w) = posixtime(datetime('now', 'TimeZone', 'UTC'));
-            end
+            procs            = cell(1, nWorkers);
+            wSpawned         = false(1, nWorkers);
+            wAlive           = false(1, nWorkers);
+            wLoaded          = false(1, nWorkers);
+            wInitSince       = nan(1, nWorkers);
+            wIdleSince       = zeros(1, nWorkers);
+            wHasBootstrapped = false(1, nWorkers);
+            wActive          = false(1, nWorkers);
+            wTrimmedForRun   = false(1, nWorkers);
+
+            % Spawn W1 first; remaining workers spawn incrementally once prior sm_car load & memory release complete.
+            nowUtc = posixtime(datetime('now', 'TimeZone', 'UTC'));
+            batch_sim.WorkerPool.clearWorkerSignals(queueDir, 1);
+            procs{1}      = batch_sim.WorkerPool.spawn(queueDir, 1);
+            wSpawned(1)   = true;
+            wAlive(1)     = true;
+            wActive(1)    = true;
+            wIdleSince(1) = nowUtc;
 
             doneSet       = false(numel(cfg.runs), 1);
             respawns      = 0;
@@ -51,33 +62,53 @@ classdef WorkerPool
                     end
                 end
 
-                % 2. Poll active workers' progress, enforce timeouts, and handle crashes
+                % 2. Poll spawned workers' progress, trim idle MATLAB WS once stepping, enforce timeouts, handle crashes
                 anyAlive = false;
                 nowUtc   = posixtime(datetime('now', 'TimeZone', 'UTC'));
                 for w = 1:nWorkers
+                    if ~wSpawned(w), continue; end
                     alive      = batch_sim.WorkerPool.isAlive(procs{w});
+                    wAlive(w)  = alive;
                     activeFile = fullfile(queueDir, sprintf('active_W%d.json', w));
+                    loadedFile = fullfile(queueDir, sprintf('loaded_W%d.flag', w));
                     if alive
                         anyAlive = true;
+                        if ~wLoaded(w) && (isfile(loadedFile) || isfile(activeFile))
+                            wLoaded(w)    = true;
+                            wInitSince(w) = nowUtc;
+                        end
                         if ~isfile(activeFile)
-                            bootCap = 0;
-                            if cfg.stallTimeoutS > 0, bootCap = max(cfg.stallTimeoutS * 2, 600); end
-                            if cfg.runTimeoutS > 0
-                                if bootCap > 0, bootCap = min(bootCap, cfg.runTimeoutS); else, bootCap = cfg.runTimeoutS; end
-                            end
-                            if bootCap > 0 && (nowUtc - wSpawnedAt(w)) > bootCap
-                                monitor.log('[parallel] Worker W%d hung during bootstrap (>%.0fs); terminating.', w, bootCap);
+                            [isHung, capS, hangKind] = batch_sim.WorkerPool.isBootstrapOrIdleHung( ...
+                                wHasBootstrapped(w), nowUtc - wIdleSince(w), cfg.stallTimeoutS, cfg.runTimeoutS);
+                            if isHung
+                                if strcmp(hangKind, 'bootstrap')
+                                    monitor.log('[parallel] Worker W%d hung during bootstrap (>%.0fs); terminating.', w, capS);
+                                    rsReason = 'bootstrap hang';
+                                else
+                                    monitor.log('[parallel] Worker W%d hung between jobs/exiting (>%.0fs); terminating.', w, capS);
+                                    rsReason = 'idle hang';
+                                end
                                 batch_sim.WorkerPool.kill(procs{w});
+                                batch_sim.WorkerPool.clearWorkerSignals(queueDir, w);
                                 [procs, respawns, didSpawn] = batch_sim.WorkerPool.maybeRespawn( ...
-                                    w, 'bootstrap hang', queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
+                                    w, rsReason, queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
                                 if didSpawn
-                                    wSpawnedAt(w) = nowUtc;
+                                    wIdleSince(w)       = nowUtc;
+                                    wHasBootstrapped(w) = false;
+                                    wLoaded(w)          = false;
+                                    wInitSince(w)       = NaN;
+                                    wLastProgT(w)       = NaN;
+                                    wTrimmedForRun(w)   = false;
                                 else
                                     wActive(w) = false;
+                                    wAlive(w)  = false;
                                 end
                             end
                             continue;
                         end
+
+                        wHasBootstrapped(w) = true;
+                        wIdleSince(w)       = nowUtc;
 
                         try
                             a = jsondecode(fileread(activeFile));
@@ -89,9 +120,11 @@ classdef WorkerPool
                         end
                         wallEl = nowUtc - double(a.startedAt);
                         if wLastRunIdx(w) ~= a.runIndex
-                            wLastRunIdx(w)   = a.runIndex;
-                            wLastProgT(w)    = NaN;
-                            wLastProgWall(w) = nowUtc;
+                            wLastRunIdx(w)    = a.runIndex;
+                            wLastProgT(w)     = NaN;
+                            wLastProgWall(w)  = nowUtc;
+                            wInitSince(w)     = nowUtc;
+                            wTrimmedForRun(w) = false;
                         end
                         try
                             prog = monitor.pollProgress(w, cfg.runs(a.runIndex), a.runWorkDir, a.stopTime, wallEl, 4.0);
@@ -100,6 +133,13 @@ classdef WorkerPool
                                 wLastProgWall(w) = nowUtc;
                             end
                         catch
+                        end
+
+                        % Once matlab_sim_host crosses t >= 0.5 s, parent MATLAB.exe is idle: trim its working set.
+                        if ~wTrimmedForRun(w) && isfinite(wLastProgT(w)) && wLastProgT(w) >= 0.5 && ...
+                                isfield(a, 'pid') && isfinite(double(a.pid)) && double(a.pid) > 0
+                            batch_sim.WorkerPool.trimPidWorkingSet(double(a.pid));
+                            wTrimmedForRun(w) = true;
                         end
 
                         hitRunCap = cfg.runTimeoutS > 0 && wallEl > cfg.runTimeoutS;
@@ -123,16 +163,22 @@ classdef WorkerPool
                                 msg = sprintf('Worker W%d exceeded runTimeoutS (%.0fs).', w, cfg.runTimeoutS);
                             end
                             batch_sim.WorkerPool.kill(procs{w});
-                            batch_sim.WorkerPool.safeDelete(activeFile);
+                            batch_sim.WorkerPool.clearWorkerSignals(queueDir, w);
                             batch_sim.WorkerPool.safeDelete(fullfile(a.runWorkDir, 'progress.json'));
                             wLastRunIdx(w) = 0;
                             [records, doneSet, procs, respawns, didSpawn] = batch_sim.WorkerPool.handleFailure( ...
                                 w, a.runIndex, 'TIMEOUT', msg, wallEl, queueDir, cfg, records, ...
                                 doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
                             if didSpawn
-                                wSpawnedAt(w) = nowUtc;
+                                wIdleSince(w)       = nowUtc;
+                                wHasBootstrapped(w) = false;
+                                wLoaded(w)          = false;
+                                wInitSince(w)       = NaN;
+                                wLastProgT(w)       = NaN;
+                                wTrimmedForRun(w)   = false;
                             else
                                 wActive(w) = false;
+                                wAlive(w)  = false;
                             end
                         end
                     elseif isfile(activeFile)
@@ -141,7 +187,7 @@ classdef WorkerPool
                             a = jsondecode(fileread(activeFile));
                         catch
                         end
-                        batch_sim.WorkerPool.safeDelete(activeFile);
+                        batch_sim.WorkerPool.clearWorkerSignals(queueDir, w);
                         wLastRunIdx(w) = 0;
                         if isstruct(a) && isfield(a, 'runIndex')
                             if isfield(a, 'runWorkDir')
@@ -160,22 +206,62 @@ classdef WorkerPool
                                         doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
                                     anyAlive = anyAlive || didSpawn;
                                     if didSpawn
-                                        wSpawnedAt(w) = nowUtc;
+                                        wIdleSince(w)       = nowUtc;
+                                        wHasBootstrapped(w) = false;
+                                        wLoaded(w)          = false;
+                                        wInitSince(w)       = NaN;
+                                        wLastProgT(w)       = NaN;
+                                        wTrimmedForRun(w)   = false;
+                                        wAlive(w)           = true;
                                     else
                                         wActive(w) = false;
+                                        wAlive(w)  = false;
                                     end
                                 end
                             end
                         end
                     elseif wActive(w)
+                        batch_sim.WorkerPool.clearWorkerSignals(queueDir, w);
                         [procs, respawns, didSpawn] = batch_sim.WorkerPool.maybeRespawn( ...
                             w, 'early exit', queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor);
                         if didSpawn
-                            anyAlive      = true;
-                            wSpawnedAt(w) = nowUtc;
+                            anyAlive            = true;
+                            wAlive(w)           = true;
+                            wIdleSince(w)       = nowUtc;
+                            wHasBootstrapped(w) = false;
+                            wLoaded(w)          = false;
+                            wInitSince(w)       = NaN;
+                            wLastProgT(w)       = NaN;
+                            wTrimmedForRun(w)   = false;
                         else
                             wActive(w) = false;
+                            wAlive(w)  = false;
                         end
+                    end
+                end
+
+                % 3. Incrementally spawn next worker once serialized sm_car load & init-stagger gate allow
+                nextW = find(~wSpawned, 1);
+                if ~isempty(nextW)
+                    hasUnclaimed = batch_sim.WorkerPool.hasUnclaimedRuns(queueDir, compiledIdx, doneSet);
+                    stopReq      = batch_sim.Monitor.hasStopNow(cfg.outputDir, false) || ...
+                                   batch_sim.Monitor.hasStopLap(cfg.outputDir, false);
+                    initElapsed  = nowUtc - wInitSince;
+                    if batch_sim.WorkerPool.canSpawnNextWorker( ...
+                            wSpawned, wAlive, wLoaded, wLastProgT, initElapsed, hasUnclaimed, stopReq, stagger)
+                        batch_sim.WorkerPool.clearWorkerSignals(queueDir, nextW);
+                        monitor.log('[parallel] Spawning worker W%d/%d...', nextW, nWorkers);
+                        procs{nextW}            = batch_sim.WorkerPool.spawn(queueDir, nextW);
+                        wSpawned(nextW)         = true;
+                        wAlive(nextW)           = true;
+                        wActive(nextW)          = true;
+                        wIdleSince(nextW)       = nowUtc;
+                        wHasBootstrapped(nextW) = false;
+                        wLoaded(nextW)          = false;
+                        wInitSince(nextW)       = NaN;
+                        wLastProgT(nextW)       = NaN;
+                        wTrimmedForRun(nextW)   = false;
+                        anyAlive                = true;
                     end
                 end
 
@@ -226,10 +312,11 @@ classdef WorkerPool
                 compiledIdx = qData.compiledIdx;
                 targetDirs  = qData.targetDirs;
 
-                batch_sim.WorkerPool.bootstrapWorker(qData, queueDir);
+                batch_sim.WorkerPool.bootstrapWorker(qData, queueDir, workerId);
 
                 activeFile = fullfile(queueDir, sprintf('active_W%d.json', workerId));
                 cClean     = onCleanup(@() batch_sim.WorkerPool.safeDelete(activeFile));
+                selfPid    = double(matlabProcessID);
 
                 for k = 1:numel(compiledIdx)
                     if batch_sim.Monitor.hasStopNow(cfg.outputDir, false) || ...
@@ -250,21 +337,22 @@ classdef WorkerPool
                         initStopT = double(runSpec.stopTime);
                     end
                     batch_sim.WorkerPool.writeJson(activeFile, struct( ...
-                        'workerId', workerId, 'runIndex', idx, ...
+                        'workerId', workerId, 'pid', selfPid, 'runIndex', idx, ...
                         'runWorkDir', runWorkDir, 'stopTime', initStopT, ...
                         'startedAt', startedUtc));
 
                     tMeta = load(fullfile(targetDir, 'target_meta.mat'));
                     stopT = batch_sim.Engine.resolveStopTime(runSpec, tMeta.nativeStopTime);
                     batch_sim.WorkerPool.writeJson(activeFile, struct( ...
-                        'workerId', workerId, 'runIndex', idx, ...
+                        'workerId', workerId, 'pid', selfPid, 'runIndex', idx, ...
                         'runWorkDir', runWorkDir, 'stopTime', stopT, ...
                         'startedAt', startedUtc));
 
                     rec = batch_sim.Engine.executeCompiledRun(runSpec, targetDir, tMeta, cfg, runWorkDir);
                     batch_sim.WorkerPool.saveResultAtomic(queueDir, idx, rec);
-                    batch_sim.WorkerPool.safeDelete(activeFile);
                     batch_sim.WorkerPool.safeRmdir(runWorkDir);
+                    batch_sim.WorkerPool.releaseMemory();
+                    batch_sim.WorkerPool.safeDelete(activeFile);
                 end
                 clear cClean;
             catch ME
@@ -350,6 +438,211 @@ classdef WorkerPool
                 capS = max(capS * 2, 600);
             end
             stalled = double(elapsedSinceProgS) > capS;
+        end
+
+        function [hung, capS, kind] = isBootstrapOrIdleHung(hasBootstrapped, idleElapsedS, stallTimeoutS, runTimeoutS)
+            %ISBOOTSTRAPORIDLEHUNG True when a worker without active_W*.json exceeded bootstrap or post-job idle grace.
+            if nargin < 4, runTimeoutS = 0; end
+            bootCap = 0;
+            if double(stallTimeoutS) > 0, bootCap = max(double(stallTimeoutS) * 2, 600); end
+            if double(runTimeoutS) > 0
+                if bootCap > 0, bootCap = min(bootCap, double(runTimeoutS)); else, bootCap = double(runTimeoutS); end
+            end
+            if ~logical(hasBootstrapped)
+                kind = 'bootstrap';
+                capS = bootCap;
+            else
+                kind = 'idle';
+                if bootCap > 0
+                    capS = min(bootCap, 120);
+                else
+                    capS = 0;
+                end
+            end
+            hung = (capS > 0) && (double(idleElapsedS) > capS);
+        end
+
+        function policy = computeStaggerPolicy(cfg, nWorkers, compiledIdx, ramGB)
+            %COMPUTESTAGGERPOLICY Determine serialized load and adaptive t=0 init stagger policy.
+            %   Always serializes sm_car loading + explicit memory release. For long runs,
+            %   high worker counts (N >= 6), or full-output sweeps, caps concurrent t < 0.5 s
+            %   initializations to avoid RAM spikes, OpenCRG init thrashing, and .mat storms.
+            if nargin < 4 || isempty(ramGB) || ~isfinite(ramGB)
+                ramGB = batch_sim.WorkerPool.detectSystemRamGB();
+            end
+            nW = max(1, double(nWorkers));
+
+            isShortBatch = true;
+            for k = 1:numel(compiledIdx)
+                r  = cfg.runs(compiledIdx(k));
+                st = r.stopTime;
+                isCrg = startsWith(lower(batch_sim.Engine.canonicalizeManeuver(r.maneuver)), 'crg ');
+                if isempty(st) || ~isfinite(st)
+                    isShortBatch = false;
+                    break;
+                end
+                shortCap = 12.0;
+                if isCrg, shortCap = 5.0; end
+                if double(st) > shortCap
+                    isShortBatch = false;
+                    break;
+                end
+            end
+
+            ramTight = isfinite(ramGB) && (ramGB / nW) < 6.5;
+            if isShortBatch && nW < 6
+                maxInit = nW;
+            elseif nW >= 6 || ramTight
+                maxInit = 1;
+            else
+                maxInit = min(2, nW);
+            end
+
+            initCap = 600;
+            if isfield(cfg, 'stallTimeoutS') && isfinite(cfg.stallTimeoutS) && cfg.stallTimeoutS > 0
+                initCap = max(double(cfg.stallTimeoutS) * 2, 600);
+            end
+            policy = struct( ...
+                'serializeLoad',     true, ...
+                'maxConcurrentInit', maxInit, ...
+                'isShortBatch',      isShortBatch, ...
+                'initWaitCapS',      initCap);
+        end
+
+        function ok = canSpawnNextWorker(wSpawned, wAlive, wLoaded, wLastProgT, initElapsedS, hasUnclaimed, stopReq, policy)
+            %CANSPAWNNEXTWORKER Gate incremental worker spawning on serialized sm_car load & init stagger.
+            if stopReq || ~hasUnclaimed
+                ok = false;
+                return;
+            end
+            liveMask = logical(wSpawned) & logical(wAlive);
+            if policy.serializeLoad && any(liveMask & ~logical(wLoaded))
+                ok = false;
+                return;
+            end
+            inInitMask = liveMask & logical(wLoaded) & ...
+                (isnan(wLastProgT) | (wLastProgT < 0.5)) & ...
+                (isnan(initElapsedS) | (initElapsedS <= policy.initWaitCapS));
+            ok = sum(inInitMask) < policy.maxConcurrentInit;
+        end
+
+        function info = releaseMemory()
+            %RELEASEMEMORY Explicitly release unused committed heap buffers and trim working set.
+            %   On Windows: flushes Intel TBB allocator buffers (tbbmalloc), trims CRT heap
+            %   (_heapmin), compacts/decommits all Win32 process heaps (HeapCompact), and
+            %   empties unused resident pages (K32EmptyWorkingSet / SetProcessWorkingSetSize).
+            info = struct('tbbCleaned', false, 'heapMinOk', false, ...
+                'heapsCompacted', 0, 'wsTrimmed', false);
+            if usejava('jvm')
+                try java.lang.System.gc(); catch, end
+            end
+            if ~ispc || ~NET.isNETSupported
+                return;
+            end
+            try
+                nt     = batch_sim.WorkerPool.nativeMemType();
+                emptyA = NET.createArray('System.Object', 0);
+
+                % 1. Flush Intel TBB scalable allocator buffers (committed free lists -> OS)
+                try
+                    aTbb = NET.createArray('System.Object', 2);
+                    aTbb(1) = int32(0); % TBBMALLOC_CLEAN_ALL_BUFFERS
+                    aTbb(2) = System.IntPtr.Zero;
+                    rc0 = double(nt.GetMethod('scalable_allocation_command').Invoke([], aTbb));
+                    aTbb(1) = int32(1); % TBBMALLOC_CLEAN_THREAD_BUFFERS
+                    rc1 = double(nt.GetMethod('scalable_allocation_command').Invoke([], aTbb));
+                    info.tbbCleaned = (rc0 == 0) || (rc1 == 0);
+                catch
+                end
+
+                % 2. Return unused UCRT C-runtime heap blocks to OS
+                try
+                    rcHm = double(nt.GetMethod('_heapmin').Invoke([], emptyA));
+                    info.heapMinOk = (rcHm == 0);
+                catch
+                end
+
+                % 3. Compact & decommit free pages across all Win32 process heaps
+                try
+                    maxH = uint32(256);
+                    ptrSz = int32(System.IntPtr.Size);
+                    buf  = System.Runtime.InteropServices.Marshal.AllocHGlobal(int32(256) * ptrSz);
+                    cBuf = onCleanup(@() System.Runtime.InteropServices.Marshal.FreeHGlobal(buf));
+                    aGph = NET.createArray('System.Object', 2);
+                    aGph(1) = maxH;
+                    aGph(2) = buf;
+                    nHeaps = double(nt.GetMethod('GetProcessHeaps').Invoke([], aGph));
+                    nCmp   = 0;
+                    mCmp   = nt.GetMethod('HeapCompact');
+                    for i = 0:(min(nHeaps, 256) - 1)
+                        hHeap = System.Runtime.InteropServices.Marshal.ReadIntPtr(buf, int32(i) * ptrSz);
+                        aHc   = NET.createArray('System.Object', 2);
+                        aHc(1) = hHeap;
+                        aHc(2) = uint32(0);
+                        try
+                            if double(mCmp.Invoke([], aHc)) > 0
+                                nCmp = nCmp + 1;
+                            end
+                        catch
+                        end
+                    end
+                    clear cBuf;
+                    info.heapsCompacted = nCmp;
+                catch
+                end
+
+                % 4. Trim resident physical working set of current process
+                try
+                    hSelf = nt.GetMethod('GetCurrentProcess').Invoke([], emptyA);
+                    aEws  = NET.createArray('System.Object', 1);
+                    aEws(1) = hSelf;
+                    rcWs  = double(nt.GetMethod('K32EmptyWorkingSet').Invoke([], aEws));
+                    if rcWs == 0
+                        aSws = NET.createArray('System.Object', 3);
+                        aSws(1) = hSelf;
+                        aSws(2) = int64(-1);
+                        aSws(3) = int64(-1);
+                        rcWs = double(nt.GetMethod('SetProcessWorkingSetSize').Invoke([], aSws));
+                    end
+                    info.wsTrimmed = (rcWs ~= 0);
+                catch
+                end
+            catch
+            end
+        end
+
+        function ok = trimPidWorkingSet(pid)
+            %TRIMPIDWORKINGSET Trim resident working set of another local MATLAB worker PID.
+            ok = false;
+            if ~ispc || ~NET.isNETSupported || ~isfinite(pid) || pid <= 0
+                return;
+            end
+            try
+                nt = batch_sim.WorkerPool.nativeMemType();
+                % PROCESS_SET_QUOTA (0x0100) | PROCESS_QUERY_INFORMATION (0x0400) = 0x0500
+                aOp = NET.createArray('System.Object', 3);
+                aOp(1) = uint32(1280);
+                aOp(2) = int32(0);
+                aOp(3) = uint32(round(double(pid)));
+                hProc = nt.GetMethod('OpenProcess').Invoke([], aOp);
+                if hProc == System.IntPtr.Zero
+                    return;
+                end
+                cClose = onCleanup(@() batch_sim.WorkerPool.closeWinHandle(nt, hProc));
+                aEws = NET.createArray('System.Object', 1);
+                aEws(1) = hProc;
+                rc = double(nt.GetMethod('K32EmptyWorkingSet').Invoke([], aEws));
+                if rc == 0
+                    aSws = NET.createArray('System.Object', 3);
+                    aSws(1) = hProc;
+                    aSws(2) = int64(-1);
+                    aSws(3) = int64(-1);
+                    rc = double(nt.GetMethod('SetProcessWorkingSetSize').Invoke([], aSws));
+                end
+                ok = (rc ~= 0);
+                clear cClose;
+            catch
+            end
         end
 
         function ordered = orderByLpt(cfg, compiledIdx)
@@ -467,16 +760,139 @@ classdef WorkerPool
         function [procs, respawns, didSpawn] = maybeRespawn( ...
                 w, reason, queueDir, cfg, doneSet, procs, respawns, maxRespawns, compiledIdx, monitor)
             didSpawn = false;
-            hasUnclaimed = any(arrayfun(@(i) ~doneSet(i) && ...
-                ~isfolder(fullfile(queueDir, sprintf('claim_%03d', i))) && ...
-                ~isfile(fullfile(queueDir, sprintf('claim_%03d.lock', i))), compiledIdx));
+            hasUnclaimed = batch_sim.WorkerPool.hasUnclaimedRuns(queueDir, compiledIdx, doneSet);
             stopReq = batch_sim.Monitor.hasStopNow(cfg.outputDir, false) || ...
                       batch_sim.Monitor.hasStopLap(cfg.outputDir, false);
             if cfg.continueOnError && respawns < maxRespawns && ~stopReq && hasUnclaimed
                 respawns = respawns + 1;
                 monitor.log('[parallel] Respawning worker W%d after %s (attempt %d)...', w, reason, respawns);
+                batch_sim.WorkerPool.clearWorkerSignals(queueDir, w);
                 procs{w} = batch_sim.WorkerPool.spawn(queueDir, w);
                 didSpawn = true;
+            end
+        end
+
+        function tf = hasUnclaimedRuns(queueDir, compiledIdx, doneSet)
+            tf = any(arrayfun(@(i) ~doneSet(i) && ...
+                ~isfolder(fullfile(queueDir, sprintf('claim_%03d', i))) && ...
+                ~isfile(fullfile(queueDir, sprintf('claim_%03d.lock', i))), compiledIdx));
+        end
+
+        function clearWorkerSignals(queueDir, workerId)
+            batch_sim.WorkerPool.safeDelete(fullfile(queueDir, sprintf('active_W%d.json', workerId)));
+            batch_sim.WorkerPool.safeDelete(fullfile(queueDir, sprintf('loaded_W%d.flag', workerId)));
+        end
+
+        function writeLoadedFlag(queueDir, workerId)
+            flagPath = fullfile(queueDir, sprintf('loaded_W%d.flag', workerId));
+            tmpPath  = [flagPath '.tmp'];
+            fid = fopen(tmpPath, 'w');
+            if fid ~= -1
+                cF = onCleanup(@() fclose(fid));
+                fprintf(fid, '%d\n', double(matlabProcessID));
+                clear cF;
+                movefile(tmpPath, flagPath, 'f');
+            end
+        end
+
+        function ramGB = detectSystemRamGB()
+            ramGB = NaN;
+            try
+                ramBytes = NaN;
+                if ispc
+                    [~, sys] = memory;
+                    ramBytes = double(sys.PhysicalMemory.Total);
+                elseif usejava('jvm')
+                    osBean = java.lang.management.ManagementFactory.getOperatingSystemMXBean();
+                    ramBytes = double(osBean.getTotalPhysicalMemorySize());
+                elseif isunix
+                    if isfile('/proc/meminfo')
+                        txt = fileread('/proc/meminfo');
+                        tok = regexp(txt, 'MemTotal:\s*(\d+)\s*kB', 'tokens', 'once');
+                        if ~isempty(tok), ramBytes = str2double(tok{1}) * 1024; end
+                    elseif ismac
+                        [st, out] = system('sysctl -n hw.memsize');
+                        if st == 0, ramBytes = str2double(strtrim(out)); end
+                    end
+                end
+                if isfinite(ramBytes) && ramBytes > 0
+                    ramGB = ramBytes / (1024^3);
+                end
+            catch
+            end
+        end
+
+        function nt = nativeMemType()
+            persistent cachedType
+            if ~isempty(cachedType)
+                nt = cachedType;
+                return;
+            end
+            ab = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly( ...
+                System.Reflection.AssemblyName('BatchSimNativeMem'), ...
+                System.Reflection.Emit.AssemblyBuilderAccess.Run);
+            mb = ab.DefineDynamicModule('M');
+            tb = mb.DefineType('NativeMem', bitor( ...
+                System.Reflection.TypeAttributes.Public, ...
+                System.Reflection.TypeAttributes.Abstract));
+            ps   = bitor(System.Reflection.MethodAttributes.Public, System.Reflection.MethodAttributes.Static);
+            sc   = System.Reflection.CallingConventions.Standard;
+            wa   = System.Runtime.InteropServices.CallingConvention.Winapi;
+            cd   = System.Runtime.InteropServices.CallingConvention.Cdecl;
+            cs   = System.Runtime.InteropServices.CharSet.Auto;
+            psig = System.Reflection.MethodImplAttributes.PreserveSig;
+
+            tP   = System.Type.GetType('System.IntPtr');
+            tI32 = System.Type.GetType('System.Int32');
+            tU32 = System.Type.GetType('System.UInt32');
+            tU64 = System.Type.GetType('System.UInt64');
+            tI64 = System.Type.GetType('System.Int64');
+            p0   = NET.createArray('System.Type', 0);
+
+            m1 = tb.DefinePInvokeMethod('GetCurrentProcess', 'kernel32.dll', ps, sc, tP, p0, wa, cs);
+            m1.SetImplementationFlags(psig);
+
+            pG = NET.createArray('System.Type', 2); pG(1) = tU32; pG(2) = tP;
+            m2 = tb.DefinePInvokeMethod('GetProcessHeaps', 'kernel32.dll', ps, sc, tU32, pG, wa, cs);
+            m2.SetImplementationFlags(psig);
+
+            pH = NET.createArray('System.Type', 2); pH(1) = tP; pH(2) = tU32;
+            m3 = tb.DefinePInvokeMethod('HeapCompact', 'kernel32.dll', ps, sc, tU64, pH, wa, cs);
+            m3.SetImplementationFlags(psig);
+
+            pE = NET.createArray('System.Type', 1); pE(1) = tP;
+            m4 = tb.DefinePInvokeMethod('K32EmptyWorkingSet', 'kernel32.dll', ps, sc, tI32, pE, wa, cs);
+            m4.SetImplementationFlags(psig);
+
+            pS = NET.createArray('System.Type', 3); pS(1) = tP; pS(2) = tI64; pS(3) = tI64;
+            m5 = tb.DefinePInvokeMethod('SetProcessWorkingSetSize', 'kernel32.dll', ps, sc, tI32, pS, wa, cs);
+            m5.SetImplementationFlags(psig);
+
+            pO = NET.createArray('System.Type', 3); pO(1) = tU32; pO(2) = tI32; pO(3) = tU32;
+            m6 = tb.DefinePInvokeMethod('OpenProcess', 'kernel32.dll', ps, sc, tP, pO, wa, cs);
+            m6.SetImplementationFlags(psig);
+
+            pC = NET.createArray('System.Type', 1); pC(1) = tP;
+            m7 = tb.DefinePInvokeMethod('CloseHandle', 'kernel32.dll', ps, sc, tI32, pC, wa, cs);
+            m7.SetImplementationFlags(psig);
+
+            pT = NET.createArray('System.Type', 2); pT(1) = tI32; pT(2) = tP;
+            m8 = tb.DefinePInvokeMethod('scalable_allocation_command', 'tbbmalloc.dll', ps, sc, tI32, pT, cd, cs);
+            m8.SetImplementationFlags(psig);
+
+            m9 = tb.DefinePInvokeMethod('_heapmin', 'ucrtbase.dll', ps, sc, tI32, p0, cd, cs);
+            m9.SetImplementationFlags(psig);
+
+            cachedType = tb.CreateType();
+            nt = cachedType;
+        end
+
+        function closeWinHandle(nt, h)
+            try
+                a = NET.createArray('System.Object', 1);
+                a(1) = h;
+                nt.GetMethod('CloseHandle').Invoke([], a);
+            catch
             end
         end
 
@@ -513,7 +929,7 @@ classdef WorkerPool
             workerVars = batch_sim.WorkerPool.captureWorkerWorkspace();
         end
 
-        function bootstrapWorker(qData, queueDir)
+        function bootstrapWorker(qData, queueDir, workerId)
             if isfield(qData, 'workerPath') && ~isempty(qData.workerPath)
                 path(qData.workerPath);
             elseif isfield(qData, 'workerRelPaths') && ~isempty(qData.workerRelPaths)
@@ -530,8 +946,12 @@ classdef WorkerPool
             try limitDerivativePerturbations(); catch, end
             try daesscSetMultibody(); catch, end
 
+            % Strictly serialize sm_car loading and explicitly free committed/working-set memory
+            % before releasing load_gate.lock and signaling coordinator to spawn the next worker.
             cGate = batch_sim.WorkerPool.acquireLoadGate(queueDir); %#ok<NASGU>
             batch_sim.Engine.loadSmCarQuiet();
+            batch_sim.WorkerPool.releaseMemory();
+            batch_sim.WorkerPool.writeLoadedFlag(queueDir, workerId);
             clear cGate;
         end
 
@@ -546,24 +966,21 @@ classdef WorkerPool
                 catch
                 end
             end
-            try
-                if usejava('jvm'), java.lang.System.gc(); end
-            catch
-            end
+            batch_sim.WorkerPool.releaseMemory();
         end
 
         function cGate = acquireLoadGate(queueDir)
             lockFile = fullfile(queueDir, 'load_gate.lock');
             token    = sprintf('%d_%d', matlabProcessID, randi(999999999));
             tWait    = tic;
-            while toc(tWait) < 240
+            while toc(tWait) < 300
                 if batch_sim.WorkerPool.tryCreateLockFile(lockFile, token)
                     cGate = onCleanup(@() batch_sim.WorkerPool.releaseLoadGate(lockFile, token));
                     return;
                 end
                 if isfile(lockFile)
                     d = dir(lockFile);
-                    if ~isempty(d) && seconds(datetime('now') - datetime(d(1).datenum, 'ConvertFrom', 'datenum')) > 180
+                    if ~isempty(d) && seconds(datetime('now') - datetime(d(1).datenum, 'ConvertFrom', 'datenum')) > 240
                         batch_sim.WorkerPool.safeDelete(lockFile);
                         continue;
                     end
@@ -571,7 +988,7 @@ classdef WorkerPool
                     d = dir(lockFile);
                     dotIdx = find(strcmp({d.name}, '.'), 1);
                     if isempty(dotIdx), dotIdx = 1; end
-                    if ~isempty(d) && seconds(datetime('now') - datetime(d(dotIdx).datenum, 'ConvertFrom', 'datenum')) > 180
+                    if ~isempty(d) && seconds(datetime('now') - datetime(d(dotIdx).datenum, 'ConvertFrom', 'datenum')) > 240
                         batch_sim.WorkerPool.safeRmdir(lockFile);
                         continue;
                     end
