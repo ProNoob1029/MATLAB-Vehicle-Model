@@ -147,7 +147,7 @@ batch/
   "signals": [],
   "zipOutput": false,
   "continueOnError": true,
-  "stallTimeoutS": 300,
+  "stallTimeoutS": 600,
   "runTimeoutS": 0,
   "defaults": {
     "maneuver": "CRG Balkans",
@@ -236,9 +236,10 @@ res = sm_car_batch(mc.configPath);
 - **Adaptive Worker Startup / Init Staggering & Working-Set Trim — COMPLETED (2026-12-16):**
   - Implemented strict serialized `sm_car` loading + explicit memory release (`WorkerPool.releaseMemory()`: Intel `tbbmalloc` `TBBMALLOC_CLEAN_ALL_BUFFERS`/`THREAD_BUFFERS`, UCRT `_heapmin()`, `GetProcessHeaps`+`HeapCompact`, and Win32 `K32EmptyWorkingSet` / `SetProcessWorkingSetSize` with `MethodImplAttributes.PreserveSig`), incremental worker spawning (`WorkerPool.computeStaggerPolicy` + `canSpawnNextWorker`, capping `maxConcurrentInit = 1` on RAM-tight / high-core `N >= 6` / long runs while skipping extra `t >= 0.5 s` wait on short runs), and coordinator-side `trimPidWorkingSet(a.pid)` once a worker crosses `t >= 0.5 s` (trimming the idle parent `MATLAB.exe` without touching active `matlab_sim_host.exe`).
   - Live 3-worker `CRG Balkans End` (`6 s`, `metrics`, `16 GB` host) benchmark: **3/3 OK**, peak combined `MATLAB` + `matlab_sim_host` Working Set dropped from **`8.54–10.08 GB` → `3.47 GB`** (`3.29 GB` MATLAB + `0.61 GB` SimHost peak; `10.06 / 15.87 GB` system RAM used, **`5.81 GB` free** at W3 load peak, dropping to `~0.63 GB` combined while stepping).
-- **Higher `stallTimeoutS` Default & Smarter Stall Detection (TODO):**
-  - The current `stallTimeoutS = 300 s` watchdog only checks wall-clock elapsed time since the last `0.5 s` sim-time tick in `progress.json`. On `CRG Balkans End` (`MFMbody` + `ode23t`), stiff Turn-1 segments (`t = 2.5 → 3.5 s`) legitimately took `254 s` for `0.5 sim-s` on baseline (`#01`) and caused `#02 mc02_stiff_midDF_wet` (`vGain=0.958`, `muScale=0.784`, `mass=300.9 kg`, stiffest springs) to trip the `300 s` stall limit during brief external host contention (subsequently verified `OK` in `65.30 s` lap time when re-run with `stallTimeoutS = 900 s`).
-  - Raise default `stallTimeoutS` (e.g., `600–900 s`) and/or improve stall detection in `WorkerPool.m` (finer `BatchControlFcn` progress cadence or wall-clock-throttled heartbeats, checking `matlab_sim_host` CPU-time delta so active stiff `ode23t` integration isn't confused with a deadlocked `0%`-CPU worker).
+- **Higher `stallTimeoutS` Default & Smarter Stall Detection — COMPLETED (2026-12-16):**
+  - Raised default `stallTimeoutS` from `300 s` → **`600 s`** in `Config.m` (synced in `batch/ui.html`, `batch/README.md`, and `BATCH_V2_PLAN.md`).
+  - Added zero-solver-overhead worker + child (`matlab_sim_host`) process-tree CPU-time sampling in `WorkerPool.m` (`sampleProcessTreeCpu` via Win32 `CreateToolhelp32Snapshot`/`Process32FirstW`/`Process32NextW`/`GetProcessTimes` and Unix `ps`, plus per-PID positive `processTreeCpuDelta` handling child spawn/exit cleanly) and upgraded `WorkerPool.isStalled` to soft-vs-hard CPU-aware caps: true `0%`-CPU deadlocks are still killed at `softCapS` (`stallTimeoutS`, or `max(2*stallTimeoutS, 600)` during `t=0` init), while CPU-active stiff `ode23t` integration automatically extends up to `hardCapS` (`3×` soft cap while stepping = `1,800 s` default; `2×` during init = `2,400 s` default) with rate-limited extension notices in `batch.log` and a `min(softCapS, 120)` s late-idle deadlock guard.
+  - Verified with `run_tests()` (`checkcode` 0 warnings across 10 files, `apply_model_patches` 13/13, new CPU-aware stall & live OS CPU-sampling unit tests) and a live 2-worker remote-monitored `CRG Balkans End` (`4.0 s`, `stallTimeoutS = 90 s` soft / `270 s` hard) test: **2/2 OK**, with W1 (`t=3.0→3.5 s` taking `222 s`, `207.5 s` CPU) and W2 (`t=3.0→3.5 s` `137 s` + `t=3.5→4.0 s` `115 s`) both automatically extending past `90 s` without false-positive timeouts.
 
 ---
 
@@ -386,9 +387,9 @@ Candidate optional tracks (independent — pick any):
    - Merge/PR `batch-v2` → `main` (upstream commits `790546d..bf107de` are cleanly isolated ahead of `batch/` commits) and optionally delete superseded `work/targets/9bf60de8f869/`, `work/targets/4ab7ef8d3db9/`, and `work/runs/_p3_*`.
 5. **Option E — COMPLETED (2026-12-16): Adaptive Worker Staggering & Explicit Memory Release:**
    - Implemented in `WorkerPool.m` + `Engine.m` + `run_tests.m`: incremental worker spawning gated on serialized `load_system('sm_car')` + `WorkerPool.releaseMemory()` (`loaded_W*.flag` + `load_gate.lock`), adaptive `maxConcurrentInit` (`1` on RAM-tight / `N >= 6` / long runs; skipped on short runs), and coordinator-side `trimPidWorkingSet(a.pid)` once `t >= 0.5 s`. Verified 3/3 OK on `CRG Balkans End` with peak combined Working Set reduced from **`8.54–10.08 GB` → `3.47 GB`** (`5.81 GB` free RAM on 16 GB host).
-6. **Option F — TODO: Higher `stallTimeoutS` Default & Smarter Stall Detection (`WorkerPool.m` / `BatchControlFcn`):**
-   - `CRG Balkans End` 9-run Monte Carlo testing showed `stallTimeoutS = 300 s` is too tight for `0.5 sim-s` progress ticks on stiff `ode23t` segments under multi-worker/host contention (`#01` baseline took `254 s` for `t = 3.0 → 3.5 s`; `#02 mc02_stiff_midDF_wet` tripped `300 s` at `t = 3.00 s` in Batch 1, then completed lap 1 cleanly in `65.30 s` when re-run in Batch 2 with `stallTimeoutS = 900 s`).
-   - Raise default `stallTimeoutS` in `Config.m` (e.g., `600–900 s`), add finer or wall-clock-throttled progress heartbeats, and differentiate true hangs (`0%` `matlab_sim_host` CPU delta) from active stiff integration (using a longer soft-vs-hard cap). *(Note: the post-completion bootstrap-hang / orphaned-claim race in `WorkerPool.m` has already been fixed and regression-tested.)*
+6. **Option F — COMPLETED (2026-12-16): Higher `stallTimeoutS` Default & Smarter Stall Detection (`Config.m` / `WorkerPool.m`):**
+   - Raised default `stallTimeoutS` to **`600 s`** (synced across `Config.m`, `batch/ui.html`, `batch/README.md`, and `BATCH_V2_PLAN.md`) and implemented zero-solver-overhead process-tree CPU-time sampling (`WorkerPool.sampleProcessTreeCpu` + `processTreeCpuDelta`, covering both `MATLAB.exe` and child `matlab_sim_host.exe`) with soft-vs-hard CPU-aware stall detection (`isStalled`: `0%`-CPU deadlocks killed at `softCapS`; CPU-active stiff `ode23t` integration extended up to `3×` soft cap while stepping / `2×` during `t=0` init, with `min(softCapS, 120)` s late-idle deadlock guard and rate-limited `batch.log` notices).
+   - Verified with `run_tests()` (0 `checkcode` warnings, `apply_model_patches` 13/13) and live 2-worker remote-monitored `CRG Balkans End` (`4.0 s`, `stallTimeoutS = 90 s` soft / `270 s` hard): **2/2 OK**, exercising live CPU-active stall extensions on both workers during Turn-1 (`222 s` on W1, `137 s` + `115 s` on W2).
 
 
 

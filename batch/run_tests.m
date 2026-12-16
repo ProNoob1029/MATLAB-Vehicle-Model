@@ -102,6 +102,8 @@ end
 function cfg2 = test_config(tmpDir)
     wDef = batch_sim.Config.defaultWorkers();
     assert(wDef >= 1 && wDef <= max(1, feature('numcores')), 'Invalid defaultWorkers=%d', wDef);
+    cfgDef = batch_sim.Config.new('WOT Braking');
+    assert(cfgDef.stallTimeoutS == 600, 'Expected default stallTimeoutS=600, got %g', cfgDef.stallTimeoutS);
 
     cfg = batch_sim.Config.new('CRG Balkans', 'workers', 3, ...
         'resume', true, 'stallTimeoutS', 180, 'runTimeoutS', 900, ...
@@ -389,13 +391,72 @@ function test_engine_hash(rootDir)
 end
 
 function test_resume_and_workdir(tmpDir, cfg2)
-    % Stall watchdog handles pre-progress NaN, t=0 init grace, and t>0 stepping
+    % Stall watchdog handles pre-progress NaN, t=0 init grace, t>0 stepping, and CPU-aware soft/hard caps
     [stPre, capPre] = batch_sim.WorkerPool.isStalled(NaN, 500, 300);
     assert(~stPre && capPre == 600, 'Pre-progress init grace mismatch');
     [stPreHit, ~]   = batch_sim.WorkerPool.isStalled(NaN, 650, 300);
     assert(stPreHit, 'Pre-progress NaN hang must trigger stall watchdog');
     [stRunHit, capRun] = batch_sim.WorkerPool.isStalled(2.5, 310, 300);
     assert(stRunHit && capRun == 300, 'Mid-run stall threshold mismatch');
+
+    % CPU-aware soft vs hard stall differentiation (active stiff ode23t vs 0%-CPU deadlock)
+    [stOk, capOk, kOk] = batch_sim.WorkerPool.isStalled(3.0, 500, 600, 5);
+    assert(~stOk && capOk == 600 && strcmp(kOk, 'ok'), 'Under soft cap should be ok');
+    [stExt, capExt, kExt] = batch_sim.WorkerPool.isStalled(3.0, 700, 600, 5);
+    assert(~stExt && capExt == 1800 && strcmp(kExt, 'extended'), 'CPU-active stiff segment should extend to 3x hard cap');
+    [stHard, capHard, kHard] = batch_sim.WorkerPool.isStalled(3.0, 1810, 600, 5);
+    assert(stHard && capHard == 1800 && strcmp(kHard, 'hard_cap'), 'CPU-active livelock past hard cap must trigger');
+    [stDead, capDead, kDead] = batch_sim.WorkerPool.isStalled(3.0, 610, 600, 610);
+    assert(stDead && capDead == 600 && strcmp(kDead, 'cpu_idle'), '0%-CPU deadlock must trigger at soft cap');
+    [stLateDead, capLate, kLate] = batch_sim.WorkerPool.isStalled(3.0, 750, 600, 125);
+    assert(stLateDead && capLate == 600 && strcmp(kLate, 'cpu_idle'), 'Extended worker going CPU-idle >120s must trigger');
+    [stInitExt, capInitExt, kInitExt] = batch_sim.WorkerPool.isStalled(0.0, 1300, 600, 10);
+    assert(~stInitExt && capInitExt == 2400 && strcmp(kInitExt, 'extended'), 'CPU-active t=0 init should extend to 2x init cap');
+    [stInitHard, capInitHard, kInitHard] = batch_sim.WorkerPool.isStalled(NaN, 2410, 600, 10);
+    assert(stInitHard && capInitHard == 2400 && strcmp(kInitHard, 'hard_cap'), 'Init livelock past hard cap must trigger');
+    [stInitDead, capInitDead, kInitDead] = batch_sim.WorkerPool.isStalled(NaN, 1250, 600, 200);
+    assert(stInitDead && capInitDead == 1200 && strcmp(kInitDead, 'cpu_idle'), '0%-CPU init deadlock must trigger at init soft cap');
+    [stNanCpu, capNanCpu, kNanCpu] = batch_sim.WorkerPool.isStalled(3.0, 610, 600, NaN);
+    assert(stNanCpu && capNanCpu == 600 && strcmp(kNanCpu, 'stall'), 'Unavailable CPU telemetry must fall back to soft cap');
+    [stOff, capOffSt, kOffSt] = batch_sim.WorkerPool.isStalled(3.0, 9999, 0, 9999);
+    assert(~stOff && capOffSt == 0 && strcmp(kOffSt, 'ok'), 'stallTimeoutS=0 must disable stall watchdog');
+
+    % Process-tree CPU delta calculation (deadlock, noise, active solver, child spawn/exit)
+    s0 = struct('ok', true, 'pids', [100, 200], 'cpuS', [10.0, 50.0], 'totalCpuS', 60.0);
+    [dZero, aZero] = batch_sim.WorkerPool.processTreeCpuDelta(s0, s0, 10);
+    assert(dZero == 0 && ~aZero, 'Identical CPU snapshot must be inactive');
+    sNoise = struct('ok', true, 'pids', [100, 200], 'cpuS', [10.04, 50.01], 'totalCpuS', 60.05);
+    [dNoise, aNoise] = batch_sim.WorkerPool.processTreeCpuDelta(s0, sNoise, 10);
+    assert(abs(dNoise - 0.05) < 1e-9 && ~aNoise, 'Sub-threshold idle jitter must be inactive');
+    sAct = struct('ok', true, 'pids', [100, 200], 'cpuS', [10.05, 52.50], 'totalCpuS', 62.55);
+    [dAct, aAct] = batch_sim.WorkerPool.processTreeCpuDelta(s0, sAct, 10);
+    assert(abs(dAct - 2.55) < 1e-9 && aAct, 'Active child solver CPU delta must be active');
+    sSpawn = struct('ok', true, 'pids', [100, 200, 300], 'cpuS', [10.0, 50.0, 3.2], 'totalCpuS', 63.2);
+    [dSpawn, aSpawn] = batch_sim.WorkerPool.processTreeCpuDelta(s0, sSpawn, 10);
+    assert(abs(dSpawn - 3.2) < 1e-9 && aSpawn, 'Newly spawned child process CPU must count as active');
+    sExit = struct('ok', true, 'pids', 100, 'cpuS', 11.5, 'totalCpuS', 11.5);
+    [dExit, aExit] = batch_sim.WorkerPool.processTreeCpuDelta(s0, sExit, 10);
+    assert(abs(dExit - 1.5) < 1e-9 && aExit, 'Exited child must not mask positive parent CPU work');
+    [dBad, aBad] = batch_sim.WorkerPool.processTreeCpuDelta(s0, struct('ok', false, 'pids', [], 'cpuS', [], 'totalCpuS', 0), 10);
+    assert(isnan(dBad) && ~aBad, 'Failed CPU snapshot must return NaN delta & inactive');
+
+    % Live OS process-tree CPU sampling on current MATLAB process
+    selfPid = double(matlabProcessID);
+    snapA = batch_sim.WorkerPool.sampleProcessTreeCpu(selfPid);
+    assert(snapA.ok && any(snapA.pids == selfPid) && snapA.totalCpuS > 0, ...
+        'sampleProcessTreeCpu failed on current MATLAB process');
+    tSpin = tic;
+    accSpin = 0;
+    while toc(tSpin) < 0.35
+        accSpin = accSpin + sum(sin(1:4000));
+    end
+    assert(isfinite(accSpin));
+    snapB = batch_sim.WorkerPool.sampleProcessTreeCpu(selfPid);
+    [dLive, aLive] = batch_sim.WorkerPool.processTreeCpuDelta(snapA, snapB, max(0.35, toc(tSpin)));
+    assert(snapB.ok && isfinite(dLive) && dLive >= 0.15 && aLive, ...
+        'Live process-tree CPU spin did not register as active (dCpu=%.3fs)', dLive);
+    snapBad = batch_sim.WorkerPool.sampleProcessTreeCpu(-1);
+    assert(~snapBad.ok, 'sampleProcessTreeCpu(-1) must return ok=false');
 
     % Bootstrap vs post-job idle watchdog (prevents false-positive kill / orphaned claim after long runs)
     [hBootOk, capBoot, kBoot] = batch_sim.WorkerPool.isBootstrapOrIdleHung(false, 500, 300, 0);
@@ -605,6 +666,7 @@ function test_cli_and_ui(rootDir)
     for i = 1:numel(topFields)
         assert(contains(uiTxt, topFields{i}), 'ui.html missing top-level field "%s"', topFields{i});
     end
+    assert(contains(uiTxt, 'stallTimeoutS: 600'), 'ui.html default stallTimeoutS should be synced to 600');
     assert(~contains(uiTxt, 'Double Lane Change ISO3888'), 'ui.html should not list unsupported ISO3888 scene');
     for m = {'CRG Balkans','CRG Balkans End','CRG Germania','Skidpad','WOT Braking', ...
              'Double Lane Change','Slalom','Turn','Ramp Steer','Straight Constant Speed'}

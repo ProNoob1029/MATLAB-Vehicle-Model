@@ -114,7 +114,7 @@
             <option value="full">full (SDI .mat + CSV)</option>
           </select>
         </label>
-        <label class="fld" title="Kill & respawn worker if progress.json stalls (seconds; 0 disables)">
+        <label class="fld" title="Soft stall cap without progress.json tick (seconds; CPU-active stiff runs extend up to 3x; 0 disables)">
           stallTimeoutS
           <input type="number" id="stallTimeoutS" min="0" step="10" oninput="syncTop()">
         </label>
@@ -276,7 +276,7 @@ let state = {
   signals: [],
   zipOutput: false,
   continueOnError: true,
-  stallTimeoutS: 300,
+  stallTimeoutS: 600,
   runTimeoutS: 0,
   defaults: { maneuver: "CRG Balkans", stopTime: 120, params: { finalLap: 0 } },
   runs: [
@@ -690,7 +690,7 @@ function loadPreset() {
     signals: [],
     zipOutput: false,
     continueOnError: true,
-    stallTimeoutS: 300,
+    stallTimeoutS: 600,
     runTimeoutS: 0,
     defaults: { maneuver: "CRG Balkans", stopTime: 120, params: { finalLap: 0 } },
     runs: [
@@ -720,7 +720,7 @@ document.getElementById("importFile").addEventListener("change", ev => {
         signals: Array.isArray(obj.signals) ? obj.signals : [],
         zipOutput: !!obj.zipOutput,
         continueOnError: obj.continueOnError !== false,
-        stallTimeoutS: obj.stallTimeoutS ?? 300,
+        stallTimeoutS: obj.stallTimeoutS ?? 600,
         runTimeoutS: obj.runTimeoutS ?? 0,
         defaults: {
           maneuver: obj.defaults?.maneuver || "CRG Balkans",

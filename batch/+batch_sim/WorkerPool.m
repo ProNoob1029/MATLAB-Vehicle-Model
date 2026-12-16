@@ -41,13 +41,22 @@ classdef WorkerPool
             wActive(1)    = true;
             wIdleSince(1) = nowUtc;
 
-            doneSet       = false(numel(cfg.runs), 1);
-            respawns      = 0;
-            maxRespawns   = nWorkers * 2;
-            wLastRunIdx   = zeros(1, nWorkers);
-            wLastProgT    = nan(1, nWorkers);
-            wLastProgWall = nan(1, nWorkers);
-            cKill         = onCleanup(@() batch_sim.WorkerPool.cleanup(procs));
+            doneSet          = false(numel(cfg.runs), 1);
+            respawns         = 0;
+            maxRespawns      = nWorkers * 2;
+            wLastRunIdx      = zeros(1, nWorkers);
+            wLastProgT       = nan(1, nWorkers);
+            wLastProgWall    = nan(1, nWorkers);
+            wCpuSnap         = cell(1, nWorkers);
+            wCpuLastSample   = nan(1, nWorkers);
+            wLastCpuActive   = nan(1, nWorkers);
+            wCpuSinceProg    = zeros(1, nWorkers);
+            wStallExtLogWall = -inf(1, nWorkers);
+            cpuSampleStepS   = 10.0;
+            if cfg.stallTimeoutS > 0
+                cpuSampleStepS = min(10.0, max(2.0, cfg.stallTimeoutS / 4));
+            end
+            cKill            = onCleanup(@() batch_sim.WorkerPool.cleanup(procs));
 
             while true
                 % 1. Harvest completed results
@@ -99,6 +108,11 @@ classdef WorkerPool
                                     wInitSince(w)       = NaN;
                                     wLastProgT(w)       = NaN;
                                     wTrimmedForRun(w)   = false;
+                                    wCpuSnap{w}         = [];
+                                    wCpuLastSample(w)   = NaN;
+                                    wLastCpuActive(w)   = NaN;
+                                    wCpuSinceProg(w)    = 0;
+                                    wStallExtLogWall(w) = -inf;
                                 else
                                     wActive(w) = false;
                                     wAlive(w)  = false;
@@ -118,21 +132,62 @@ classdef WorkerPool
                         if ~isstruct(a) || ~isfield(a, 'runIndex') || ~isfield(a, 'startedAt')
                             continue;
                         end
-                        wallEl = nowUtc - double(a.startedAt);
+                        wallEl   = nowUtc - double(a.startedAt);
+                        seedPids = batch_sim.WorkerPool.workerSeedPids(procs{w}, a);
                         if wLastRunIdx(w) ~= a.runIndex
-                            wLastRunIdx(w)    = a.runIndex;
-                            wLastProgT(w)     = NaN;
-                            wLastProgWall(w)  = nowUtc;
-                            wInitSince(w)     = nowUtc;
-                            wTrimmedForRun(w) = false;
+                            wLastRunIdx(w)      = a.runIndex;
+                            wLastProgT(w)       = NaN;
+                            wLastProgWall(w)    = nowUtc;
+                            wInitSince(w)       = nowUtc;
+                            wTrimmedForRun(w)   = false;
+                            wCpuSinceProg(w)    = 0;
+                            wStallExtLogWall(w) = -inf;
+                            wCpuLastSample(w)   = nowUtc;
+                            if cfg.stallTimeoutS > 0 && ~isempty(seedPids)
+                                wCpuSnap{w} = batch_sim.WorkerPool.sampleProcessTreeCpu(seedPids);
+                                if wCpuSnap{w}.ok
+                                    wLastCpuActive(w) = nowUtc;
+                                else
+                                    wLastCpuActive(w) = NaN;
+                                end
+                            else
+                                wCpuSnap{w}       = [];
+                                wLastCpuActive(w) = NaN;
+                            end
                         end
                         try
                             prog = monitor.pollProgress(w, cfg.runs(a.runIndex), a.runWorkDir, a.stopTime, wallEl, 4.0);
                             if ~isempty(prog) && (isnan(wLastProgT(w)) || prog.t > wLastProgT(w) + 1e-4)
-                                wLastProgT(w)    = prog.t;
-                                wLastProgWall(w) = nowUtc;
+                                wLastProgT(w)       = prog.t;
+                                wLastProgWall(w)    = nowUtc;
+                                wCpuSinceProg(w)    = 0;
+                                wStallExtLogWall(w) = -inf;
+                                if isfinite(wLastCpuActive(w))
+                                    wLastCpuActive(w) = nowUtc;
+                                end
                             end
                         catch
+                        end
+
+                        % Sample worker + child (matlab_sim_host) process-tree CPU time periodically
+                        if cfg.stallTimeoutS > 0 && ~isempty(seedPids) && ...
+                                (isnan(wCpuLastSample(w)) || (nowUtc - wCpuLastSample(w)) >= cpuSampleStepS)
+                            dtSample = nowUtc - wCpuLastSample(w);
+                            if ~isfinite(dtSample) || dtSample <= 0
+                                dtSample = cpuSampleStepS;
+                            end
+                            curSnap = batch_sim.WorkerPool.sampleProcessTreeCpu(seedPids);
+                            [dCpu, cpuAct] = batch_sim.WorkerPool.processTreeCpuDelta(wCpuSnap{w}, curSnap, dtSample);
+                            wCpuLastSample(w) = nowUtc;
+                            if curSnap.ok
+                                wCpuSnap{w} = curSnap;
+                                if isfinite(dCpu)
+                                    wCpuSinceProg(w) = wCpuSinceProg(w) + dCpu;
+                                end
+                                if cpuAct || isnan(wLastCpuActive(w))
+                                    wLastCpuActive(w) = nowUtc;
+                                end
+                            end
                         end
 
                         % Once matlab_sim_host crosses t >= 0.5 s, parent MATLAB.exe is idle: trim its working set.
@@ -142,9 +197,23 @@ classdef WorkerPool
                             wTrimmedForRun(w) = true;
                         end
 
+                        cpuIdleS = NaN;
+                        if isfinite(wLastCpuActive(w))
+                            cpuIdleS = max(0, nowUtc - wLastCpuActive(w));
+                        end
                         hitRunCap = cfg.runTimeoutS > 0 && wallEl > cfg.runTimeoutS;
-                        [hitStall, stallCap] = batch_sim.WorkerPool.isStalled( ...
-                            wLastProgT(w), nowUtc - wLastProgWall(w), cfg.stallTimeoutS);
+                        [hitStall, stallCap, stallKind] = batch_sim.WorkerPool.isStalled( ...
+                            wLastProgT(w), nowUtc - wLastProgWall(w), cfg.stallTimeoutS, cpuIdleS);
+                        if ~hitStall && strcmp(stallKind, 'extended') && (nowUtc - wStallExtLogWall(w)) >= 120
+                            if isnan(wLastProgT(w))
+                                monitor.log('[parallel] Worker W%d no progress.json yet (%.0fs), but process tree is CPU-active (%.1fs CPU); extending stall cap to %.0fs.', ...
+                                    w, nowUtc - wLastProgWall(w), wCpuSinceProg(w), stallCap);
+                            else
+                                monitor.log('[parallel] Worker W%d no progress.json tick for %.0fs (t=%.2fs), but process tree is CPU-active (%.1fs CPU since last tick); extending stall cap to %.0fs.', ...
+                                    w, nowUtc - wLastProgWall(w), wLastProgT(w), wCpuSinceProg(w), stallCap);
+                            end
+                            wStallExtLogWall(w) = nowUtc;
+                        end
                         if (hitRunCap || hitStall) && ~doneSet(a.runIndex)
                             resFile = fullfile(queueDir, sprintf('result_%03d.mat', a.runIndex));
                             if isfile(resFile)
@@ -154,7 +223,19 @@ classdef WorkerPool
                                 continue;
                             end
                             if hitStall
-                                if isnan(wLastProgT(w))
+                                if strcmp(stallKind, 'hard_cap')
+                                    if isnan(wLastProgT(w))
+                                        msg = sprintf('Worker W%d produced no progress.json for >%.0fs (hard cap; CPU-active with %.1fs CPU).', w, stallCap, wCpuSinceProg(w));
+                                    else
+                                        msg = sprintf('Worker W%d livelocked at t=%.2fs for >%.0fs (hard cap; CPU-active with %.1fs CPU since last tick).', w, wLastProgT(w), stallCap, wCpuSinceProg(w));
+                                    end
+                                elseif strcmp(stallKind, 'cpu_idle')
+                                    if isnan(wLastProgT(w))
+                                        msg = sprintf('Worker W%d produced no progress.json for >%.0fs (CPU-idle for %.0fs).', w, stallCap, cpuIdleS);
+                                    else
+                                        msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs (CPU-idle for %.0fs).', w, wLastProgT(w), stallCap, cpuIdleS);
+                                    end
+                                elseif isnan(wLastProgT(w))
                                     msg = sprintf('Worker W%d produced no progress.json for >%.0fs.', w, stallCap);
                                 else
                                     msg = sprintf('Worker W%d stalled at t=%.2fs for >%.0fs.', w, wLastProgT(w), stallCap);
@@ -176,6 +257,11 @@ classdef WorkerPool
                                 wInitSince(w)       = NaN;
                                 wLastProgT(w)       = NaN;
                                 wTrimmedForRun(w)   = false;
+                                wCpuSnap{w}         = [];
+                                wCpuLastSample(w)   = NaN;
+                                wLastCpuActive(w)   = NaN;
+                                wCpuSinceProg(w)    = 0;
+                                wStallExtLogWall(w) = -inf;
                             else
                                 wActive(w) = false;
                                 wAlive(w)  = false;
@@ -212,6 +298,11 @@ classdef WorkerPool
                                         wInitSince(w)       = NaN;
                                         wLastProgT(w)       = NaN;
                                         wTrimmedForRun(w)   = false;
+                                        wCpuSnap{w}         = [];
+                                        wCpuLastSample(w)   = NaN;
+                                        wLastCpuActive(w)   = NaN;
+                                        wCpuSinceProg(w)    = 0;
+                                        wStallExtLogWall(w) = -inf;
                                         wAlive(w)           = true;
                                     else
                                         wActive(w) = false;
@@ -233,6 +324,11 @@ classdef WorkerPool
                             wInitSince(w)       = NaN;
                             wLastProgT(w)       = NaN;
                             wTrimmedForRun(w)   = false;
+                            wCpuSnap{w}         = [];
+                            wCpuLastSample(w)   = NaN;
+                            wLastCpuActive(w)   = NaN;
+                            wCpuSinceProg(w)    = 0;
+                            wStallExtLogWall(w) = -inf;
                         else
                             wActive(w) = false;
                             wAlive(w)  = false;
@@ -261,6 +357,11 @@ classdef WorkerPool
                         wInitSince(nextW)       = NaN;
                         wLastProgT(nextW)       = NaN;
                         wTrimmedForRun(nextW)   = false;
+                        wCpuSnap{nextW}         = [];
+                        wCpuLastSample(nextW)   = NaN;
+                        wLastCpuActive(nextW)   = NaN;
+                        wCpuSinceProg(nextW)    = 0;
+                        wStallExtLogWall(nextW) = -inf;
                         anyAlive                = true;
                     end
                 end
@@ -427,17 +528,115 @@ classdef WorkerPool
             end
         end
 
-        function [stalled, capS] = isStalled(lastProgT, elapsedSinceProgS, stallTimeoutS)
-            %ISSTALLED True when worker has exceeded stall timeout (with init/startup grace window).
-            capS = double(stallTimeoutS);
-            if capS <= 0
+        function [stalled, capS, kind] = isStalled(lastProgT, elapsedSinceProgS, stallTimeoutS, cpuIdleS)
+            %ISSTALLED Differentiate CPU-active stiff integration from true 0%-CPU deadlocks.
+            %   Without cpuIdleS (or when NaN), enforces the classic soft cap:
+            %     - stepping (t > 1e-4): stallTimeoutS
+            %     - init/startup (NaN or t <= 1e-4): max(stallTimeoutS * 2, 600)
+            %   With finite cpuIdleS (wall seconds since worker+child tree was last CPU-active):
+            %     - <= softCapS: not stalled ('ok')
+            %     - > softCapS and cpuIdleS > min(softCapS, 120): deadlocked ('cpu_idle')
+            %     - > softCapS and CPU-active, <= hardCapS: extended ('extended', not stalled)
+            %       where hardCapS = 3*softCapS (stepping) or 2*softCapS (init)
+            %     - > hardCapS: livelocked ('hard_cap')
+            baseS = double(stallTimeoutS);
+            if ~isfinite(baseS) || baseS <= 0
                 stalled = false;
+                capS    = 0;
+                kind    = 'ok';
                 return;
             end
-            if isnan(lastProgT) || lastProgT <= 1e-4
-                capS = max(capS * 2, 600);
+
+            isInit = isnan(lastProgT) || lastProgT <= 1e-4;
+            if isInit
+                softCapS = max(baseS * 2, 600);
+                hardCapS = softCapS * 2;
+            else
+                softCapS = baseS;
+                hardCapS = softCapS * 3;
             end
-            stalled = double(elapsedSinceProgS) > capS;
+
+            elS = double(elapsedSinceProgS);
+            if ~isfinite(elS) || elS <= softCapS
+                stalled = false;
+                capS    = softCapS;
+                kind    = 'ok';
+                return;
+            end
+
+            if nargin < 4 || isempty(cpuIdleS) || ~isfinite(cpuIdleS)
+                stalled = true;
+                capS    = softCapS;
+                kind    = 'stall';
+                return;
+            end
+
+            idleGraceS = min(softCapS, 120);
+            if elS > hardCapS
+                stalled = true;
+                capS    = hardCapS;
+                kind    = 'hard_cap';
+            elseif double(cpuIdleS) > idleGraceS
+                stalled = true;
+                capS    = softCapS;
+                kind    = 'cpu_idle';
+            else
+                stalled = false;
+                capS    = hardCapS;
+                kind    = 'extended';
+            end
+        end
+
+        function snap = sampleProcessTreeCpu(seedPids)
+            %SAMPLEPROCESSTREECPU Sample cumulative kernel+user CPU seconds for seedPids and all descendants.
+            snap = struct('ok', false, 'pids', zeros(1, 0), 'cpuS', zeros(1, 0), 'totalCpuS', 0);
+            if nargin < 1 || isempty(seedPids), return; end
+            roots = unique(round(double(seedPids(:))'));
+            roots = roots(isfinite(roots) & roots > 0);
+            if isempty(roots), return; end
+
+            if ispc && NET.isNETSupported
+                snap = batch_sim.WorkerPool.sampleProcessTreeCpuWin(roots);
+            elseif isunix
+                snap = batch_sim.WorkerPool.sampleProcessTreeCpuUnix(roots);
+            end
+        end
+
+        function [deltaCpuS, isActive] = processTreeCpuDelta(prevSnap, curSnap, dtWallS)
+            %PROCESSTREECPUDELTA Compute positive per-PID CPU delta across a worker process tree.
+            %   New child PIDs (e.g., newly spawned matlab_sim_host) contribute their full CPU time;
+            %   exited children never cause negative jumps that mask active sibling/parent work.
+            if nargin < 3 || isempty(dtWallS) || ~isfinite(dtWallS), dtWallS = 10.0; end
+            if ~isstruct(curSnap) || ~isfield(curSnap, 'ok') || ~curSnap.ok || isempty(curSnap.pids)
+                deltaCpuS = NaN;
+                isActive  = false;
+                return;
+            end
+            if ~isstruct(prevSnap) || ~isfield(prevSnap, 'ok') || ~prevSnap.ok || isempty(prevSnap.pids)
+                deltaCpuS = 0;
+                isActive  = false;
+                return;
+            end
+
+            deltaCpuS = 0;
+            prevPids  = double(prevSnap.pids(:)');
+            prevCpu   = double(prevSnap.cpuS(:)');
+            curPids   = double(curSnap.pids(:)');
+            curCpu    = double(curSnap.cpuS(:)');
+            for i = 1:numel(curPids)
+                c = curCpu(i);
+                if ~isfinite(c) || c < 0, continue; end
+                j = find(prevPids == curPids(i), 1);
+                if ~isempty(j) && isfinite(prevCpu(j))
+                    deltaCpuS = deltaCpuS + max(0, c - prevCpu(j));
+                else
+                    deltaCpuS = deltaCpuS + c;
+                end
+            end
+
+            dt = max(1.0, double(dtWallS));
+            minActiveCpuS = max(0.15, 0.02 * dt);
+            isActive = isfinite(deltaCpuS) && (deltaCpuS >= minActiveCpuS);
         end
 
         function [hung, capS, kind] = isBootstrapOrIdleHung(hasBootstrapped, idleElapsedS, stallTimeoutS, runTimeoutS)
@@ -883,8 +1082,214 @@ classdef WorkerPool
             m9 = tb.DefinePInvokeMethod('_heapmin', 'ucrtbase.dll', ps, sc, tI32, p0, cd, cs);
             m9.SetImplementationFlags(psig);
 
+            pSn = NET.createArray('System.Type', 2); pSn(1) = tU32; pSn(2) = tU32;
+            m10 = tb.DefinePInvokeMethod('CreateToolhelp32Snapshot', 'kernel32.dll', ps, sc, tP, pSn, wa, cs);
+            m10.SetImplementationFlags(psig);
+
+            pPe = NET.createArray('System.Type', 2); pPe(1) = tP; pPe(2) = tP;
+            m11 = tb.DefinePInvokeMethod('Process32FirstW', 'kernel32.dll', ps, sc, tI32, pPe, wa, cs);
+            m11.SetImplementationFlags(psig);
+
+            m12 = tb.DefinePInvokeMethod('Process32NextW', 'kernel32.dll', ps, sc, tI32, pPe, wa, cs);
+            m12.SetImplementationFlags(psig);
+
+            pGt = NET.createArray('System.Type', 5);
+            for kGt = 1:5, pGt(kGt) = tP; end
+            m13 = tb.DefinePInvokeMethod('GetProcessTimes', 'kernel32.dll', ps, sc, tI32, pGt, wa, cs);
+            m13.SetImplementationFlags(psig);
+
             cachedType = tb.CreateType();
             nt = cachedType;
+        end
+
+        function seedPids = workerSeedPids(proc, activeStruct)
+            vals = nan(1, 2);
+            if isstruct(activeStruct) && isfield(activeStruct, 'pid') && isfinite(double(activeStruct.pid)) && double(activeStruct.pid) > 0
+                vals(1) = round(double(activeStruct.pid));
+            end
+            if isstruct(proc) && isfield(proc, 'pid') && isfinite(double(proc.pid)) && double(proc.pid) > 0
+                vals(2) = round(double(proc.pid));
+            end
+            seedPids = unique(vals(isfinite(vals) & vals > 0), 'stable');
+        end
+
+        function snap = sampleProcessTreeCpuWin(roots)
+            snap = struct('ok', false, 'pids', zeros(1, 0), 'cpuS', zeros(1, 0), 'totalCpuS', 0);
+            try
+                nt = batch_sim.WorkerPool.nativeMemType();
+                aSnap = NET.createArray('System.Object', 2);
+                aSnap(1) = uint32(2); % TH32CS_SNAPPROCESS
+                aSnap(2) = uint32(0);
+                hSnap = nt.GetMethod('CreateToolhelp32Snapshot').Invoke([], aSnap);
+                if hSnap == System.IntPtr.Zero || hSnap == System.IntPtr(-1)
+                    return;
+                end
+                cSnap = onCleanup(@() batch_sim.WorkerPool.closeWinHandle(nt, hSnap));
+
+                if int32(System.IntPtr.Size) == 8
+                    peSize  = int32(568);
+                    ppidOff = int32(32);
+                else
+                    peSize  = int32(556);
+                    ppidOff = int32(24);
+                end
+                peBuf = System.Runtime.InteropServices.Marshal.AllocHGlobal(peSize);
+                cPe   = onCleanup(@() System.Runtime.InteropServices.Marshal.FreeHGlobal(peBuf));
+                System.Runtime.InteropServices.Marshal.WriteInt32(peBuf, int32(0), peSize);
+
+                aPe = NET.createArray('System.Object', 2);
+                aPe(1) = hSnap;
+                aPe(2) = peBuf;
+                mFirst = nt.GetMethod('Process32FirstW');
+                mNext  = nt.GetMethod('Process32NextW');
+
+                cap      = 512;
+                allPids  = zeros(1, cap);
+                allPpids = zeros(1, cap);
+                nProc    = 0;
+                ok       = double(mFirst.Invoke([], aPe));
+                while ok ~= 0 && nProc < 65536
+                    nProc = nProc + 1;
+                    if nProc > cap
+                        cap = cap * 2;
+                        allPids(cap)  = 0;
+                        allPpids(cap) = 0;
+                    end
+                    rawPid  = int32(System.Runtime.InteropServices.Marshal.ReadInt32(peBuf, int32(8)));
+                    rawPpid = int32(System.Runtime.InteropServices.Marshal.ReadInt32(peBuf, ppidOff));
+                    allPids(nProc)  = double(typecast(rawPid, 'uint32'));
+                    allPpids(nProc) = double(typecast(rawPpid, 'uint32'));
+                    ok = double(mNext.Invoke([], aPe));
+                end
+                clear cPe cSnap;
+                allPids  = allPids(1:nProc);
+                allPpids = allPpids(1:nProc);
+
+                % Collect roots and all descendant PIDs via BFS
+                treePids = roots;
+                iter = 0;
+                while iter < 64
+                    iter = iter + 1;
+                    kids = allPids(ismember(allPpids, treePids));
+                    kids = setdiff(kids(kids > 0), treePids);
+                    if isempty(kids), break; end
+                    treePids = [treePids, kids]; %#ok<AGROW>
+                end
+
+                tBuf = System.Runtime.InteropServices.Marshal.AllocHGlobal(int32(32));
+                cTB  = onCleanup(@() System.Runtime.InteropServices.Marshal.FreeHGlobal(tBuf));
+                mOpen = nt.GetMethod('OpenProcess');
+                mTime = nt.GetMethod('GetProcessTimes');
+                aOp   = NET.createArray('System.Object', 3);
+                aOp(1) = uint32(4096); % PROCESS_QUERY_LIMITED_INFORMATION
+                aOp(2) = int32(0);
+                aTm = NET.createArray('System.Object', 5);
+                aTm(2) = tBuf;
+                aTm(3) = System.IntPtr.Add(tBuf, int32(8));
+                aTm(4) = System.IntPtr.Add(tBuf, int32(16));
+                aTm(5) = System.IntPtr.Add(tBuf, int32(24));
+
+                outPids = zeros(1, numel(treePids));
+                outCpu  = zeros(1, numel(treePids));
+                nOut    = 0;
+                for i = 1:numel(treePids)
+                    pid = treePids(i);
+                    aOp(3) = uint32(pid);
+                    hProc  = mOpen.Invoke([], aOp);
+                    if hProc == System.IntPtr.Zero, continue; end
+                    aTm(1) = hProc;
+                    rTm    = double(mTime.Invoke([], aTm));
+                    batch_sim.WorkerPool.closeWinHandle(nt, hProc);
+                    if rTm ~= 0
+                        kTicks = double(System.Runtime.InteropServices.Marshal.ReadInt64(tBuf, int32(16)));
+                        uTicks = double(System.Runtime.InteropServices.Marshal.ReadInt64(tBuf, int32(24)));
+                        if isfinite(kTicks) && isfinite(uTicks) && kTicks >= 0 && uTicks >= 0
+                            nOut = nOut + 1;
+                            outPids(nOut) = pid;
+                            outCpu(nOut)  = (kTicks + uTicks) * 1e-7;
+                        end
+                    end
+                end
+                clear cTB;
+
+                if nOut > 0
+                    snap.ok        = true;
+                    snap.pids      = outPids(1:nOut);
+                    snap.cpuS      = outCpu(1:nOut);
+                    snap.totalCpuS = sum(snap.cpuS);
+                end
+            catch
+            end
+        end
+
+        function snap = sampleProcessTreeCpuUnix(roots)
+            snap = struct('ok', false, 'pids', zeros(1, 0), 'cpuS', zeros(1, 0), 'totalCpuS', 0);
+            try
+                [st, out] = system('ps -eo pid=,ppid=,cputime= 2>/dev/null');
+                if st ~= 0 || isempty(strtrim(out)), return; end
+                lines    = strsplit(strtrim(out), newline);
+                nL       = numel(lines);
+                allPids  = zeros(1, nL);
+                allPpids = zeros(1, nL);
+                allCpu   = nan(1, nL);
+                nProc    = 0;
+                for i = 1:nL
+                    parts = regexp(strtrim(lines{i}), '\s+', 'split');
+                    if numel(parts) < 3, continue; end
+                    pid  = str2double(parts{1});
+                    ppid = str2double(parts{2});
+                    cpuS = batch_sim.WorkerPool.parseCpuTimeStr(parts{3});
+                    if isfinite(pid) && pid > 0 && isfinite(ppid) && isfinite(cpuS)
+                        nProc = nProc + 1;
+                        allPids(nProc)  = pid;
+                        allPpids(nProc) = ppid;
+                        allCpu(nProc)   = cpuS;
+                    end
+                end
+                allPids  = allPids(1:nProc);
+                allPpids = allPpids(1:nProc);
+                allCpu   = allCpu(1:nProc);
+
+                treePids = roots;
+                iter = 0;
+                while iter < 64
+                    iter = iter + 1;
+                    kids = allPids(ismember(allPpids, treePids));
+                    kids = setdiff(kids(kids > 0), treePids);
+                    if isempty(kids), break; end
+                    treePids = [treePids, kids]; %#ok<AGROW>
+                end
+                mask = ismember(allPids, treePids);
+                if any(mask)
+                    snap.ok        = true;
+                    snap.pids      = allPids(mask);
+                    snap.cpuS      = allCpu(mask);
+                    snap.totalCpuS = sum(snap.cpuS);
+                end
+            catch
+            end
+        end
+
+        function sec = parseCpuTimeStr(str)
+            sec  = NaN;
+            txt  = strtrim(char(string(str)));
+            if isempty(txt), return; end
+            days = 0;
+            dashIdx = find(txt == '-', 1);
+            if ~isempty(dashIdx)
+                days = str2double(txt(1:(dashIdx - 1)));
+                txt  = txt((dashIdx + 1):end);
+            end
+            toks = strsplit(txt, ':');
+            vals = str2double(toks);
+            if any(~isfinite(vals)) || ~isfinite(days), return; end
+            if numel(vals) == 3
+                sec = days * 86400 + vals(1) * 3600 + vals(2) * 60 + vals(3);
+            elseif numel(vals) == 2
+                sec = days * 86400 + vals(1) * 60 + vals(2);
+            elseif isscalar(vals)
+                sec = days * 86400 + vals(1);
+            end
         end
 
         function closeWinHandle(nt, h)

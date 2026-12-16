@@ -62,7 +62,7 @@ Unknown top-level or run keys fail fast with `batch_sim:UnknownOption` / `batch_
 | `signals` | `[]` | OutBus wildcard filters for `outputMode="full"` (empty = full `OutBus`) |
 | `zipOutput` | `false` | Archive `.mat`, `metrics.csv`, `manifest.csv`, `batch.log`, and config snapshot |
 | `continueOnError` | `true` | Continue remaining runs after an `ERROR`/`TIMEOUT` |
-| `stallTimeoutS` | `300` | Kill worker if stepping stalls > N s (`t=0` init gets `max(2*N, 600)` s grace) |
+| `stallTimeoutS` | `600` | Soft stall cap (s) without a `progress.json` tick (`0` disables). True `0%`-CPU deadlocks are killed at `N` s; CPU-active stiff `ode23t` integration extends up to `3*N` s (`t=0` init gets `max(2*N, 600)` s soft / `2x` hard) |
 | `runTimeoutS` | `0` | Hard per-run wall-time cap in seconds (`0` = disabled) |
 | `defaults` | `{maneuver, stopTime, params}` | Inherited defaults for all runs (supports all 10 `sm_car.slx` hyperlink maneuvers + aliases: `Balkans`, `Balkans Endurance`, `FSG`, `Constant Speed`, with automatic `MFMbody`/`MFEval` tire switching) |
 | `runs` | `[...]` | List of `{tag, maneuver?, stopTime?, params}` run specs |
@@ -98,7 +98,7 @@ Every batch writes `config_snapshot.json`, `batch.log`, incremental `manifest.cs
   ```matlab
   run_tests()
   ```
-  Verifies `checkcode` (0 warnings across all `batch/**/*.m`), `apply_model_patches(struct('verifyOnly', true))` (13/13), `Config`, `Params` (34 `bp_*` active-variant bindings + Normal-mode baseline reset), `Outputs`, `Monitor`, `Engine` (`targetKeyHash` + numeric-tag / multi-pass `--resume`), `WorkerPool` (`atomicClaim`, bootstrap/idle watchdog, + stale `progress.json` cleanup), `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
+  Verifies `checkcode` (0 warnings across all `batch/**/*.m`), `apply_model_patches(struct('verifyOnly', true))` (13/13), `Config`, `Params` (34 `bp_*` active-variant bindings + Normal-mode baseline reset), `Outputs`, `Monitor`, `Engine` (`targetKeyHash` + numeric-tag / multi-pass `--resume`), `WorkerPool` (`atomicClaim`, CPU-aware soft/hard stall & bootstrap/idle watchdogs, + stale `progress.json` cleanup), `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
 - **Re-Applying Upstream Model Patches:**
   After pulling future `.slx` updates from `upstream/main`, run `apply_model_patches()` (or `apply_model_patches(struct('verifyOnly', true))` to audit) to idempotently re-apply all behavior-preserving Phase 1 edits (`Chassis Inertia` runtime tuning, `MFMbody` `LMUX`/`LMUY` scaling + `OutBus` alignment, opt-in `Batch Control` in `sm_car/Check`).
 - **Target Cache (`work/targets/<12hex>/`):**
