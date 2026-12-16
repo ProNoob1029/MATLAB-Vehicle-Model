@@ -40,7 +40,7 @@ res = sm_car_batch(mc.configPath);
   ./batch/run_headless.sh --stop-now work/runs/mc
   ./batch/run_headless.sh --config work/runs/mc/mc_config.json --resume
   ```
-- Supported CLI flags: `--config`, `--workers`, `--mode` (`compiled`|`normal`), `--output-mode` (`full`|`metrics`), `--output-dir`, `--rebuild`, `--resume`, `--zip`, `--stop-now <dir>`, `--stop-lap <dir>`, `--help`.
+- Supported CLI flags: `--config`, `--workers`, `--mode` (`compiled`|`normal`), `--output-mode` (`full`|`metrics`), `--output-dir`, `--rebuild`, `--resume`, `--zip`, `--remote` (Windows sidecar monitor in `batch/remote/`), `--stop-now <dir>`, `--stop-lap <dir>`, `--help`.
 
 ### Zero-Dependency Browser Config Builder
 Open `batch/ui.html` directly in any browser (`file://`, no server or CDN required) to configure all **13 v2 schema fields**, browse/add from all **27 `Params.specs()`** parameters, build Cartesian sweeps, validate bounds live, and import/export v2 JSON configs.
@@ -98,7 +98,7 @@ Every batch writes `config_snapshot.json`, `batch.log`, incremental `manifest.cs
   ```matlab
   run_tests()
   ```
-  Verifies `checkcode` (0 warnings across all `batch/**/*.m`), `apply_model_patches(struct('verifyOnly', true))` (13/13), `Config`, `Params` (34 `bp_*` active-variant bindings + Normal-mode baseline reset), `Outputs`, `Monitor`, `Engine` (`targetKeyHash` + numeric-tag / multi-pass `--resume`), `WorkerPool` (`atomicClaim` + stale `progress.json` cleanup), `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
+  Verifies `checkcode` (0 warnings across all `batch/**/*.m`), `apply_model_patches(struct('verifyOnly', true))` (13/13), `Config`, `Params` (34 `bp_*` active-variant bindings + Normal-mode baseline reset), `Outputs`, `Monitor`, `Engine` (`targetKeyHash` + numeric-tag / multi-pass `--resume`), `WorkerPool` (`atomicClaim`, bootstrap/idle watchdog, + stale `progress.json` cleanup), `MonteCarlo`, launcher ASCII/CRLF/LF encoding, and `ui.html` schema coverage.
 - **Re-Applying Upstream Model Patches:**
   After pulling future `.slx` updates from `upstream/main`, run `apply_model_patches()` (or `apply_model_patches(struct('verifyOnly', true))` to audit) to idempotently re-apply all behavior-preserving Phase 1 edits (`Chassis Inertia` runtime tuning, `MFMbody` `LMUX`/`LMUY` scaling + `OutBus` alignment, opt-in `Batch Control` in `sm_car/Check`).
 - **Target Cache (`work/targets/<12hex>/`):**
@@ -117,4 +117,4 @@ Measured on `DESKTOP-DRAGOS` (4c/4t i3-8100, 16 GB RAM, MATLAB R2026b + MSVC 202
 | Cold Rebuilds on Setup/Alignment/`mu` Sweeps | ~21 min per structural change | **0 rebuilds** (1 cached target) | All 25 setup/alignment/`MFMbody` friction/env params tune natively via `bp_*` |
 | `WOT Braking` (`6 s`) Parity vs. Normal | Reference (`15.89417 m/s`) | `15.8937–15.8941 m/s` (`< 0.003%`) | `-nojvm` Rapid worker matches JVM bit-for-bit to 15 digits |
 | `CRG Balkans` (`4 s`, 3w Rapid, `MFMbody`) | Required `.tir` clones + `logsout` | `8/8 OK` MC LHS, unified `OutBus` | Filtered SDI `.mat`: `0.125 MB` (vs `1.29 MB` unfiltered); `metrics` mode: `0` `.mat` |
-| 16 GB RAM Behavior (3w vs. 2w default) | Normal+FR: ~8.5 GB / 2w | 3w `-nojvm` + load gate: `8.80 GB` MATLAB + `1.28 GB` sim host | `Config.defaultWorkers()` defaults to `2` on 16 GB (`~3+ GB` free); `--workers 3` opt-in |
+| 16 GB RAM Behavior (3w vs. 2w default) | Normal+FR: ~8.5 GB / 2w | 3w `-nojvm` + serialized load + explicit mem release + `t>=0.5s` stagger: **`3.47 GB` peak combined WS** (`3.29 GB` MATLAB + `0.61 GB` sim host, `5.81 GB` free) | Down from `8.54–10.08 GB` peak (`0.33 GB` free); `Config.defaultWorkers()` remains conservative `2` on 16 GB, `--workers 3` comfortable |

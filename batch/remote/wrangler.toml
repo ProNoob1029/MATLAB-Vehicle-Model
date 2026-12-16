@@ -1,0 +1,12 @@
+name = "sm-car-batch-monitor"
+main = "worker.js"
+compatibility_date = "2025-05-01"
+
+[durable_objects]
+bindings = [
+  { name = "MONITOR", class_name = "BatchMonitorDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BatchMonitorDO"]

@@ -18,6 +18,7 @@ set "OUTDIR_OVR="
 set "REBUILD_OVR=0"
 set "RESUME_OVR=0"
 set "ZIP_OVR=0"
+set "REMOTE_OVR=0"
 set "STOP_NOW_DIR="
 set "STOP_LAP_DIR="
 
@@ -69,6 +70,11 @@ if /I "%~1"=="--resume" (
 )
 if /I "%~1"=="--zip" (
     set "ZIP_OVR=1"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--remote" (
+    set "REMOTE_OVR=1"
     shift
     goto parse_args
 )
@@ -183,12 +189,35 @@ set "ML_CMD=addpath('%BATCH_ESC%'); sm_car_batch('%CFG_ESC%'%OVR_ARGS%);"
 
 set "SM_CAR_HEADLESS=1"
 cd /d "%ROOT_DIR%"
+if "%REMOTE_OVR%"=="1" call :start_remote_watcher
 echo [batch] MATLAB : %MATLAB_CMD%
 echo [batch] Config : %CONFIG_ABS%
 "%MATLAB_CMD%" -batch "%ML_CMD%"
 set "RC=%ERRORLEVEL%"
 cd /d "%ORIG_DIR%"
 exit /b %RC%
+
+:start_remote_watcher
+set "WATCH_PS=%BATCH_DIR%\remote\watch_remote.ps1"
+if not exist "%WATCH_PS%" (
+    echo [WARN] Remote watcher not found: %WATCH_PS%
+    exit /b 0
+)
+echo [batch] Starting detached remote monitor sidecar...
+if defined OUTDIR_ABS (
+    if defined WORKERS_OVR (
+        start "" /B powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%WATCH_PS%" -ConfigPath "%CONFIG_ABS%" -OutputDir "%OUTDIR_ABS%" -Workers %WORKERS_OVR% >nul 2>&1
+    ) else (
+        start "" /B powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%WATCH_PS%" -ConfigPath "%CONFIG_ABS%" -OutputDir "%OUTDIR_ABS%" >nul 2>&1
+    )
+) else (
+    if defined WORKERS_OVR (
+        start "" /B powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%WATCH_PS%" -ConfigPath "%CONFIG_ABS%" -Workers %WORKERS_OVR% >nul 2>&1
+    ) else (
+        start "" /B powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%WATCH_PS%" -ConfigPath "%CONFIG_ABS%" >nul 2>&1
+    )
+)
+exit /b 0
 
 :write_stop_flag
 call :resolve_path "%~1" FLAG_DIR "%ORIG_DIR%"
@@ -270,6 +299,7 @@ echo   --output-dir ^<dir^>        Override batch output directory
 echo   --rebuild                 Force rebuild of compiled Rapid Accelerator target
 echo   --resume                  Resume interrupted batch in outputDir
 echo   --zip                     Create ZIP archive of outputs
+echo   --remote                  Launch detached Cloudflare remote monitor sidecar
 echo   --stop-now ^<dir^>          Drop stop_now.flag to halt active batch cleanly
 echo   --stop-lap ^<dir^>          Drop stop_lap.flag to finish current lap and stop
 echo   -h, --help                Show this help message
